@@ -95,6 +95,28 @@ def build_mcp_server(
         }
 
     @server.tool()
+    def create_project(
+        name: str,
+        genre: str = "",
+        story_core: str = "",
+        state: str = "筹备中",
+    ) -> dict:
+        """新建一部小说项目并返回项目元信息（id、书名、题材、状态、一句话故事核）。纯 MCP 模式下开新书首选。"""
+        ws = workspace_fn()
+        snap = ws.create_project(name=name, genre=genre, state=state, story_core=story_core)
+        p = snap.project
+        return {
+            "ok": True,
+            "project": {
+                "id": p.id,
+                "name": p.name,
+                "genre": p.genre,
+                "state": p.state,
+                "storyCore": p.story_core,
+            },
+        }
+
+    @server.tool()
     def get_project_overview(project_id: str) -> dict:
         """读取项目全局概览：元信息、当前打开章节/划词选区、关联素材库、资产数量统计与核心目录。"""
         ws = workspace_fn()
@@ -1027,15 +1049,30 @@ def build_mcp_server(
 
 def main() -> None:
     """Standalone CLI entrypoint for external DeepSeek Harness / Claude Code / MCP clients."""
-    from ..deps import gate_service, knowledge_store, material_service, workspace_service
+    import os
+    from pathlib import Path
 
     parser = argparse.ArgumentParser(description="WriterAgent Novel MCP Server")
     parser.add_argument("--transport", choices=["stdio", "streamable-http", "sse"], default="stdio")
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8001)
+    parser.add_argument(
+        "--data-dir",
+        default="",
+        help="SQLite runtime data directory (defaults to ./.runtime inside a cloned repo, or ~/.writer-agent when launched via uvx)",
+    )
     args = parser.parse_args()
 
-    server = build_mcp_server(workspace_service, material_service, knowledge_store, gate_service)
+    if args.data_dir:
+        os.environ["WRITER_AGENT_RUNTIME"] = str(Path(args.data_dir).expanduser().resolve())
+    elif "WRITER_AGENT_RUNTIME" not in os.environ:
+        cwd = Path.cwd()
+        if not (cwd / ".runtime").is_dir() and not (cwd / "apps" / "api" / "writer_agent_api").is_dir():
+            os.environ["WRITER_AGENT_RUNTIME"] = str((Path.home() / ".writer-agent").resolve())
+
+    from ..deps import gate_service, knowledge_store, material_service, style_service, workspace_service
+
+    server = build_mcp_server(workspace_service, material_service, knowledge_store, gate_service, style_service)
     if args.transport == "stdio":
         server.run(transport="stdio")
     else:

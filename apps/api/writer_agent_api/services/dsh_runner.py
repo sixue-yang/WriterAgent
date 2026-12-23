@@ -30,6 +30,7 @@ _DEFAULT_AGENTS_MD = _DSH_DIR / "AGENTS.md"
 
 FRIENDLY_TOOL_TITLES: dict[str, str] = {
     "list_projects": "列出小说项目",
+    "create_project": "新建小说项目",
     "get_project_overview": "读取项目设定与目录概览",
     "update_project_meta": "更新书名/题材/故事核",
     "upsert_story_spec": "写入核心设定资产",
@@ -54,6 +55,7 @@ FRIENDLY_TOOL_TITLES: dict[str, str] = {
 }
 
 MUTATING_TOOLS: dict[str, str] = {
+    "create_project": "project_meta",
     "update_project_meta": "project_meta",
     "upsert_story_spec": "story_asset",
     "upsert_character": "character",

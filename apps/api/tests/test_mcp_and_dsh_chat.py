@@ -254,7 +254,38 @@ def test_fastapi_mcp_http_and_dsh_chat_stub():
         )
         assert tools.status_code == 200
         names = {t["name"] for t in tools.json()["result"]["tools"]}
-        assert {"get_project_overview", "upsert_character", "save_chapter_draft", "read_writing_guide"} <= names
+        assert len(names) == 22
+        assert {
+            "create_project",
+            "get_project_overview",
+            "upsert_character",
+            "save_chapter_draft",
+            "read_writing_guide",
+            "extract_style_profile",
+            "get_style_guide",
+            "scan_text_deai",
+        } <= names
+
+        mcp_create = client.post(
+            "/mcp",
+            headers=headers,
+            json={
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {
+                    "name": "create_project",
+                    "arguments": {"name": "MCP直建测试书", "genre": "悬疑", "story_core": "纯 MCP 建书校验。"},
+                },
+            },
+        )
+        assert mcp_create.status_code == 200
+        mcp_created_payload = mcp_create.json()["result"].get("structuredContent") or json.loads(
+            mcp_create.json()["result"]["content"][0]["text"]
+        )
+        assert mcp_created_payload["ok"] is True
+        assert mcp_created_payload["project"]["name"] == "MCP直建测试书"
+        client.delete(f"/api/projects/{mcp_created_payload['project']['id']}")
 
         created = client.post("/api/projects", json={"name": "MCP聊天验证", "genre": "科幻"})
         assert created.status_code == 200

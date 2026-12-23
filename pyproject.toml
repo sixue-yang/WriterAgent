@@ -18,7 +18,7 @@ dependencies = [
 ]
 
 [project.scripts]
-writer-agent-mcp = "apps.api.writer_agent_api.mcp.server:main"
+writer-agent-mcp = "writer_agent_api.mcp.server:main"
 
 [build-system]
 requires = ["hatchling"]

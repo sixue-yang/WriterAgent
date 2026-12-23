@@ -1,14 +1,77 @@
 # WriterAgent
 
-> 面向中文网文长篇创作的 **DeepSeek Harness + 21-Tool MCP** 双栏共创工作台  
+> 面向中文网文长篇创作的 **DeepSeek Harness + 22-Tool MCP** 双栏共创工作台  
 > 工程化文风植入 · 0-Token 去 AI 味体检 · 五步触发式共创 · 本地 SQLite 隐私优先
 
 [![Python >= 3.12](https://img.shields.io/badge/Python-%3E%3D3.12-3776AB?logo=python&logoColor=white)](https://www.python.org/)
 [![Node >= 24](https://img.shields.io/badge/Node.js-%3E%3D24-339933?logo=nodedotjs&logoColor=white)](https://nodejs.org/)
-[![MCP 21 Tools](https://img.shields.io/badge/MCP-21%20Tools-C25934)](apps/api/writer_agent_api/mcp/server.py)
+[![MCP 22 Tools](https://img.shields.io/badge/MCP-22%20Tools-C25934)](apps/api/writer_agent_api/mcp/server.py)
 [![License Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-1C1917)](LICENSE)
 
 ![WriterAgent Demo](docs/assets/demo.gif)
+
+---
+
+## 两种极速使用方式（按需二选一）
+
+| 模式 | 适合谁 | 前置依赖 | 启动方式 |
+| --- | --- | --- | --- |
+| **方式 A：纯 MCP 插件直连（免 Clone）** | 已经在用 **Claude Code / Cursor / Cherry Studio / Windsurf / DeepSeek Harness** 的用户 | 仅需 **`uv`**（免装 Node、免启动前后端） | 复制下方配置，`uvx` 10 秒直连 **22** 个工具 |
+| **方式 B：完整双栏可视化工作台** | 想要书架、五步蓝图、关系力导向图、纸面编辑器与可视化模型配置 | Python `>= 3.12` + `uv` + Node `>= 24` | `git clone` 后运行 `./start.ps1` / `./start.sh` |
+
+### 方式 A：10 秒免 Clone 挂入你的智能体（推荐极客用户）
+
+**1. Claude Code（一行命令接入）：**
+
+```bash
+claude mcp add writer-agent -- uvx --from git+https://github.com/sixue-yang/WriterAgent.git writer-agent-mcp --transport stdio
+```
+
+**2. Cursor / Windsurf / Cherry Studio / Claude Desktop（粘贴 JSON）：**
+
+```json
+{
+  "mcpServers": {
+    "writer-agent": {
+      "command": "uvx",
+      "args": [
+        "--from",
+        "git+https://github.com/sixue-yang/WriterAgent.git",
+        "writer-agent-mcp",
+        "--transport",
+        "stdio"
+      ]
+    }
+  }
+}
+```
+
+> 默认将全部小说数据、素材库与风格包安全保存在 `~/.writer-agent/api/*.db`（纯本地 SQLite，不上传云端）。如需自定义目录，在 `args` 末尾追加 `"--data-dir", "/path/to/your-novels"` 即可。
+
+**3. DeepSeek Harness (`dsh`)：**
+
+直接参考 [apps/dsh/cordis.patch.example.yml](apps/dsh/cordis.patch.example.yml)（内置 `uvx` 零克隆与 `http://127.0.0.1:8000/mcp` 两种模板）。
+
+接入后直接对你的智能体说一句话即可开写：
+
+> “用 writer-agent 新建一部都市悬疑小说《零点三七分》，先和我聊 3 个高反差故事核方向。”
+
+纯 MCP 模式完整包含 **22 个工具**：`create_project`、`list_projects`、`get_project_overview`、`update_project_meta`、角色/关系/卷纲/章纲/伏笔管理、写前记忆装配、写后摘要与状态同步、风格包提取（FTS5 `trigram`）、**0-Token 去 AI 味体检**（`scan_text_deai`）以及 **27 份中文网文写作指南**。
+
+---
+
+### 方式 B：完整双栏可视化工作台（一键启动）
+
+```bash
+git clone https://github.com/sixue-yang/WriterAgent.git WriterAgent
+cd WriterAgent
+# Windows PowerShell: .\start.ps1
+# macOS / Linux:      chmod +x start.sh && ./start.sh
+```
+
+打开 **http://127.0.0.1:3000** 即可进入书架，同时后端自动开放 `http://127.0.0.1:8000/mcp` 与外部 Agent 共用同一份本地数据库。
+
+---
 
 WriterAgent 用原生开源 Agent 运行时 [DeepSeek Harness (`@deepseek-ai/dsh`)](https://github.com/deepseek-ai/deepseek-harness) 取代传统脆弱的手工状态机编排，将小说资产、关系网、卷纲/章纲、记忆同步、风格提取与语料检索全部暴露为标准 **MCP Server**，并配套暖白纸感（Warm Paper）双栏可视化工作台。
 
@@ -17,7 +80,7 @@ WriterAgent 用原生开源 Agent 运行时 [DeepSeek Harness (`@deepseek-ai/dsh
 ## 核心特性
 
 - **原生 Agent 运行时**：由 `@deepseek-ai/dsh` 驱动多步工具循环、会话持久化、上下文自动压缩（`compaction-basic`）与工具结果裁剪（`tool-result-pruner`）。
-- **标准化小说 MCP 服务**：基于 Python `mcp`（`MCPServer`）封装 **21** 个领域工具，同时支持 FastAPI 内嵌 Streamable HTTP（`/mcp`）和独立 `stdio` CLI（`writer-agent-mcp`）。
+- **标准化小说 MCP 服务**：基于 Python `mcp`（`MCPServer`）封装 **22** 个领域工具，同时支持 `uvx` 免 Clone `stdio` 直连、FastAPI 内嵌 Streamable HTTP（`/mcp`）和本地 CLI（`writer-agent-mcp`）。
 - **触发式阶段技能（省 Token）**：5 个隔离按需加载的创作技能（`novel-spark`、`novel-character`、`novel-outline`、`novel-draft`、`novel-deslop`），避免每轮对话灌入全量规则。
 - **工程化文风提取与去 AI 味引擎**：
   - 基于 SQLite **FTS5 `trigram`** 对参考样章切分微场景范例并建立中文检索索引；
@@ -41,7 +104,7 @@ WriterAgent 用原生开源 Agent 运行时 [DeepSeek Harness (`@deepseek-ai/dsh
 │                   FastAPI Backend (apps/api)                            │
 │  ┌───────────────────────┬──────────────────────┬────────────────────┐  │
 │  │  REST Routers (/api)  │  MCP Server (/mcp)   │  StyleService      │  │
-│  │  workspace/materials  │  21 domain tools     │  FTS5 trigram      │  │
+│  │  workspace/materials  │  22 domain tools     │  FTS5 trigram      │  │
 │  │  styles/chat          │  stdio / HTTP        │  0-Token de-AI     │  │
 │  └───────────┬───────────┴──────────┬───────────┴─────────┬──────────┘  │
 │              └──────────────────────┼─────────────────────┘             │
@@ -229,14 +292,15 @@ NEXT_PUBLIC_WRITER_AGENT_API=http://127.0.0.1:8000 npm run dev -- --port 3000
 
 ### 4. 外部 MCP 客户端独立接入
 
-WriterAgent 的小说创作能力可独立挂载到外部 `dsh`（Web / Desktop / CLI）、Claude Code、Cursor 等任意 MCP 客户端：
+WriterAgent 的小说创作能力可独立挂载到外部 `dsh`（Web / Desktop / CLI）、Claude Code、Cursor、Cherry Studio 等任意 MCP 客户端：
 
-- **Streamable HTTP**（后端已启动时推荐）：挂载 `http://127.0.0.1:8000/mcp`
-- **Stdio CLI**（无需启动 FastAPI）：
+- **零克隆 `uvx` 直连**（推荐，无需 Node 或启动 FastAPI）：
   ```bash
-  uv run writer-agent-mcp --transport stdio
+  uvx --from git+https://github.com/sixue-yang/WriterAgent.git writer-agent-mcp --transport stdio
   ```
-- DeepSeek Harness 外部挂载模板见 [apps/dsh/cordis.patch.example.yml](apps/dsh/cordis.patch.example.yml)。
+- **Streamable HTTP**（可视化工作台后端已启动时推荐）：挂载 `http://127.0.0.1:8000/mcp`
+- **本地仓库 `stdio` CLI**：`uv run writer-agent-mcp --transport stdio`
+- 支持 `--data-dir <path>` 指定 SQLite 数据目录（`uvx` 模式下默认 `~/.writer-agent`）；DeepSeek Harness 外部挂载模板见 [apps/dsh/cordis.patch.example.yml](apps/dsh/cordis.patch.example.yml)。
 
 ---
 
@@ -244,7 +308,7 @@ WriterAgent 的小说创作能力可独立挂载到外部 `dsh`（Web / Desktop 
 
 ```text
 apps/
-  api/                  FastAPI 后端、21 工具 MCP Server (/mcp)、StyleService
+  api/                  FastAPI 后端、22 工具 MCP Server (/mcp)、StyleService
     writer_agent_api/
       mcp/              MCP 工具定义与 stdio/HTTP 入口
       routers/          REST 路由 (workspace / materials / styles / chat)
