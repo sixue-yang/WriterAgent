@@ -1,0 +1,30 @@
+# External DeepSeek Harness (`dsh`) Integration Template
+# Place into your $DSH_HOME/profiles/web/cordis.patch.yml (or pass via `dsh --patch`)
+
+# Option A: Connect via Streamable HTTP when WriterAgent API is running on port 8000
+- insert:
+    - id: mcp-novel-http
+      name: '@deepseek-ai/dsh-mcp-client'
+      config:
+        serverName: novel
+        transport: streamable-http
+        url: http://127.0.0.1:8000/mcp
+        failOnStartupError: true
+
+# Option B: Launch WriterAgent Novel MCP Server directly via stdio (no FastAPI server needed)
+# Uncomment below and replace <REPO_PATH> with your WriterAgent directory:
+# - insert:
+#     - id: mcp-novel-stdio
+#       name: '@deepseek-ai/dsh-mcp-client'
+#       config:
+#         serverName: novel
+#         transport: stdio
+#         command: uv
+#         args:
+#           - run
+#           - --directory
+#           - <REPO_PATH>
+#           - writer-agent-mcp
+#           - --transport
+#           - stdio
+#         failOnStartupError: true

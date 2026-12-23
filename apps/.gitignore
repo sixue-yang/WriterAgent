@@ -1,0 +1,31 @@
+# Python
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+.env
+
+# Runtime data
+.runtime/
+*.db
+*.db-shm
+*.db-wal
+_pid.txt
+_stream.txt
+
+# Frontend
+node_modules/
+.next/
+out/
+dist/
+build/
+*.tsbuildinfo
+web/output/
+web/.playwright-cli/
+web/debug-*.cjs
+
+# IDE / OS
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db

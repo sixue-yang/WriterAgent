@@ -1,0 +1,2014 @@
+from __future__ import annotations
+
+import json
+import os
+import re
+import sqlite3
+import threading
+import uuid
+from contextlib import contextmanager
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+from ..schemas import (
+    AgentRunResponse,
+    ChapterResponse,
+    ConversationMessageResponse,
+    ProjectResponse,
+    RevisionRecordResponse,
+    StoryAssetResponse,
+    WorkspaceContext,
+    WorkspaceResponse,
+)
+from .material_library_service import MaterialLibraryService
+
+
+def now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def dumps(data: Any) -> str:
+    return json.dumps(data, ensure_ascii=False)
+
+
+def loads(text: str | None, fallback: Any) -> Any:
+    if not text:
+        return fallback
+    try:
+        return json.loads(text)
+    except json.JSONDecodeError:
+        return fallback
+
+
+class _DeferredCommitConnection:
+    """连接代理：在外层事务期间把 ``with conn:`` 的提交/回滚变成空操作。
+
+    为什么需要它：本类有 37 处 ``with self.conn:``，每处都会在退出时自行提交。
+    草案确认要"多步全或无"，但内层各自提交会让外层事务形同虚设——这正是原
+    ``atomic_write`` 不得不改用"整库快照 + 恢复"的原因，而快照会抹掉并发请求
+    已提交的数据（实测复现过）。
+
+    代理掉事务边界后，确认期间所有写入累积在同一个隐式事务里，由
+    ``atomic_write`` 统一 commit 或 rollback，37 个调用点无需改动。
+    """
+
+    def __init__(self, conn: sqlite3.Connection) -> None:
+        self._conn = conn
+
+    def __enter__(self) -> sqlite3.Connection:
+        return self._conn
+
+    def __exit__(self, exc_type, exc, tb) -> bool:
+        return False  # 不提交也不回滚：事务边界由 atomic_write 掌管
+
+    def commit(self) -> None:
+        """显式 commit 也要压制——否则单点提交会切断外层事务。"""
+
+    def rollback(self) -> None:
+        """回滚同样交给外层，避免内层把整个确认动作提前作废。"""
+
+    def __getattr__(self, name):
+        # execute / executescript / cursor 等一律转发给真实连接
+        return getattr(self._conn, name)
+
+
+def camelize(d: dict) -> dict:
+    """dict 的 snake_case 键 → camelCase（对齐前端 CharacterCard/Volume/Foreshadow 契约）。"""
+    out: dict = {}
+    for k, v in d.items():
+        seg = k.split('_')
+        out[seg[0] + ''.join(s.title() for s in seg[1:])] = v
+    return out
+
+
+DEMO_CHAPTER_CONTENT = '\u6797\u6816\u7ad9\u5728\u65e7\u7535\u53f0\u524d\uff0c\u611f\u89c9\u4e8b\u60c5\u53d8\u5f97\u975e\u5e38\u590d\u6742\u3002\u5979\u5f88\u9707\u60ca\uff0c\u4e5f\u5f88\u5bb3\u6015\uff0c\u56e0\u4e3a\u90a3\u5f20\u7eb8\u6761\u4e0a\u7684\u7b14\u8ff9\u548c\u6c88\u781a\u7684\u4e00\u6a21\u4e00\u6837\u3002\n\n\u6c88\u781a\u6ca1\u6709\u8bf4\u8bdd\u3002\u4ed6\u53ea\u662f\u770b\u7740\u7535\u53f0\u5c4f\u5e55\u4e0a\u8df3\u52a8\u7684\u65e5\u671f\uff0c\u5fc3\u91cc\u6709\u4e00\u79cd\u4e0d\u597d\u7684\u9884\u611f\u3002\n\n\u7a97\u5916\u7684\u96fe\u8d8a\u6765\u8d8a\u5927\uff0c\u6574\u4e2a\u623f\u95f4\u90fd\u663e\u5f97\u5f88\u538b\u6291\u3002\u6797\u6816\u89c9\u5f97\uff0c\u5982\u679c\u7ee7\u7eed\u8c03\u67e5\u4e0b\u53bb\uff0c\u4ed6\u4eec\u53ef\u80fd\u4f1a\u5931\u53bb\u66f4\u591a\u4e1c\u897f\u3002'
+
+
+class WorkspaceService:
+    """SQLite-backed workspace service for the phase-1 workbench."""
+
+    def __init__(self, db_path: Path, material_service: MaterialLibraryService) -> None:
+        self.db_path = db_path
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self._connections = threading.local()
+        self._lock = threading.RLock()
+        self._connections.value = self._new_connection()
+        self.conn.execute("PRAGMA journal_mode = WAL")
+        self._demo_seed_ready = False
+        self.material_service = material_service
+        self._init_schema()
+        if os.environ.get("WRITER_AGENT_SEED_DEMO", "0") == "1":
+            self.ensure_seed_data()
+
+    def _new_connection(self) -> sqlite3.Connection:
+        connection = sqlite3.connect(self.db_path, timeout=30)
+        connection.row_factory = sqlite3.Row
+        connection.execute("PRAGMA foreign_keys = ON")
+        connection.execute("PRAGMA busy_timeout = 30000")
+        return connection
+
+    @property
+    def conn(self) -> sqlite3.Connection:
+        connection = getattr(self._connections, "value", None)
+        if connection is None:
+            connection = self._new_connection()
+            self._connections.value = connection
+        # 外层事务进行中：返回代理，压制内层 with-block 的自行提交
+        deferred = getattr(self._connections, "deferred", None)
+        if deferred is not None:
+            return deferred
+        return connection
+
+    @property
+    def _raw_conn(self) -> sqlite3.Connection:
+        """绕过延迟提交代理的真实连接（仅事务管理自身使用）。"""
+        connection = getattr(self._connections, "value", None)
+        if connection is None:
+            connection = self._new_connection()
+            self._connections.value = connection
+        return connection
+
+    @contextmanager
+    def atomic_write(self):
+        """真正的多步事务：全部成功才提交，任一失败整体回滚。
+
+        实现要点（2026-07-28 重写）：
+        - 用 ``BEGIN IMMEDIATE`` 开写事务，失败 ``ROLLBACK``，成功 ``COMMIT``。
+        - 期间 ``self.conn`` 返回 ``_DeferredCommitConnection`` 代理，压制 37 处
+          ``with self.conn:`` 的自行提交——否则内层提交会让本事务形同虚设。
+
+        取代的旧实现是"整库 backup 到内存 → 失败整库 restore"，它会连并发请求
+        已提交的数据一起抹掉（实测：A 失败恢复后，已向用户报告成功的 B 落盘为空）。
+        真事务只回滚本次的写入，不触碰其他连接的数据。
+
+        注意：只回滚 SQLite 主库。``material_service`` 是独立库，不在本事务内。
+        """
+        with self._lock:
+            raw = self._raw_conn
+            if getattr(self._connections, "deferred", None) is not None:
+                # 已在事务中（嵌套调用）：直接复用外层事务，不重复开启
+                yield
+                return
+            raw.execute("BEGIN IMMEDIATE")
+            self._connections.deferred = _DeferredCommitConnection(raw)
+            try:
+                yield
+            except Exception:
+                self._connections.deferred = None
+                raw.rollback()
+                raise
+            else:
+                self._connections.deferred = None
+                raw.commit()
+
+    def _init_schema(self) -> None:
+        self.conn.executescript(
+            """
+            PRAGMA foreign_keys = ON;
+
+            CREATE TABLE IF NOT EXISTS projects (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                genre TEXT NOT NULL DEFAULT '',
+                state TEXT NOT NULL DEFAULT '',
+                story_core TEXT NOT NULL DEFAULT '',
+                intake_status TEXT NOT NULL DEFAULT 'not_started',
+                intake_data TEXT NOT NULL DEFAULT '{}',
+                current_phase TEXT,
+                phase_updated_at TEXT,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS chapters (
+                id TEXT PRIMARY KEY,
+                project_id TEXT NOT NULL,
+                title TEXT NOT NULL,
+                chapter_order INTEGER NOT NULL DEFAULT 0,
+                content TEXT NOT NULL DEFAULT '',
+                status TEXT NOT NULL DEFAULT 'draft',
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                FOREIGN KEY(project_id) REFERENCES projects(id) ON DELETE CASCADE
+            );
+
+            CREATE TABLE IF NOT EXISTS story_assets (
+                id TEXT PRIMARY KEY,
+                project_id TEXT NOT NULL,
+                type TEXT NOT NULL,
+                title TEXT NOT NULL,
+                content TEXT NOT NULL DEFAULT '',
+                sort_order INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                FOREIGN KEY(project_id) REFERENCES projects(id) ON DELETE CASCADE
+            );
+
+            CREATE TABLE IF NOT EXISTS project_material_libraries (
+                project_id TEXT NOT NULL,
+                library_id TEXT NOT NULL,
+                purpose TEXT NOT NULL DEFAULT 'fusion',
+                created_at TEXT NOT NULL,
+                PRIMARY KEY(project_id, library_id),
+                FOREIGN KEY(project_id) REFERENCES projects(id) ON DELETE CASCADE
+            );
+
+            CREATE TABLE IF NOT EXISTS workspace_contexts (
+                project_id TEXT PRIMARY KEY,
+                chapter_id TEXT,
+                active_panel TEXT NOT NULL DEFAULT 'dashboard',
+                conversation_id TEXT,
+                selected_text TEXT,
+                selected_paragraph_ids TEXT NOT NULL DEFAULT '[]',
+                active_material_library_ids TEXT NOT NULL DEFAULT '[]',
+                active_agent_run_id TEXT,
+                updated_at TEXT NOT NULL,
+                FOREIGN KEY(project_id) REFERENCES projects(id) ON DELETE CASCADE
+            );
+
+            CREATE TABLE IF NOT EXISTS conversations (
+                id TEXT PRIMARY KEY,
+                project_id TEXT NOT NULL,
+                title TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                FOREIGN KEY(project_id) REFERENCES projects(id) ON DELETE CASCADE
+            );
+
+            CREATE TABLE IF NOT EXISTS messages (
+                id TEXT PRIMARY KEY,
+                conversation_id TEXT NOT NULL,
+                project_id TEXT NOT NULL,
+                role TEXT NOT NULL,
+                content TEXT NOT NULL,
+                metadata TEXT NOT NULL DEFAULT '{}',
+                created_at TEXT NOT NULL,
+                FOREIGN KEY(conversation_id) REFERENCES conversations(id) ON DELETE CASCADE,
+                FOREIGN KEY(project_id) REFERENCES projects(id) ON DELETE CASCADE
+            );
+
+            CREATE TABLE IF NOT EXISTS agent_runs (
+                id TEXT PRIMARY KEY,
+                project_id TEXT NOT NULL,
+                chapter_id TEXT,
+                kind TEXT NOT NULL,
+                status TEXT NOT NULL,
+                goal TEXT NOT NULL DEFAULT '',
+                context_snapshot TEXT NOT NULL DEFAULT '{}',
+                input_payload TEXT NOT NULL DEFAULT '{}',
+                result_payload TEXT NOT NULL DEFAULT '{}',
+                result_summary TEXT NOT NULL DEFAULT '',
+                error TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                FOREIGN KEY(project_id) REFERENCES projects(id) ON DELETE CASCADE
+            );
+
+            CREATE TABLE IF NOT EXISTS diagnoses (
+                id TEXT PRIMARY KEY,
+                run_id TEXT NOT NULL,
+                project_id TEXT NOT NULL,
+                chapter_id TEXT,
+                source_text TEXT NOT NULL,
+                result_payload TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                FOREIGN KEY(run_id) REFERENCES agent_runs(id) ON DELETE CASCADE,
+                FOREIGN KEY(project_id) REFERENCES projects(id) ON DELETE CASCADE
+            );
+
+            CREATE TABLE IF NOT EXISTS retrieval_runs (
+                id TEXT PRIMARY KEY,
+                run_id TEXT NOT NULL,
+                project_id TEXT NOT NULL,
+                chapter_id TEXT,
+                query TEXT NOT NULL DEFAULT '',
+                library_ids TEXT NOT NULL DEFAULT '[]',
+                result_payload TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                FOREIGN KEY(run_id) REFERENCES agent_runs(id) ON DELETE CASCADE,
+                FOREIGN KEY(project_id) REFERENCES projects(id) ON DELETE CASCADE
+            );
+
+            CREATE TABLE IF NOT EXISTS revisions (
+                id TEXT PRIMARY KEY,
+                run_id TEXT NOT NULL,
+                project_id TEXT NOT NULL,
+                chapter_id TEXT,
+                source_text TEXT NOT NULL,
+                revised_text TEXT NOT NULL,
+                change_summary TEXT NOT NULL DEFAULT '[]',
+                used_material_ids TEXT NOT NULL DEFAULT '[]',
+                risk_warnings TEXT NOT NULL DEFAULT '[]',
+                diagnosis_payload TEXT NOT NULL DEFAULT '{}',
+                retrieval_payload TEXT NOT NULL DEFAULT '{}',
+                created_at TEXT NOT NULL,
+                FOREIGN KEY(run_id) REFERENCES agent_runs(id) ON DELETE CASCADE,
+                FOREIGN KEY(project_id) REFERENCES projects(id) ON DELETE CASCADE
+            );
+
+            -- ─── 里程碑 3 L4 滚动记忆：章节摘要 ──────────────────────
+            CREATE TABLE IF NOT EXISTS chapter_summaries (
+                chapter_id TEXT PRIMARY KEY,
+                project_id TEXT NOT NULL,
+                summary TEXT NOT NULL,
+                key_events TEXT,
+                characters_present TEXT,
+                foreshadowing_progress TEXT,
+                token_count INTEGER DEFAULT 0,
+                source_text_length INTEGER DEFAULT 0,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_chapter_summaries_project
+                ON chapter_summaries(project_id);
+
+            -- ─── 里程碑 4：伏笔事件流（提取落库，一致性检查消费） ────
+            CREATE TABLE IF NOT EXISTS foreshadowing_events (
+                id TEXT PRIMARY KEY,
+                project_id TEXT NOT NULL,
+                chapter_id TEXT NOT NULL,
+                chapter_order INTEGER,
+                action TEXT NOT NULL,
+                description TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_foreshadow_events_project
+                ON foreshadowing_events(project_id);
+
+            -- ─── 里程碑 5-2：资产层级化 ──────────────────────────
+            -- 卷（组织章的容器 + 卷级蓝图）
+            CREATE TABLE IF NOT EXISTS volumes (
+                id TEXT PRIMARY KEY,
+                project_id TEXT NOT NULL,
+                volume_order INTEGER NOT NULL DEFAULT 1,
+                title TEXT NOT NULL DEFAULT '',
+                volume_function TEXT NOT NULL DEFAULT '',
+                start_state TEXT NOT NULL DEFAULT '',
+                volume_goal TEXT NOT NULL DEFAULT '',
+                volume_obstacle TEXT NOT NULL DEFAULT '',
+                climax_payoff TEXT NOT NULL DEFAULT '',
+                volume_end_change TEXT NOT NULL DEFAULT '',
+                emotion_curve TEXT NOT NULL DEFAULT '[]',
+                arc_changes TEXT NOT NULL DEFAULT '{}',
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                FOREIGN KEY(project_id) REFERENCES projects(id) ON DELETE CASCADE
+            );
+            CREATE INDEX IF NOT EXISTS idx_volumes_project ON volumes(project_id);
+
+            -- 章纲（与 chapter 1:1，写正文前的章级蓝图）
+            CREATE TABLE IF NOT EXISTS chapter_outlines (
+                chapter_id TEXT PRIMARY KEY,
+                project_id TEXT NOT NULL,
+                chapter_function TEXT NOT NULL DEFAULT '',
+                protagonist_goal TEXT NOT NULL DEFAULT '',
+                external_obstacle TEXT NOT NULL DEFAULT '',
+                internal_obstacle TEXT NOT NULL DEFAULT '',
+                scene_sequence TEXT NOT NULL DEFAULT '[]',
+                info_release TEXT NOT NULL DEFAULT '[]',
+                payoff_beat TEXT NOT NULL DEFAULT '',
+                foreshadow_actions TEXT NOT NULL DEFAULT '[]',
+                chapter_end_hook TEXT NOT NULL DEFAULT '',
+                state_change TEXT NOT NULL DEFAULT '',
+                participants TEXT NOT NULL DEFAULT '[]',
+                status TEXT NOT NULL DEFAULT 'draft',
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                FOREIGN KEY(chapter_id) REFERENCES chapters(id) ON DELETE CASCADE,
+                FOREIGN KEY(project_id) REFERENCES projects(id) ON DELETE CASCADE
+            );
+            CREATE INDEX IF NOT EXISTS idx_chapter_outlines_project ON chapter_outlines(project_id);
+
+            -- 角色卡（强结构，老 character 资产迁移过来）
+            CREATE TABLE IF NOT EXISTS characters (
+                id TEXT PRIMARY KEY,
+                project_id TEXT NOT NULL,
+                name TEXT NOT NULL,
+                aliases TEXT NOT NULL DEFAULT '[]',
+                story_role TEXT NOT NULL DEFAULT 'supporting',
+                faction TEXT NOT NULL DEFAULT '',
+                primary_function TEXT NOT NULL DEFAULT '',
+                secondary_function TEXT NOT NULL DEFAULT '',
+                entry_necessity TEXT NOT NULL DEFAULT '',
+                external_goal TEXT NOT NULL DEFAULT '',
+                internal_gap TEXT NOT NULL DEFAULT '',
+                fear_loss TEXT NOT NULL DEFAULT '',
+                false_belief TEXT NOT NULL DEFAULT '',
+                true_need TEXT NOT NULL DEFAULT '',
+                default_strategy TEXT NOT NULL DEFAULT '',
+                decision_bias TEXT NOT NULL DEFAULT '',
+                bottom_line TEXT NOT NULL DEFAULT '',
+                breakdown_trigger TEXT NOT NULL DEFAULT '',
+                pressure_default TEXT NOT NULL DEFAULT '',
+                arc_start TEXT NOT NULL DEFAULT '',
+                arc_vol1 TEXT NOT NULL DEFAULT '',
+                arc_mid TEXT NOT NULL DEFAULT '',
+                arc_end TEXT NOT NULL DEFAULT '',
+                world_rule_refs TEXT NOT NULL DEFAULT '[]',
+                sort_order INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                FOREIGN KEY(project_id) REFERENCES projects(id) ON DELETE CASCADE
+            );
+            CREATE INDEX IF NOT EXISTS idx_characters_project ON characters(project_id);
+
+            -- 角色关系（4 维张力：利益/情感/权力/信息）
+            CREATE TABLE IF NOT EXISTS character_relationships (
+                id TEXT PRIMARY KEY,
+                project_id TEXT NOT NULL,
+                character_id_a TEXT NOT NULL,
+                character_id_b TEXT NOT NULL,
+                rel_type TEXT NOT NULL DEFAULT 'other',
+                rel_label TEXT NOT NULL DEFAULT '',
+                interest TEXT NOT NULL DEFAULT '',
+                emotion TEXT NOT NULL DEFAULT '',
+                power TEXT NOT NULL DEFAULT '',
+                information TEXT NOT NULL DEFAULT '',
+                strength INTEGER NOT NULL DEFAULT 0,
+                status TEXT NOT NULL DEFAULT 'active',
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                FOREIGN KEY(project_id) REFERENCES projects(id) ON DELETE CASCADE
+            );
+            CREATE INDEX IF NOT EXISTS idx_relationships_project ON character_relationships(project_id);
+
+            -- 每章角色状态（动态演进，写后由 extract 回写）
+            CREATE TABLE IF NOT EXISTS character_states (
+                id TEXT PRIMARY KEY,
+                project_id TEXT NOT NULL,
+                character_id TEXT NOT NULL,
+                chapter_id TEXT NOT NULL,
+                current_identity TEXT NOT NULL DEFAULT '',
+                current_goal TEXT NOT NULL DEFAULT '',
+                current_resource TEXT NOT NULL DEFAULT '',
+                current_relationship_change TEXT NOT NULL DEFAULT '',
+                current_public_image TEXT NOT NULL DEFAULT '',
+                current_secret TEXT NOT NULL DEFAULT '',
+                last_major_change_chapter TEXT,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                UNIQUE(character_id, chapter_id)
+            );
+            CREATE INDEX IF NOT EXISTS idx_char_states_chapter ON character_states(chapter_id);
+
+            -- 伏笔主表（作者/AI 维护；foreshadowing_events 仍是提取事件流）
+            CREATE TABLE IF NOT EXISTS foreshadows (
+                id TEXT PRIMARY KEY,
+                project_id TEXT NOT NULL,
+                code TEXT NOT NULL DEFAULT '',
+                layer TEXT NOT NULL DEFAULT 'mid',
+                foreshadow_type TEXT NOT NULL DEFAULT '',
+                title TEXT NOT NULL DEFAULT '',
+                surface_trace TEXT NOT NULL DEFAULT '',
+                true_pointer TEXT NOT NULL DEFAULT '',
+                misdirection TEXT NOT NULL DEFAULT '',
+                bound_characters TEXT NOT NULL DEFAULT '[]',
+                bound_world_rule TEXT NOT NULL DEFAULT '',
+                resolve_target_emotion TEXT NOT NULL DEFAULT '',
+                status TEXT NOT NULL DEFAULT 'untriggered',
+                planted_chapter_id TEXT,
+                advance_nodes TEXT NOT NULL DEFAULT '[]',
+                target_resolve_chapter_id TEXT,
+                sort_order INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                FOREIGN KEY(project_id) REFERENCES projects(id) ON DELETE CASCADE
+            );
+            CREATE INDEX IF NOT EXISTS idx_foreshadows_project ON foreshadows(project_id, status);
+
+            -- ─── 架构重构（2026-07-07）：阶段真相源 + 草案 + 恢复协议 ──
+            -- 阶段流转审计（§20.2）
+            CREATE TABLE IF NOT EXISTS phase_history (
+                id TEXT PRIMARY KEY,
+                project_id TEXT NOT NULL,
+                from_phase TEXT,
+                to_phase TEXT NOT NULL,
+                triggered_by TEXT NOT NULL,
+                trigger_payload TEXT NOT NULL DEFAULT '{}',
+                advanced_at TEXT NOT NULL,
+                FOREIGN KEY(project_id) REFERENCES projects(id) ON DELETE CASCADE
+            );
+            CREATE INDEX IF NOT EXISTS idx_phase_history_project
+                ON phase_history(project_id, advanced_at);
+
+            -- 阶段草案（§20.3）：未确认的中间产物，确认后才写正式资产
+            CREATE TABLE IF NOT EXISTS project_drafts (
+                id TEXT PRIMARY KEY,
+                project_id TEXT NOT NULL,
+                conversation_id TEXT,
+                phase TEXT NOT NULL,
+                title TEXT NOT NULL,
+                summary TEXT NOT NULL DEFAULT '',
+                draft_data TEXT NOT NULL,
+                write_plan TEXT NOT NULL DEFAULT '[]',
+                status TEXT NOT NULL,
+                version INTEGER NOT NULL DEFAULT 1,
+                parent_draft_id TEXT,
+                revision_prompt TEXT NOT NULL DEFAULT '',
+                created_by TEXT NOT NULL DEFAULT 'agent',
+                created_at TEXT NOT NULL,
+                confirmed_at TEXT,
+                rejected_at TEXT,
+                FOREIGN KEY(project_id) REFERENCES projects(id) ON DELETE CASCADE,
+                FOREIGN KEY(conversation_id) REFERENCES conversations(id) ON DELETE SET NULL,
+                FOREIGN KEY(parent_draft_id) REFERENCES project_drafts(id) ON DELETE SET NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_project_drafts_project
+                ON project_drafts(project_id, phase, status);
+
+            -- 会话运行时恢复状态（§20.4）：pending_action 持久化，刷新/重启不丢
+            CREATE TABLE IF NOT EXISTS conversation_runtime_states (
+                conversation_id TEXT PRIMARY KEY,
+                project_id TEXT NOT NULL,
+                active_graph TEXT NOT NULL,
+                pending_action TEXT NOT NULL DEFAULT 'null',
+                checkpoint_ref TEXT,
+                metadata TEXT NOT NULL DEFAULT '{}',
+                updated_at TEXT NOT NULL,
+                FOREIGN KEY(conversation_id) REFERENCES conversations(id) ON DELETE CASCADE,
+                FOREIGN KEY(project_id) REFERENCES projects(id) ON DELETE CASCADE
+            );
+            """
+        )
+        self.conn.commit()
+        self._migrate_v2()
+        self._migrate_v3()
+
+    def _migrate_v2(self) -> None:
+        """里程碑 5-2 幂等迁移：给 story_assets / chapters 加列（层级化）。
+
+        SQLite 的 ALTER TABLE ADD COLUMN 不支持 IF NOT EXISTS，故用 PRAGMA
+        table_info 探测列是否已存在；重复执行安全。
+        """
+        def _has_column(table: str, column: str) -> bool:
+            cols = self.conn.execute(f"PRAGMA table_info({table})").fetchall()
+            return any(c["name"] == column for c in cols)
+
+        with self._lock:
+            # 1) story_assets 扩列：subtype / parent_id / structured_data
+            if not _has_column("story_assets", "subtype"):
+                self.conn.execute("ALTER TABLE story_assets ADD COLUMN subtype TEXT NOT NULL DEFAULT ''")
+            if not _has_column("story_assets", "parent_id"):
+                self.conn.execute("ALTER TABLE story_assets ADD COLUMN parent_id TEXT")
+            if not _has_column("story_assets", "structured_data"):
+                self.conn.execute("ALTER TABLE story_assets ADD COLUMN structured_data TEXT NOT NULL DEFAULT '{}'")
+            # 2) chapters 加 volume_id（老数据 NULL = 未分卷）
+            if not _has_column("chapters", "volume_id"):
+                self.conn.execute("ALTER TABLE chapters ADD COLUMN volume_id TEXT")
+            # 3) chapter_outlines 加 participants（spike-B：章级出场角色，正文装配用）
+            if not _has_column("chapter_outlines", "participants"):
+                self.conn.execute(
+                    "ALTER TABLE chapter_outlines ADD COLUMN participants TEXT NOT NULL DEFAULT '[]'"
+                )
+            self.conn.commit()
+            # 3) 老 character / foreshadow 资产迁到新表（幂等：按 name/title 查重）
+            self._migrate_v2_assets()
+
+    def _migrate_v2_assets(self) -> None:
+        """老的 character / foreshadow story_assets 迁到新表（首次启动一次性）。
+
+        保守策略：content 自由文本整体塞等价字段，不丢原文；按 name/title 查重防重跑。
+        迁移后保留老 story_assets 行不动（双写期，RealKnowledgeStore 老装配路径仍可用）。
+        """
+        timestamp = now_iso()
+        # character → characters（content 塞 internal_gap + arc_start 兜底）
+        char_rows = self.conn.execute(
+            "SELECT id, project_id, title, content FROM story_assets WHERE type = 'character'"
+        ).fetchall()
+        for r in char_rows:
+            exists = self.conn.execute(
+                "SELECT 1 FROM characters WHERE project_id = ? AND name = ?",
+                (r["project_id"], r["title"]),
+            ).fetchone()
+            if exists:
+                continue
+            char_id = f"char-{uuid.uuid4().hex[:10]}"
+            self.conn.execute(
+                """INSERT INTO characters (id, project_id, name, story_role, internal_gap,
+                   arc_start, sort_order, created_at, updated_at)
+                   VALUES (?, ?, ?, 'supporting', ?, ?, 0, ?, ?)""",
+                (char_id, r["project_id"], r["title"], r["content"] or "", r["content"] or "", timestamp, timestamp),
+            )
+        # foreshadow → foreshadows（标题 "F-014 纸条笔迹" 拆 code + title）
+        fore_rows = self.conn.execute(
+            "SELECT id, project_id, title, content FROM story_assets WHERE type = 'foreshadow'"
+        ).fetchall()
+        for r in fore_rows:
+            code = ""
+            title = r["title"] or ""
+            if " " in title:
+                head, rest = title.split(" ", 1)
+                if head.startswith("F-"):
+                    code, title = head, rest
+            exists = self.conn.execute(
+                "SELECT 1 FROM foreshadows WHERE project_id = ? AND title = ?",
+                (r["project_id"], title or r["title"]),
+            ).fetchone()
+            if exists:
+                continue
+            f_id = f"fore-{uuid.uuid4().hex[:10]}"
+            self.conn.execute(
+                """INSERT INTO foreshadows (id, project_id, code, title, surface_trace, status,
+                   sort_order, created_at, updated_at)
+                   VALUES (?, ?, ?, ?, ?, 'planted', 0, ?, ?)""",
+                (f_id, r["project_id"], code, title or r["title"], r["content"] or "", timestamp, timestamp),
+            )
+        self.conn.commit()
+
+    def _migrate_v3(self) -> None:
+        """架构重构迁移（2026-07-07）：给老 projects 表补 intake/phase 4 列。
+
+        SQLite ALTER TABLE ADD COLUMN 不支持 IF NOT EXISTS，用 PRAGMA table_info 探测；
+        重复执行安全。新库 projects 建表已含这些列，此处只对老库补齐。
+        """
+        def _has_column(table: str, column: str) -> bool:
+            cols = self.conn.execute(f"PRAGMA table_info({table})").fetchall()
+            return any(c["name"] == column for c in cols)
+
+        with self._lock:
+            if not _has_column("projects", "intake_status"):
+                self.conn.execute(
+                    "ALTER TABLE projects ADD COLUMN intake_status TEXT NOT NULL DEFAULT 'not_started'"
+                )
+            if not _has_column("projects", "intake_data"):
+                self.conn.execute(
+                    "ALTER TABLE projects ADD COLUMN intake_data TEXT NOT NULL DEFAULT '{}'"
+                )
+            if not _has_column("projects", "current_phase"):
+                self.conn.execute("ALTER TABLE projects ADD COLUMN current_phase TEXT")
+            if not _has_column("projects", "phase_updated_at"):
+                self.conn.execute("ALTER TABLE projects ADD COLUMN phase_updated_at TEXT")
+            self.conn.commit()
+
+    def ensure_seed_data(self) -> None:
+        import os
+
+        with self._lock:
+            self._ensure_demo_workspace_shell_locked()
+            if self._demo_seed_ready:
+                return
+            # 示例内容（章节/角色/伏笔/对话）仅在显式开启 WRITER_AGENT_SEED_DEMO=1 时灌入，
+            # 默认不灌 —— 这样 rm workspace.db 重启后得到干净工作台，测试数据不再自动复活。
+            if os.environ.get("WRITER_AGENT_SEED_DEMO", "0") != "1":
+                self._demo_seed_ready = True
+                return
+            seeded = self.conn.execute(
+                """
+                SELECT 1
+                FROM projects p
+                WHERE p.id = ?
+                  AND EXISTS (SELECT 1 FROM chapters WHERE project_id = p.id)
+                  AND EXISTS (SELECT 1 FROM story_assets WHERE project_id = p.id)
+                  AND EXISTS (SELECT 1 FROM workspace_contexts WHERE project_id = p.id)
+                """,
+                ("demo-project",),
+            ).fetchone()
+            if seeded:
+                self._demo_seed_ready = True
+                return
+            timestamp = now_iso()
+            with self.conn:
+                self.conn.execute(
+                    "INSERT OR IGNORE INTO projects (id, name, genre, state, story_core, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                    (
+                        "demo-project",
+                        '\u96fe\u57ce\u56de\u54cd',
+                        '\u60ac\u7591\u5e7b\u60f3 \xb7 \u957f\u7bc7\u8fde\u8f7d',
+                        '\u4e00\u9636\u6bb5\u539f\u578b \xb7 \u6570\u636e\u9a71\u52a8\u5de5\u4f5c\u53f0\u9a8c\u8bc1',
+                        '\u65e7\u7535\u53f0\u80fd\u542c\u89c1\u672a\u6765\uff0c\u4f46\u6bcf\u6b21\u6539\u5199\u90fd\u4f1a\u62b9\u53bb\u4e00\u6bb5\u5173\u7cfb\u8bb0\u5fc6\u3002',
+                        timestamp,
+                        timestamp,
+                    ),
+                )
+                chapters = [
+                    ("chapter-005", '\u7b2c 05 \u7ae0 \u65e7\u7535\u53f0', 5, '\u9501\u5b9a\u7ae0\u8282\u793a\u4f8b\u3002', "locked"),
+                    ("chapter-006", '\u7b2c 06 \u7ae0 \u9519\u8bef\u65e5\u671f', 6, '\u5df2\u4fee\u8ba2\u7ae0\u8282\u793a\u4f8b\u3002', "revised"),
+                    ("chapter-007", '\u7b2c 07 \u7ae0 \u7eb8\u6761\u4e0a\u7684\u7b2c\u4e8c\u7b14\u8ff9', 7, DEMO_CHAPTER_CONTENT, "draft"),
+                ]
+                for chapter_id, title, order, content, status in chapters:
+                    self.conn.execute(
+                        "INSERT OR IGNORE INTO chapters (id, project_id, title, chapter_order, content, status, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                        (chapter_id, "demo-project", title, order, content, status, timestamp, timestamp),
+                    )
+                assets = [
+                    ("asset-core", "story_core", '\u6545\u4e8b\u6838', '\u65e7\u7535\u53f0\u80fd\u542c\u89c1\u672a\u6765\uff0c\u4f46\u6bcf\u6b21\u6539\u5199\u90fd\u4f1a\u62b9\u53bb\u4e00\u6bb5\u5173\u7cfb\u8bb0\u5fc6\u3002', 1),
+                    ("asset-world", "worldbuilding", '\u4e16\u754c\u89c2\u89c4\u5219', '\u96fe\u57ce\u4f1a\u541e\u6389\u88ab\u6539\u5199\u8fc7\u7684\u5173\u7cfb\u8bb0\u5fc6\uff0c\u65e7\u7535\u53f0\u662f\u5c11\u6570\u80fd\u7559\u4e0b\u75d5\u8ff9\u7684\u5a92\u4ecb\u3002', 2),
+                    ("asset-character-linqi", "character", '\u6797\u6816', '\u884c\u52a8\u578b\u5973\u4e3b\uff0c\u5bf9\u5f02\u5e38\u7ebf\u7d22\u654f\u611f\uff0c\u6050\u60e7\u65f6\u4f1a\u5148\u786e\u8ba4\u7269\u8bc1\u3002', 3),
+                    ("asset-character-shenyan", "character", '\u6c88\u781a', '\u6c89\u9ed8\u3001\u514b\u5236\uff0c\u548c\u65e7\u7535\u53f0\u65e5\u671f\u5f02\u5e38\u5b58\u5728\u9690\u79d8\u5173\u8054\u3002', 4),
+                    ("asset-foreshadow-f014", "foreshadow", 'F-014 \u7eb8\u6761\u7b14\u8ff9', '\u7eb8\u6761\u4e0a\u7684\u7b2c\u4e8c\u7b14\u8ff9\u4e0e\u6c88\u781a\u4e00\u81f4\uff0c\u9700\u8981\u5728\u540e\u7eed\u89e3\u91ca\u6765\u6e90\u3002', 5),
+                ]
+                for asset_id, asset_type, title, content, sort_order in assets:
+                    self.conn.execute(
+                        "INSERT OR IGNORE INTO story_assets (id, project_id, type, title, content, sort_order, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                        (asset_id, "demo-project", asset_type, title, content, sort_order, timestamp, timestamp),
+                    )
+                self.conn.execute(
+                    "INSERT OR IGNORE INTO conversations (id, project_id, title, created_at, updated_at) VALUES (?, ?, ?, ?, ?)",
+                    ("demo-conversation", "demo-project", '\u9ed8\u8ba4\u5de5\u4f5c\u53f0\u4f1a\u8bdd', timestamp, timestamp),
+                )
+                self.conn.execute(
+                    "INSERT OR IGNORE INTO messages (id, conversation_id, project_id, role, content, metadata, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                    (
+                        "msg-seed-assistant",
+                        "demo-conversation",
+                        "demo-project",
+                        "assistant",
+                        '\u6211\u4f1a\u8bfb\u53d6\u5f53\u524d\u5c0f\u8bf4\u3001\u7ae0\u8282\u3001\u9009\u533a\u548c\u6fc0\u6d3b\u7d20\u6750\u5e93\u3002\u540e\u7eed\u53ef\u4ee5\u8ba9\u6211\u8bca\u65ad\u3001\u68c0\u7d22\u7d20\u6750\u3001\u878d\u5408\u4fee\u8ba2\u6216\u4fdd\u5b58\u7248\u672c\u3002',
+                        "{}",
+                        timestamp,
+                    ),
+                )
+                self.conn.execute(
+                    """
+                    INSERT OR IGNORE INTO workspace_contexts (
+                        project_id, chapter_id, active_panel, conversation_id, selected_text,
+                        selected_paragraph_ids, active_material_library_ids, active_agent_run_id, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    ("demo-project", "chapter-007", "editor", "demo-conversation", None, "[]", "[]", None, timestamp),
+                )
+            self._demo_seed_ready = True
+
+    def _ensure_demo_workspace_shell_locked(self) -> None:
+        """保证默认工作台最小壳始终存在。"""
+        timestamp = now_iso()
+        if not self.conn.execute("SELECT 1 FROM projects WHERE id = ?", ("demo-project",)).fetchone():
+            self.conn.execute(
+                "INSERT INTO projects (id, name, genre, state, story_core, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                ("demo-project", "未命名小说", "", "筹备中", "", timestamp, timestamp),
+            )
+        self.conn.execute(
+            """
+            INSERT OR IGNORE INTO workspace_contexts (
+                project_id, chapter_id, active_panel, conversation_id, selected_text,
+                selected_paragraph_ids, active_material_library_ids, active_agent_run_id, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            ("demo-project", None, "dashboard", None, None, "[]", "[]", None, timestamp),
+        )
+        self.conn.commit()
+
+    def get_workspace(self, project_id: str = "demo-project") -> WorkspaceResponse:
+        with self._lock:
+            self.ensure_project(project_id)
+            project = self.get_project(project_id)
+            chapters = self.list_chapters(project_id)
+            context = self.get_context(project_id)
+            active_chapter = next((chapter for chapter in chapters if chapter.id == context.chapter_id), chapters[0] if chapters else None)
+            linked_library_ids = self.get_project_library_ids(project_id)
+            all_libraries = self.material_service.list_libraries()
+            material_libraries = [library for library in all_libraries if library.id in linked_library_ids]
+            return WorkspaceResponse(
+                projects=self.list_projects(),
+                project=project,
+                chapters=chapters,
+                activeChapter=active_chapter,
+                storyAssets=self.list_story_assets(project_id),
+                materialLibraries=material_libraries,
+                availableMaterialLibraries=all_libraries,
+                context=context,
+                messages=self.list_messages(project_id, context.conversation_id),
+                agentRuns=self.list_agent_runs(project_id),
+                revisions=self.list_revisions(project_id),
+            )
+
+    def ensure_project(self, project_id: str) -> None:
+        if project_id == "demo-project":
+            self.ensure_seed_data()
+            return
+        row = self.conn.execute("SELECT id FROM projects WHERE id = ?", (project_id,)).fetchone()
+        if not row:
+            raise KeyError(f"Project not found: {project_id}")
+
+    def list_projects(self) -> list[ProjectResponse]:
+        with self._lock:
+            rows = self.conn.execute("SELECT * FROM projects ORDER BY updated_at DESC").fetchall()
+            return [ProjectResponse(id=row["id"], name=row["name"], genre=row["genre"], state=row["state"], storyCore=row["story_core"], updatedLabel="刚刚更新") for row in rows]
+
+    def create_project(self, name: str, genre: str = "", state: str = "筹备中", story_core: str = "") -> WorkspaceResponse:
+        with self._lock:
+            timestamp = now_iso()
+            project_id = f"project-{uuid.uuid4().hex[:10]}"
+            with self.conn:
+                self.conn.execute(
+                    "INSERT INTO projects (id, name, genre, state, story_core, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                    (project_id, name.strip() or "我的新书", genre.strip(), state.strip() or "筹备中", story_core.strip(), timestamp, timestamp),
+                )
+                # 空小说：不预建章节（正文阶段未开始），章节由聊天「写下一章」或正文页「新建」按需添加。
+                # 这样阶段门「正文」在真正有章节前不会误判完成，进度条对空小说正确显示 0%。
+                conversation_id = f"conv-{uuid.uuid4().hex[:12]}"
+                self.conn.execute(
+                    "INSERT INTO conversations (id, project_id, title, created_at, updated_at) VALUES (?, ?, ?, ?, ?)",
+                    (conversation_id, project_id, "默认工作台会话", timestamp, timestamp),
+                )
+                self.conn.execute(
+                    """
+                    INSERT INTO workspace_contexts (
+                        project_id, chapter_id, active_panel, conversation_id, selected_text,
+                        selected_paragraph_ids, active_material_library_ids, active_agent_run_id, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (project_id, None, "dashboard", conversation_id, None, "[]", "[]", None, timestamp),
+                )
+                if story_core.strip():
+                    self.conn.execute(
+                        "INSERT INTO story_assets (id, project_id, type, title, content, sort_order, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                        (f"asset-{uuid.uuid4().hex[:10]}", project_id, "story_core", "故事核", story_core.strip(), 1, timestamp, timestamp),
+                    )
+            return self.get_workspace(project_id)
+
+    def update_project(self, project_id: str, name: str | None = None, genre: str | None = None, state: str | None = None, story_core: str | None = None) -> ProjectResponse:
+        with self._lock:
+            current = self.get_project(project_id)
+            timestamp = now_iso()
+            next_name = current.name if name is None else (name.strip() or current.name)
+            next_genre = current.genre if genre is None else genre.strip()
+            next_state = current.state if state is None else state.strip()
+            next_story_core = current.story_core if story_core is None else story_core.strip()
+            with self.conn:
+                self.conn.execute(
+                    "UPDATE projects SET name = ?, genre = ?, state = ?, story_core = ?, updated_at = ? WHERE id = ?",
+                    (next_name, next_genre, next_state, next_story_core, timestamp, project_id),
+                )
+                if story_core is not None:
+                    existing_core = self.conn.execute(
+                        "SELECT id FROM story_assets WHERE project_id = ? AND type = 'story_core' ORDER BY sort_order ASC LIMIT 1",
+                        (project_id,),
+                    ).fetchone()
+                    if existing_core:
+                        self.conn.execute(
+                            "UPDATE story_assets SET content = ?, updated_at = ? WHERE id = ?",
+                            (next_story_core, timestamp, existing_core["id"]),
+                        )
+                    elif next_story_core:
+                        self.conn.execute(
+                            "INSERT INTO story_assets (id, project_id, type, title, content, sort_order, created_at, updated_at) VALUES (?, ?, 'story_core', '故事核', ?, 1, ?, ?)",
+                            (f"asset-{uuid.uuid4().hex[:10]}", project_id, next_story_core, timestamp, timestamp),
+                        )
+            return self.get_project(project_id)
+
+    def create_chapter(self, project_id: str, title: str, chapter_order: int | None = None, content: str = "", status: str = "draft", volume_id: str | None = None) -> ChapterResponse:
+        with self._lock:
+            self.ensure_project(project_id)
+            timestamp = now_iso()
+            if chapter_order is None:
+                row = self.conn.execute("SELECT COALESCE(MAX(chapter_order), 0) + 1 AS next_order FROM chapters WHERE project_id = ?", (project_id,)).fetchone()
+                chapter_order = int(row["next_order"] if row else 1)
+            chapter_id = f"chapter-{uuid.uuid4().hex[:10]}"
+            with self.conn:
+                self.conn.execute(
+                    "INSERT INTO chapters (id, project_id, title, chapter_order, content, status, volume_id, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    (chapter_id, project_id, title.strip() or f"第 {chapter_order} 章", chapter_order, content, status, volume_id, timestamp, timestamp),
+                )
+            self.update_context(project_id, chapterId=chapter_id, activePanel="editor")
+            return self.get_chapter(project_id, chapter_id)
+
+    def create_story_asset(self, project_id: str, asset_type: str, title: str, content: str = "", sort_order: int | None = None) -> StoryAssetResponse:
+        with self._lock:
+            self.ensure_project(project_id)
+            timestamp = now_iso()
+            if sort_order is None:
+                row = self.conn.execute("SELECT COALESCE(MAX(sort_order), 0) + 1 AS next_order FROM story_assets WHERE project_id = ?", (project_id,)).fetchone()
+                sort_order = int(row["next_order"] if row else 1)
+            asset_id = f"asset-{uuid.uuid4().hex[:10]}"
+            with self.conn:
+                self.conn.execute(
+                    "INSERT INTO story_assets (id, project_id, type, title, content, sort_order, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                    (asset_id, project_id, asset_type, title.strip() or "未命名资产", content, sort_order, timestamp, timestamp),
+                )
+            return self.get_story_asset(project_id, asset_id)
+
+    def get_story_asset(self, project_id: str, asset_id: str) -> StoryAssetResponse:
+        row = self.conn.execute("SELECT * FROM story_assets WHERE project_id = ? AND id = ?", (project_id, asset_id)).fetchone()
+        if not row:
+            raise KeyError(f"Story asset not found: {asset_id}")
+        keys = row.keys()
+        sd_raw = row["structured_data"] if "structured_data" in keys else None
+        try:
+            sd = loads(sd_raw) if sd_raw else {}
+            sd = sd if isinstance(sd, dict) else {}
+        except Exception:
+            sd = {}
+        return StoryAssetResponse(
+            id=row["id"], projectId=row["project_id"], type=row["type"], title=row["title"],
+            content=row["content"],
+            subtype=row["subtype"] if "subtype" in keys else "",
+            structured_data=sd, sortOrder=row["sort_order"],
+        )
+
+    def write_specification(self, project_id: str, asset_type: str, subtype: str = "",
+                            structured_data: dict | None = None, content: str = "",
+                            title: str | None = None) -> StoryAssetResponse:
+        """规格层 upsert（P0.1/P0.2）：按 (project_id, type, subtype) 写 structured_data。
+
+        - type=specify + subtype=genre/story_core：存阶段门字段 JSON，供 gate_check 读。
+        - type=worldbuilding：存核心规则结构化数据（+content 叙述）。
+        幂等：同 (type,subtype) 已存在则更新，否则新建。
+        """
+        import json as _json
+        sd_json = _json.dumps(structured_data or {}, ensure_ascii=False)
+        self.ensure_project(project_id)
+        with self._lock:
+            ts = now_iso()
+            row = self.conn.execute(
+                "SELECT id FROM story_assets WHERE project_id=? AND type=? AND subtype=?",
+                (project_id, asset_type, subtype),
+            ).fetchone()
+            if row:
+                aid = row["id"]
+                self.conn.execute(
+                    "UPDATE story_assets SET structured_data=?, content=CASE WHEN ?<>'' THEN ? ELSE content END, updated_at=? WHERE id=?",
+                    (sd_json, content, content, ts, aid),
+                )
+            else:
+                aid = f"asset-{uuid.uuid4().hex[:10]}"
+                t = title or {"specify": "规格", "worldbuilding": "世界观",
+                              "constitution": "创作宪法", "plan": "计划"}.get(asset_type, "规格")
+                order = self.conn.execute(
+                    "SELECT COALESCE(MAX(sort_order),0)+1 AS n FROM story_assets WHERE project_id=?",
+                    (project_id,),
+                ).fetchone()
+                sort_order = int(order["n"]) if order else 1
+                self.conn.execute(
+                    "INSERT INTO story_assets (id,project_id,type,subtype,title,content,structured_data,sort_order,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?)",
+                    (aid, project_id, asset_type, subtype, t, content, sd_json, sort_order, ts, ts),
+                )
+            self.conn.commit()
+        return self.get_story_asset(project_id, aid)
+
+    def update_story_asset(self, project_id: str, asset_id: str, asset_type: str | None = None, title: str | None = None, content: str | None = None, sort_order: int | None = None) -> StoryAssetResponse:
+        with self._lock:
+            current = self.get_story_asset(project_id, asset_id)
+            timestamp = now_iso()
+            with self.conn:
+                self.conn.execute(
+                    "UPDATE story_assets SET type = ?, title = ?, content = ?, sort_order = ?, updated_at = ? WHERE project_id = ? AND id = ?",
+                    (asset_type or current.type, current.title if title is None else (title.strip() or current.title), current.content if content is None else content, current.sort_order if sort_order is None else sort_order, timestamp, project_id, asset_id),
+                )
+            return self.get_story_asset(project_id, asset_id)
+
+    def delete_story_asset(self, project_id: str, asset_id: str) -> None:
+        with self._lock:
+            with self.conn:
+                cursor = self.conn.execute("DELETE FROM story_assets WHERE project_id = ? AND id = ?", (project_id, asset_id))
+            if cursor.rowcount == 0:
+                raise KeyError(f"Story asset not found: {asset_id}")
+
+    # 注：旧的 phase_status（8 道门、status="todo"）已于 2026-07-29 删除。
+    # 它无调用方，且门数与状态语义都已过时（现为 9 阶段 5 态）。
+    # 活的实现是 GateService.to_phase_status，由 /projects/{pid}/phase-status 使用。
+
+    def get_project(self, project_id: str) -> ProjectResponse:
+        row = self.conn.execute("SELECT * FROM projects WHERE id = ?", (project_id,)).fetchone()
+        if not row:
+            raise KeyError(f"Project not found: {project_id}")
+        keys = row.keys()
+        return ProjectResponse(
+            id=row["id"], name=row["name"], genre=row["genre"], state=row["state"],
+            story_core=row["story_core"],
+            intake_status=row["intake_status"] if "intake_status" in keys else "not_started",
+            current_phase=row["current_phase"] if "current_phase" in keys else None,
+            updated_label="刚刚更新",
+        )
+
+    # ─── 显式阶段真相源（架构重构 2026-07-07）──────────────────
+
+    def get_project_phase_state(self, project_id: str) -> dict:
+        """读取显式阶段状态：intake_status / intake_data / current_phase / phase_updated_at。"""
+        row = self.conn.execute(
+            "SELECT intake_status, intake_data, current_phase, phase_updated_at FROM projects WHERE id = ?",
+            (project_id,),
+        ).fetchone()
+        if not row:
+            raise KeyError(f"Project not found: {project_id}")
+        intake_data = loads(row["intake_data"], {})
+        return {
+            "intake_status": row["intake_status"] or "not_started",
+            "intake_data": intake_data if isinstance(intake_data, dict) else {},
+            "current_phase": row["current_phase"],
+            "phase_updated_at": row["phase_updated_at"],
+        }
+
+    def update_project_phase(
+        self, project_id: str, *,
+        current_phase: str | None = None,
+        intake_status: str | None = None,
+        intake_data: dict | None = None,
+    ) -> None:
+        """更新显式阶段状态；只写非 None 字段，统一刷新 phase_updated_at + updated_at。"""
+        sets: list[str] = ["phase_updated_at = ?"]
+        params: list[Any] = [now_iso()]
+        if current_phase is not None:
+            sets.append("current_phase = ?")
+            params.append(current_phase)
+        if intake_status is not None:
+            sets.append("intake_status = ?")
+            params.append(intake_status)
+        if intake_data is not None:
+            sets.append("intake_data = ?")
+            params.append(dumps(intake_data))
+        params.append(now_iso())
+        params.append(project_id)
+        with self._lock:
+            with self.conn:
+                self.conn.execute(
+                    f"UPDATE projects SET {', '.join(sets)}, updated_at = ? WHERE id = ?",
+                    params,
+                )
+
+    def record_phase_history(
+        self, project_id: str, *, from_phase: str | None, to_phase: str,
+        triggered_by: str, payload: dict | None = None,
+    ) -> None:
+        """记录一次阶段流转（user_confirm_draft / user_manual_jump / user_manual_rollback / system_backfill）。"""
+        hid = f"ph-{uuid.uuid4().hex[:12]}"
+        with self._lock:
+            with self.conn:
+                self.conn.execute(
+                    """INSERT INTO phase_history
+                       (id, project_id, from_phase, to_phase, triggered_by, trigger_payload, advanced_at)
+                       VALUES (?, ?, ?, ?, ?, ?, ?)""",
+                    (hid, project_id, from_phase, to_phase, triggered_by,
+                     dumps(payload or {}), now_iso()),
+                )
+
+    def list_phase_history(self, project_id: str) -> list[dict]:
+        rows = self.conn.execute(
+            "SELECT * FROM phase_history WHERE project_id = ? ORDER BY advanced_at ASC",
+            (project_id,),
+        ).fetchall()
+        out: list[dict] = []
+        for r in rows:
+            out.append({
+                "id": r["id"], "from_phase": r["from_phase"], "to_phase": r["to_phase"],
+                "triggered_by": r["triggered_by"],
+                "payload": loads(r["trigger_payload"], {}),
+                "advanced_at": r["advanced_at"],
+            })
+        return out
+
+    # ─── 会话运行时恢复状态（架构重构 2026-07-07 · §20.4）────────
+
+    def get_runtime_state(self, conversation_id: str) -> dict | None:
+        """读取会话运行时状态：active_graph / pending_action / checkpoint_ref / metadata。
+
+        这是"断线/刷新/重启后能恢复 pending_action"的真相源（§7.4、§22.1）。
+        """
+        row = self.conn.execute(
+            "SELECT * FROM conversation_runtime_states WHERE conversation_id = ?",
+            (conversation_id,),
+        ).fetchone()
+        if not row:
+            return None
+        metadata_raw = loads(row["metadata"], {})
+        pa_raw = loads(row["pending_action"], None)
+        return {
+            "conversation_id": row["conversation_id"],
+            "project_id": row["project_id"],
+            "active_graph": row["active_graph"],
+            "pending_action": pa_raw if isinstance(pa_raw, dict) else None,
+            "checkpoint_ref": row["checkpoint_ref"],
+            "metadata": metadata_raw if isinstance(metadata_raw, dict) else {},
+            "updated_at": row["updated_at"],
+        }
+
+    def upsert_runtime_state(
+        self, conversation_id: str, project_id: str, *,
+        active_graph: str = "phase",
+        pending_action: dict | None = None,
+        checkpoint_ref: str | None = None,
+        metadata: dict | None = None,
+    ) -> None:
+        """upsert 会话运行时状态。pending_action=None 表示清空（写 'null'）。"""
+        pa = "null" if pending_action is None else dumps(pending_action)
+        md = dumps(metadata or {})
+        ts = now_iso()
+        with self._lock:
+            with self.conn:
+                self.conn.execute(
+                    """INSERT INTO conversation_runtime_states
+                       (conversation_id, project_id, active_graph, pending_action,
+                        checkpoint_ref, metadata, updated_at)
+                       VALUES (?, ?, ?, ?, ?, ?, ?)
+                       ON CONFLICT(conversation_id) DO UPDATE SET
+                         active_graph=excluded.active_graph,
+                         pending_action=excluded.pending_action,
+                         checkpoint_ref=excluded.checkpoint_ref,
+                         metadata=excluded.metadata,
+                         updated_at=excluded.updated_at""",
+                    (conversation_id, project_id, active_graph, pa, checkpoint_ref, md, ts),
+                )
+
+    def clear_pending_action(self, conversation_id: str) -> None:
+        """清空会话的 pending_action（保留 active_graph/metadata）。"""
+        with self._lock:
+            with self.conn:
+                self.conn.execute(
+                    "UPDATE conversation_runtime_states SET pending_action='null', updated_at=? WHERE conversation_id=?",
+                    (now_iso(), conversation_id),
+                )
+
+    # ─── 阶段草案（架构重构 2026-07-07 · §20.3）────────────
+
+    def create_draft(self, project_id: str, conversation_id: str | None, phase: str,
+                     *, title: str, summary: str = "", draft_data: dict,
+                     write_plan: list | None = None, status: str = "pending",
+                     version: int = 1, parent_draft_id: str | None = None,
+                     revision_prompt: str = "", created_by: str = "agent") -> str:
+        did = f"draft-{uuid.uuid4().hex[:12]}"
+        ts = now_iso()
+        with self._lock:
+            with self.conn:
+                self.conn.execute(
+                    """INSERT INTO project_drafts
+                       (id, project_id, conversation_id, phase, title, summary, draft_data,
+                        write_plan, status, version, parent_draft_id, revision_prompt,
+                        created_by, created_at)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                    (did, project_id, conversation_id, phase, title, summary,
+                     dumps(draft_data), dumps(write_plan or []), status, version,
+                     parent_draft_id, revision_prompt, created_by, ts),
+                )
+        return did
+
+    def get_draft(self, draft_id: str) -> dict | None:
+        row = self.conn.execute("SELECT * FROM project_drafts WHERE id=?", (draft_id,)).fetchone()
+        return self._draft_from_row(row)
+
+    def list_drafts(self, project_id: str, phase: str | None = None, status: str | None = None) -> list[dict]:
+        sql = "SELECT * FROM project_drafts WHERE project_id=?"
+        params: list = [project_id]
+        if phase:
+            sql += " AND phase=?"
+            params.append(phase)
+        if status:
+            sql += " AND status=?"
+            params.append(status)
+        sql += " ORDER BY version ASC"
+        rows = self.conn.execute(sql, params).fetchall()
+        return [d for d in (self._draft_from_row(r) for r in rows) if d]
+
+    def update_draft(self, draft_id: str, **fields) -> None:
+        allowed = {"status", "title", "summary", "draft_data", "write_plan",
+                   "revision_prompt", "confirmed_at", "rejected_at"}
+        sets, params = [], []
+        for k, v in fields.items():
+            if k not in allowed:
+                continue
+            if k in ("draft_data", "write_plan"):
+                v = dumps(v)
+            sets.append(f"{k}=?")
+            params.append(v)
+        if not sets:
+            return
+        params.append(draft_id)
+        with self._lock:
+            with self.conn:
+                self.conn.execute(f"UPDATE project_drafts SET {', '.join(sets)} WHERE id=?", params)
+
+    def supersede_pending_drafts(self, project_id: str, phase: str, except_id: str | None = None) -> int:
+        """把同 phase 的 pending 草案转为 superseded（生成新版本时调用，§13）。返回受影响行数。"""
+        sql = "UPDATE project_drafts SET status='superseded' WHERE project_id=? AND phase=? AND status='pending'"
+        params: list = [project_id, phase]
+        if except_id:
+            sql += " AND id<>?"
+            params.append(except_id)
+        with self._lock:
+            with self.conn:
+                cur = self.conn.execute(sql, params)
+                return cur.rowcount
+
+    @staticmethod
+    def _draft_from_row(row) -> dict | None:
+        if not row:
+            return None
+        keys = row.keys()
+        dd_raw = loads(row["draft_data"], {})
+        wp_raw = loads(row["write_plan"], [])
+        return {
+            "id": row["id"], "project_id": row["project_id"],
+            "conversation_id": row["conversation_id"], "phase": row["phase"],
+            "title": row["title"], "summary": row["summary"],
+            "draft_data": dd_raw if isinstance(dd_raw, dict) else {},
+            "write_plan": wp_raw if isinstance(wp_raw, list) else [],
+            "status": row["status"], "version": row["version"],
+            "parent_draft_id": row["parent_draft_id"], "revision_prompt": row["revision_prompt"],
+            "created_by": row["created_by"], "created_at": row["created_at"],
+            "confirmed_at": row["confirmed_at"] if "confirmed_at" in keys else None,
+            "rejected_at": row["rejected_at"] if "rejected_at" in keys else None,
+        }
+
+    def list_chapters(self, project_id: str) -> list[ChapterResponse]:
+        with self._lock:
+            rows = self.conn.execute("SELECT * FROM chapters WHERE project_id = ? ORDER BY chapter_order ASC", (project_id,)).fetchall()
+            return [self._chapter_from_row(row) for row in rows]
+
+    def get_chapter(self, project_id: str, chapter_id: str) -> ChapterResponse:
+        with self._lock:
+            row = self.conn.execute("SELECT * FROM chapters WHERE project_id = ? AND id = ?", (project_id, chapter_id)).fetchone()
+            if not row:
+                raise KeyError(f"Chapter not found: {chapter_id}")
+            return self._chapter_from_row(row)
+
+    def update_chapter(self, project_id: str, chapter_id: str, content: str, status: str | None = None, title: str | None = None, chapter_order: int | None = None) -> ChapterResponse:
+        with self._lock:
+            timestamp = now_iso()
+            current = self.get_chapter(project_id, chapter_id)
+            next_status = status or current.status
+            next_title = current.title if title is None else (title.strip() or current.title)
+            next_order = current.chapter_order if chapter_order is None else int(chapter_order)
+            with self.conn:
+                self.conn.execute(
+                    "UPDATE chapters SET content = ?, status = ?, title = ?, chapter_order = ?, updated_at = ? WHERE project_id = ? AND id = ?",
+                    (content, next_status, next_title, next_order, timestamp, project_id, chapter_id),
+                )
+            return self.get_chapter(project_id, chapter_id)
+
+    def reorder_chapters(self, project_id: str, ordered_chapter_ids: list[str]) -> list[ChapterResponse]:
+        """按传入顺序批量更新各章 chapter_order（1..N），事务内完成保证一致性。
+
+        - 项目不存在抛 KeyError；
+        - 传入的 id 集合必须与项目当前章节 id 集合完全一致，否则抛 ValueError；
+        - 空列表合法（项目本身无章节时）。
+        """
+        with self._lock:
+            self.ensure_project(project_id)
+            existing_rows = self.conn.execute(
+                "SELECT id FROM chapters WHERE project_id = ?",
+                (project_id,),
+            ).fetchall()
+            existing_ids = {row["id"] for row in existing_rows}
+            ordered_ids = [cid for cid in ordered_chapter_ids if cid]
+            if set(ordered_ids) != existing_ids:
+                raise ValueError("ordered_chapter_ids must match existing chapter ids exactly")
+            timestamp = now_iso()
+            with self.conn:
+                for index, chapter_id in enumerate(ordered_ids, start=1):
+                    self.conn.execute(
+                        "UPDATE chapters SET chapter_order = ?, updated_at = ? WHERE project_id = ? AND id = ?",
+                        (index, timestamp, project_id, chapter_id),
+                    )
+            return self.list_chapters(project_id)
+
+    def set_chapter_status(self, project_id: str, chapter_id: str, status: str) -> ChapterResponse:
+        """便捷方法：仅切换章节状态。状态取值限定为 draft/reviewing/revised/locked。
+
+        章节不存在抛 KeyError；非法状态值抛 ValueError。
+        """
+        allowed = {"draft", "reviewing", "revised", "locked"}
+        if status not in allowed:
+            raise ValueError(f"invalid status: {status}; allowed: {sorted(allowed)}")
+        with self._lock:
+            current = self.get_chapter(project_id, chapter_id)
+            timestamp = now_iso()
+            with self.conn:
+                self.conn.execute(
+                    "UPDATE chapters SET status = ?, updated_at = ? WHERE project_id = ? AND id = ?",
+                    (status, timestamp, project_id, chapter_id),
+                )
+            return self.get_chapter(project_id, chapter_id)
+
+    def delete_project(self, project_id: str) -> None:
+        """删除项目及其全部关联数据。
+
+        关联表（均按 project_id 过滤）：messages、agent_runs、diagnoses、revisions、
+        retrieval_runs、story_assets、chapters、conversations、workspace_contexts、
+        project_material_libraries，最后删 projects 主表。项目不存在抛 KeyError。
+        """
+        with self._lock:
+            row = self.conn.execute("SELECT id FROM projects WHERE id = ?", (project_id,)).fetchone()
+            if not row:
+                raise KeyError(f"Project not found: {project_id}")
+            with self.conn:
+                self.conn.execute("DELETE FROM messages WHERE project_id = ?", (project_id,))
+                self.conn.execute("DELETE FROM retrieval_runs WHERE project_id = ?", (project_id,))
+                self.conn.execute("DELETE FROM revisions WHERE project_id = ?", (project_id,))
+                self.conn.execute("DELETE FROM diagnoses WHERE project_id = ?", (project_id,))
+                self.conn.execute("DELETE FROM agent_runs WHERE project_id = ?", (project_id,))
+                self.conn.execute("DELETE FROM story_assets WHERE project_id = ?", (project_id,))
+                self.conn.execute("DELETE FROM chapters WHERE project_id = ?", (project_id,))
+                self.conn.execute("DELETE FROM chapter_summaries WHERE project_id = ?", (project_id,))
+                self.conn.execute("DELETE FROM foreshadowing_events WHERE project_id = ?", (project_id,))
+                self.conn.execute("DELETE FROM foreshadows WHERE project_id = ?", (project_id,))
+                self.conn.execute("DELETE FROM chapter_outlines WHERE project_id = ?", (project_id,))
+                self.conn.execute("DELETE FROM character_states WHERE project_id = ?", (project_id,))
+                self.conn.execute("DELETE FROM character_relationships WHERE project_id = ?", (project_id,))
+                self.conn.execute("DELETE FROM characters WHERE project_id = ?", (project_id,))
+                self.conn.execute("DELETE FROM volumes WHERE project_id = ?", (project_id,))
+                self.conn.execute("DELETE FROM conversations WHERE project_id = ?", (project_id,))
+                self.conn.execute("DELETE FROM workspace_contexts WHERE project_id = ?", (project_id,))
+                self.conn.execute("DELETE FROM project_material_libraries WHERE project_id = ?", (project_id,))
+                self.conn.execute("DELETE FROM projects WHERE id = ?", (project_id,))
+            if project_id == "demo-project":
+                self._demo_seed_ready = False
+
+    def delete_chapter(self, project_id: str, chapter_id: str) -> None:
+        """删除章节，并清理按 chapter_id 关联的 diagnoses/revisions/retrieval_runs。
+
+        如果 workspace_contexts 中该项目的 chapter_id 指向被删章节，将其重置为
+        该项目剩余章节的第一章 id（无剩余章节则为 None）。章节不存在抛 KeyError。
+        """
+        with self._lock:
+            row = self.conn.execute(
+                "SELECT id FROM chapters WHERE project_id = ? AND id = ?",
+                (project_id, chapter_id),
+            ).fetchone()
+            if not row:
+                raise KeyError(f"Chapter not found: {chapter_id}")
+            context_row = self.conn.execute(
+                "SELECT chapter_id FROM workspace_contexts WHERE project_id = ?",
+                (project_id,),
+            ).fetchone()
+            need_reset_context = bool(context_row and context_row["chapter_id"] == chapter_id)
+            with self.conn:
+                self.conn.execute("DELETE FROM retrieval_runs WHERE chapter_id = ?", (chapter_id,))
+                self.conn.execute("DELETE FROM revisions WHERE chapter_id = ?", (chapter_id,))
+                self.conn.execute("DELETE FROM diagnoses WHERE chapter_id = ?", (chapter_id,))
+                self.conn.execute("DELETE FROM chapter_summaries WHERE chapter_id = ?", (chapter_id,))
+                self.conn.execute("DELETE FROM foreshadowing_events WHERE chapter_id = ?", (chapter_id,))
+                self.conn.execute("DELETE FROM chapter_outlines WHERE chapter_id = ?", (chapter_id,))
+                self.conn.execute("DELETE FROM character_states WHERE chapter_id = ?", (chapter_id,))
+                self.conn.execute("DELETE FROM chapters WHERE project_id = ? AND id = ?", (project_id, chapter_id))
+                if need_reset_context:
+                    next_chapter_row = self.conn.execute(
+                        "SELECT id FROM chapters WHERE project_id = ? ORDER BY chapter_order ASC LIMIT 1",
+                        (project_id,),
+                    ).fetchone()
+                    next_chapter_id = next_chapter_row["id"] if next_chapter_row else None
+                    self.conn.execute(
+                        "UPDATE workspace_contexts SET chapter_id = ?, updated_at = ? WHERE project_id = ?",
+                        (next_chapter_id, now_iso(), project_id),
+                    )
+
+    def _chapter_from_row(self, row: sqlite3.Row) -> ChapterResponse:
+        content = row["content"] or ""
+        volume_id = row["volume_id"] if "volume_id" in row.keys() else None
+        return ChapterResponse(id=row["id"], projectId=row["project_id"], title=row["title"], chapterOrder=row["chapter_order"], wordCount=len(content), status=row["status"], content=content, volumeId=volume_id, updatedAt=row["updated_at"])
+
+    # ─── 章节摘要（里程碑 3 L4 滚动记忆） ──────────────────
+
+    def get_chapter_summary(self, chapter_id: str) -> dict | None:
+        """读取单章摘要，key_events/characters_present/foreshadowing_progress 解析为 JSON。
+        无则返回 None。"""
+        row = self.conn.execute(
+            "SELECT * FROM chapter_summaries WHERE chapter_id = ?",
+            (chapter_id,),
+        ).fetchone()
+        if not row:
+            return None
+        return {
+            "chapter_id": row["chapter_id"],
+            "project_id": row["project_id"],
+            "summary": row["summary"] or "",
+            "key_events": loads(row["key_events"], []),
+            "characters_present": loads(row["characters_present"], []),
+            "foreshadowing_progress": loads(row["foreshadowing_progress"], []),
+            "token_count": int(row["token_count"] or 0),
+            "source_text_length": int(row["source_text_length"] or 0),
+            "created_at": row["created_at"],
+            "updated_at": row["updated_at"],
+        }
+
+    def save_chapter_summary(
+        self,
+        chapter_id: str,
+        project_id: str,
+        summary: str,
+        key_events: list,
+        characters_present: list,
+        foreshadowing_progress: list,
+        source_text_length: int,
+    ) -> dict:
+        """INSERT OR REPLACE 一章摘要。token_count 按中文经验 len/1.5 估算。"""
+        with self._lock:
+            timestamp = now_iso()
+            token_count = int(len(summary or "") / 1.5)
+            with self.conn:
+                self.conn.execute(
+                    """
+                    INSERT OR REPLACE INTO chapter_summaries
+                        (chapter_id, project_id, summary, key_events, characters_present,
+                         foreshadowing_progress, token_count, source_text_length,
+                         created_at, updated_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        chapter_id,
+                        project_id,
+                        (summary or "").strip(),
+                        dumps(key_events or []),
+                        dumps(characters_present or []),
+                        dumps(foreshadowing_progress or []),
+                        token_count,
+                        int(source_text_length or 0),
+                        timestamp,
+                        timestamp,
+                    ),
+                )
+            return {
+                "chapter_id": chapter_id,
+                "project_id": project_id,
+                "summary": summary,
+                "key_events": key_events or [],
+                "characters_present": characters_present or [],
+                "foreshadowing_progress": foreshadowing_progress or [],
+                "token_count": token_count,
+                "source_text_length": int(source_text_length or 0),
+            }
+
+    def list_chapter_summaries(self, project_id: str) -> list[dict]:
+        """JOIN chapters 拿 chapter_order，按 order 升序返回。无摘要的章节不出现。"""
+        rows = self.conn.execute(
+            """
+            SELECT s.*, c.chapter_order AS chapter_order, c.title AS chapter_title
+            FROM chapter_summaries s
+                JOIN chapters c ON c.id = s.chapter_id AND c.project_id = s.project_id
+            WHERE s.project_id = ?
+            ORDER BY c.chapter_order ASC
+            """,
+            (project_id,),
+        ).fetchall()
+        out: list[dict] = []
+        for row in rows:
+            out.append(
+                {
+                    "chapter_id": row["chapter_id"],
+                    "project_id": row["project_id"],
+                    "summary": row["summary"] or "",
+                    "key_events": loads(row["key_events"], []),
+                    "characters_present": loads(row["characters_present"], []),
+                    "foreshadowing_progress": loads(row["foreshadowing_progress"], []),
+                    "token_count": int(row["token_count"] or 0),
+                    "source_text_length": int(row["source_text_length"] or 0),
+                    "chapter_order": int(row["chapter_order"] or 0),
+                    "chapter_title": row["chapter_title"] or "",
+                }
+            )
+        return out
+
+    def list_story_assets(self, project_id: str) -> list[StoryAssetResponse]:
+        with self._lock:
+            rows = self.conn.execute("SELECT * FROM story_assets WHERE project_id = ? ORDER BY sort_order ASC", (project_id,)).fetchall()
+        def _struct(d):
+            import json
+            if isinstance(d, dict):
+                return d
+            if not isinstance(d, str) or not d:
+                return {}
+            try:
+                v = json.loads(d)
+                return v if isinstance(v, dict) else {}
+            except Exception:
+                return {}
+        return [StoryAssetResponse(
+            id=row["id"], projectId=row["project_id"], type=row["type"],
+            title=row["title"], content=row["content"],
+            subtype=row["subtype"] if "subtype" in row.keys() else "",
+            structured_data=_struct(row["structured_data"] if "structured_data" in row.keys() else None),
+            sortOrder=row["sort_order"],
+        ) for row in rows]
+
+    # ─── 里程碑 5-2：层级资产 CRUD（卷/角色/关系/角色状态/章纲/伏笔） ────
+
+    _HIER_JSON_COLUMNS: dict[str, tuple[str, ...]] = {
+        "volumes": ("emotion_curve", "arc_changes"),
+        "characters": ("aliases", "world_rule_refs"),
+        "chapter_outlines": ("scene_sequence", "info_release", "foreshadow_actions", "participants"),
+        "foreshadows": ("bound_characters", "advance_nodes"),
+    }
+
+    @staticmethod
+    def _row_dict(row: sqlite3.Row | None) -> dict:
+        return {k: row[k] for k in row.keys()} if row else {}
+
+    @staticmethod
+    def _camel_to_snake(s: str) -> str:
+        import re
+        return re.sub(r'([A-Z])', r'_\1', s).lower()
+
+    def _hier_decode(self, table: str, d: dict) -> dict:
+        for col in self._HIER_JSON_COLUMNS.get(table, ()):
+            if col in d and isinstance(d[col], str):
+                d[col] = loads(d[col], {} if col == "arc_changes" else [])
+        return camelize(d)
+
+    def _hier_upsert(self, table: str, id_col: str, project_id: str, row_id: str,
+                     payload: dict, allowed: tuple[str, ...]) -> dict:
+        """通用层级表 upsert。按 allowed 白名单写入；JSON 列自动序列化。"""
+        json_cols = self._HIER_JSON_COLUMNS.get(table, ())
+        payload = {self._camel_to_snake(k): v for k, v in payload.items()}
+        with self._lock:
+            timestamp = now_iso()
+            existing = self.conn.execute(
+                f"SELECT 1 FROM {table} WHERE {id_col} = ?", (row_id,)
+            ).fetchone()
+            values: dict = {id_col: row_id, "project_id": project_id}
+            for col in allowed:
+                if col in payload and payload[col] is not None:
+                    values[col] = dumps(payload[col]) if col in json_cols else payload[col]
+            with self.conn:
+                if existing:
+                    values["updated_at"] = timestamp
+                    set_sql = ", ".join(f"{k} = ?" for k in values if k != id_col)
+                    self.conn.execute(
+                        f"UPDATE {table} SET {set_sql} WHERE {id_col} = ?",
+                        tuple(v for k, v in values.items() if k != id_col) + (row_id,),
+                    )
+                else:
+                    values["created_at"] = timestamp
+                    values["updated_at"] = timestamp
+                    cols_sql = ", ".join(values.keys())
+                    self.conn.execute(
+                        f"INSERT INTO {table} ({cols_sql}) VALUES ({', '.join('?' for _ in values)})",
+                        tuple(values.values()),
+                    )
+            row = self.conn.execute(f"SELECT * FROM {table} WHERE {id_col} = ?", (row_id,)).fetchone()
+            return self._hier_decode(table, self._row_dict(row))
+
+    # ── 卷 ──
+    def list_volumes(self, project_id: str) -> list[dict]:
+        with self._lock:
+            rows = self.conn.execute("SELECT * FROM volumes WHERE project_id = ? ORDER BY volume_order ASC", (project_id,)).fetchall()
+            return [self._hier_decode("volumes", self._row_dict(r)) for r in rows]
+
+    def upsert_volume(self, project_id: str, volume_id: str, payload: dict) -> dict:
+        return self._hier_upsert("volumes", "id", project_id, volume_id, payload,
+            ("title", "volume_order", "volume_function", "start_state", "volume_goal",
+             "volume_obstacle", "climax_payoff", "volume_end_change", "emotion_curve", "arc_changes"))
+
+    def delete_volume(self, project_id: str, volume_id: str) -> None:
+        with self._lock:
+            with self.conn:
+                cur = self.conn.execute("DELETE FROM volumes WHERE project_id = ? AND id = ?", (project_id, volume_id))
+            if cur.rowcount == 0:
+                raise KeyError(f"Volume not found: {volume_id}")
+
+    # ── 角色卡 ──
+    def list_characters(self, project_id: str) -> list[dict]:
+        with self._lock:
+            rows = self.conn.execute("SELECT * FROM characters WHERE project_id = ? ORDER BY sort_order ASC", (project_id,)).fetchall()
+        # 按 id 去重：防御历史脏数据（同 id 重复行），避免前端 React key 撞车
+        seen: set[str] = set()
+        result = []
+        for r in rows:
+            item = self._hier_decode("characters", self._row_dict(r))
+            cid = item.get("id")
+            if cid:
+                if cid in seen:
+                    continue
+                seen.add(cid)
+            result.append(item)
+        return result
+
+    def upsert_character(self, project_id: str, character_id: str, payload: dict) -> dict:
+        return self._hier_upsert("characters", "id", project_id, character_id, payload,
+            ("name", "story_role", "faction", "primary_function", "secondary_function",
+             "entry_necessity", "external_goal", "internal_gap", "fear_loss", "false_belief",
+             "true_need", "default_strategy", "decision_bias", "bottom_line",
+             "breakdown_trigger", "pressure_default", "arc_start", "arc_vol1", "arc_mid",
+             "arc_end", "aliases", "world_rule_refs", "sort_order"))
+
+    def delete_character(self, project_id: str, character_id: str) -> None:
+        with self._lock:
+            with self.conn:
+                cur = self.conn.execute("DELETE FROM characters WHERE project_id = ? AND id = ?", (project_id, character_id))
+            if cur.rowcount == 0:
+                raise KeyError(f"Character not found: {character_id}")
+
+    # ── 角色关系（4 维张力） ──
+    def list_relationships(self, project_id: str) -> list[dict]:
+        with self._lock:
+            rows = self.conn.execute("SELECT * FROM character_relationships WHERE project_id = ?", (project_id,)).fetchall()
+            return [camelize(self._row_dict(r)) for r in rows]
+
+    def upsert_relationship(self, project_id: str, rel_id: str, payload: dict) -> dict:
+        return self._hier_upsert("character_relationships", "id", project_id, rel_id, payload,
+            ("character_id_a", "character_id_b", "rel_type", "rel_label",
+             "interest", "emotion", "power", "information", "strength", "status"))
+
+    def delete_relationship(self, project_id: str, rel_id: str) -> None:
+        with self._lock:
+            with self.conn:
+                self.conn.execute("DELETE FROM character_relationships WHERE project_id = ? AND id = ?", (project_id, rel_id))
+
+    # ── 每章角色状态（动态演进） ──
+    def list_character_states_for_chapter(self, chapter_id: str) -> list[dict]:
+        with self._lock:
+            rows = self.conn.execute("SELECT * FROM character_states WHERE chapter_id = ?", (chapter_id,)).fetchall()
+            return [camelize(self._row_dict(r)) for r in rows]
+
+    def upsert_character_state(self, project_id: str, state_id: str, payload: dict) -> dict:
+        """INSERT OR REPLACE（UNIQUE(character_id, chapter_id) 兜底幂等）。"""
+        payload = {self._camel_to_snake(k): v for k, v in payload.items()}
+        with self._lock:
+            timestamp = now_iso()
+            values = {"id": state_id, "project_id": project_id}
+            for col in ("character_id", "chapter_id", "current_identity", "current_goal",
+                        "current_resource", "current_relationship_change",
+                        "current_public_image", "current_secret", "last_major_change_chapter"):
+                if col in payload and payload[col] is not None:
+                    values[col] = payload[col]
+            values["created_at"] = timestamp
+            values["updated_at"] = timestamp
+            cols_sql = ", ".join(values.keys())
+            with self.conn:
+                self.conn.execute(
+                    f"INSERT OR REPLACE INTO character_states ({cols_sql}) VALUES ({', '.join('?' for _ in values)})",
+                    tuple(values.values()),
+                )
+            row = self.conn.execute("SELECT * FROM character_states WHERE id = ?", (state_id,)).fetchone()
+            return self._row_dict(row)
+
+    # ── 章纲（与 chapter 1:1） ──
+    def get_chapter_outline(self, chapter_id: str) -> dict | None:
+        row = self.conn.execute("SELECT * FROM chapter_outlines WHERE chapter_id = ?", (chapter_id,)).fetchone()
+        return self._hier_decode("chapter_outlines", self._row_dict(row)) if row else None
+
+    def upsert_chapter_outline(self, project_id: str, chapter_id: str, payload: dict) -> dict:
+        return self._hier_upsert("chapter_outlines", "chapter_id", project_id, chapter_id, payload,
+            ("chapter_function", "protagonist_goal", "external_obstacle", "internal_obstacle",
+             "scene_sequence", "info_release", "payoff_beat", "foreshadow_actions",
+             "chapter_end_hook", "state_change", "participants", "status"))
+
+    # ── 伏笔主表 ──
+    def list_foreshadows(self, project_id: str) -> list[dict]:
+        with self._lock:
+            rows = self.conn.execute("SELECT * FROM foreshadows WHERE project_id = ? ORDER BY sort_order ASC", (project_id,)).fetchall()
+        # 按 id 去重：防御历史脏数据（同 id 重复行），避免前端 React key 撞车
+        seen: set[str] = set()
+        result = []
+        for r in rows:
+            item = self._hier_decode("foreshadows", self._row_dict(r))
+            fid = item.get("id")
+            if fid:
+                if fid in seen:
+                    continue
+                seen.add(fid)
+            result.append(item)
+        return result
+
+    def upsert_foreshadow(self, project_id: str, foreshadow_id: str, payload: dict) -> dict:
+        return self._hier_upsert("foreshadows", "id", project_id, foreshadow_id, payload,
+            ("code", "layer", "foreshadow_type", "title", "surface_trace", "true_pointer",
+             "misdirection", "bound_characters", "bound_world_rule", "resolve_target_emotion",
+             "status", "planted_chapter_id", "advance_nodes", "target_resolve_chapter_id", "sort_order"))
+
+    def delete_foreshadow(self, project_id: str, foreshadow_id: str) -> None:
+        with self._lock:
+            with self.conn:
+                cur = self.conn.execute("DELETE FROM foreshadows WHERE project_id = ? AND id = ?", (project_id, foreshadow_id))
+            if cur.rowcount == 0:
+                raise KeyError(f"Foreshadow not found: {foreshadow_id}")
+
+    def get_context(self, project_id: str) -> WorkspaceContext:
+        with self._lock:
+            row = self.conn.execute("SELECT * FROM workspace_contexts WHERE project_id = ?", (project_id,)).fetchone()
+            if not row:
+                timestamp = now_iso()
+                conversation_id = f"conv-{uuid.uuid4().hex[:12]}"
+                with self.conn:
+                    self.conn.execute(
+                        "INSERT OR IGNORE INTO conversations (id, project_id, title, created_at, updated_at) VALUES (?, ?, ?, ?, ?)",
+                        (conversation_id, project_id, "默认会话", timestamp, timestamp),
+                    )
+                    self.conn.execute(
+                        """
+                        INSERT OR IGNORE INTO workspace_contexts
+                            (project_id, active_panel, conversation_id, selected_paragraph_ids, active_material_library_ids, updated_at)
+                        VALUES (?, ?, ?, ?, ?, ?)
+                        """,
+                        (project_id, "dashboard", conversation_id, "[]", "[]", timestamp),
+                    )
+                row = self.conn.execute("SELECT * FROM workspace_contexts WHERE project_id = ?", (project_id,)).fetchone()
+        if not row:
+            raise KeyError(f"Workspace context not found: {project_id}")
+        if not row["chapter_id"] or not row["conversation_id"]:
+            default_chapter = row["chapter_id"] or self._default_chapter_id(project_id)
+            default_conversation = row["conversation_id"] or self._ensure_conversation(project_id)
+            timestamp = now_iso()
+            with self.conn:
+                self.conn.execute(
+                    """
+                    UPDATE workspace_contexts
+                    SET chapter_id = ?, conversation_id = ?, updated_at = ?
+                    WHERE project_id = ?
+                    """,
+                    (default_chapter, default_conversation, timestamp, project_id),
+                )
+            row = self.conn.execute("SELECT * FROM workspace_contexts WHERE project_id = ?", (project_id,)).fetchone()
+        return WorkspaceContext(projectId=row["project_id"], chapterId=row["chapter_id"], activePanel=row["active_panel"], conversationId=row["conversation_id"], selectedText=row["selected_text"], selectedParagraphIds=loads(row["selected_paragraph_ids"], []), activeMaterialLibraryIds=loads(row["active_material_library_ids"], []), activeAgentRunId=row["active_agent_run_id"])
+
+    def _default_chapter_id(self, project_id: str) -> str | None:
+        row = self.conn.execute(
+            "SELECT id FROM chapters WHERE project_id = ? ORDER BY chapter_order DESC LIMIT 1",
+            (project_id,),
+        ).fetchone()
+        return row["id"] if row else None
+
+    def _ensure_conversation(self, project_id: str) -> str:
+        with self._lock:
+            row = self.conn.execute(
+                "SELECT id FROM conversations WHERE project_id = ? ORDER BY updated_at DESC LIMIT 1",
+                (project_id,),
+            ).fetchone()
+            if row:
+                return row["id"]
+            timestamp = now_iso()
+            conversation_id = f"conv-{uuid.uuid4().hex[:12]}"
+            with self.conn:
+                self.conn.execute(
+                    "INSERT INTO conversations (id, project_id, title, created_at, updated_at) VALUES (?, ?, ?, ?, ?)",
+                    (conversation_id, project_id, "默认会话", timestamp, timestamp),
+                )
+            return conversation_id
+
+    def update_context(self, project_id: str, **updates: Any) -> WorkspaceContext:
+        with self._lock:
+            current = self.get_context(project_id)
+            data = current.model_dump(by_alias=True)
+            for key, value in updates.items():
+                if value is not None:
+                    data[key] = value
+            timestamp = now_iso()
+            with self.conn:
+                self.conn.execute(
+                    """
+                    UPDATE workspace_contexts
+                    SET chapter_id = ?, active_panel = ?, conversation_id = ?, selected_text = ?,
+                        selected_paragraph_ids = ?, active_material_library_ids = ?, active_agent_run_id = ?, updated_at = ?
+                    WHERE project_id = ?
+                    """,
+                    (data.get("chapterId"), data.get("activePanel") or "dashboard", data.get("conversationId"), data.get("selectedText"), dumps(data.get("selectedParagraphIds") or []), dumps(data.get("activeMaterialLibraryIds") or []), data.get("activeAgentRunId"), timestamp, project_id),
+                )
+            return self.get_context(project_id)
+
+    def sync_project_libraries(self, project_id: str, library_ids: list[str]) -> None:
+        with self._lock:
+            timestamp = now_iso()
+            with self.conn:
+                self.conn.execute("DELETE FROM project_material_libraries WHERE project_id = ?", (project_id,))
+                for library_id in library_ids:
+                    self.conn.execute("INSERT OR IGNORE INTO project_material_libraries (project_id, library_id, purpose, created_at) VALUES (?, ?, ?, ?)", (project_id, library_id, "fusion", timestamp))
+        # TODO 统一关联表为单一真相源（里程碑后续）
+
+    def get_project_library_ids(self, project_id: str) -> list[str]:
+        # 关联表单一真相源在 materials.db（material_service 维护），workspace 侧只读引用，
+        # 不再自己维护 project_material_libraries，避免双写不同步（修问题7）。
+        try:
+            return [lib.id for lib in self.material_service.list_libraries_for_project(project_id)]
+        except Exception:
+            return []
+
+    def add_message(self, project_id: str, conversation_id: str | None, role: str, content: str, metadata: dict[str, Any] | None = None) -> ConversationMessageResponse:
+        with self._lock:
+            timestamp = now_iso()
+            content = (content or "").strip()
+            max_chars = 12000
+            if len(content) > max_chars:
+                content = content[:max_chars] + "\n\n[系统提示：消息超过上下文上限，已截断。]"
+                metadata = {**(metadata or {}), "truncated": True, "maxChars": max_chars}
+            if not conversation_id:
+                conversation_id = self.get_context(project_id).conversation_id or f"conv-{uuid.uuid4().hex[:12]}"
+            if not self.conn.execute("SELECT id FROM conversations WHERE id = ?", (conversation_id,)).fetchone():
+                with self.conn:
+                    self.conn.execute("INSERT INTO conversations (id, project_id, title, created_at, updated_at) VALUES (?, ?, ?, ?, ?)", (conversation_id, project_id, "工作台会话", timestamp, timestamp))
+            message_id = f"msg-{uuid.uuid4().hex[:12]}"
+            with self.conn:
+                self.conn.execute("INSERT INTO messages (id, conversation_id, project_id, role, content, metadata, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)", (message_id, conversation_id, project_id, role, content, dumps(metadata or {}), timestamp))
+                self.conn.execute("UPDATE conversations SET updated_at = ? WHERE id = ?", (timestamp, conversation_id))
+            row = self.conn.execute("SELECT * FROM messages WHERE id = ?", (message_id,)).fetchone()
+            return self._message_from_row(row)
+
+    def list_messages(self, project_id: str, conversation_id: str | None = None) -> list[ConversationMessageResponse]:
+        if conversation_id:
+            rows = self.conn.execute("SELECT * FROM messages WHERE project_id = ? AND conversation_id = ? ORDER BY created_at ASC LIMIT 80", (project_id, conversation_id)).fetchall()
+        else:
+            rows = self.conn.execute("SELECT * FROM messages WHERE project_id = ? ORDER BY created_at ASC LIMIT 80", (project_id,)).fetchall()
+        return [self._message_from_row(row) for row in rows]
+
+    def _message_from_row(self, row: sqlite3.Row) -> ConversationMessageResponse:
+        return ConversationMessageResponse(id=row["id"], conversationId=row["conversation_id"], projectId=row["project_id"], role=row["role"], content=row["content"], createdAt=row["created_at"], metadata=loads(row["metadata"], {}))
+
+    def create_run(self, project_id: str, chapter_id: str | None, kind: str, goal: str, context: WorkspaceContext | None, input_payload: dict[str, Any]) -> AgentRunResponse:
+        with self._lock:
+            timestamp = now_iso()
+            run_id = f"run-{uuid.uuid4().hex[:12]}"
+            snapshot = context.model_dump(by_alias=True) if context else self.get_context(project_id).model_dump(by_alias=True)
+            with self.conn:
+                self.conn.execute(
+                    """
+                    INSERT INTO agent_runs (id, project_id, chapter_id, kind, status, goal, context_snapshot, input_payload, result_payload, result_summary, error, created_at, updated_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (run_id, project_id, chapter_id, kind, "running", goal, dumps(snapshot), dumps(input_payload), "{}", "", "", timestamp, timestamp),
+                )
+            self.update_context(project_id, activeAgentRunId=run_id)
+            return self.get_run(run_id)
+
+    def complete_run(self, run_id: str, result_payload: dict[str, Any], result_summary: str) -> AgentRunResponse:
+        with self._lock:
+            timestamp = now_iso()
+            with self.conn:
+                self.conn.execute("UPDATE agent_runs SET status = ?, result_payload = ?, result_summary = ?, updated_at = ? WHERE id = ?", ("succeeded", dumps(result_payload), result_summary, timestamp, run_id))
+            return self.get_run(run_id)
+
+    def fail_run(self, run_id: str, error: str) -> AgentRunResponse:
+        with self._lock:
+            timestamp = now_iso()
+            with self.conn:
+                self.conn.execute("UPDATE agent_runs SET status = ?, error = ?, result_summary = ?, updated_at = ? WHERE id = ?", ("failed", error, error, timestamp, run_id))
+            return self.get_run(run_id)
+
+    def get_run(self, run_id: str) -> AgentRunResponse:
+        row = self.conn.execute("SELECT * FROM agent_runs WHERE id = ?", (run_id,)).fetchone()
+        if not row:
+            raise KeyError(f"Run not found: {run_id}")
+        return self._run_from_row(row)
+
+    def list_agent_runs(self, project_id: str) -> list[AgentRunResponse]:
+        rows = self.conn.execute("SELECT * FROM agent_runs WHERE project_id = ? ORDER BY created_at DESC LIMIT 20", (project_id,)).fetchall()
+        return [self._run_from_row(row) for row in rows]
+
+    def _run_from_row(self, row: sqlite3.Row) -> AgentRunResponse:
+        return AgentRunResponse(id=row["id"], projectId=row["project_id"], chapterId=row["chapter_id"], kind=row["kind"], status=row["status"], goal=row["goal"], resultSummary=row["result_summary"], createdAt=row["created_at"], updatedAt=row["updated_at"])
+
+    def save_diagnosis(self, run_id: str, project_id: str, chapter_id: str | None, source_text: str, diagnosis: dict[str, Any]) -> None:
+        with self._lock:
+            with self.conn:
+                self.conn.execute("INSERT INTO diagnoses (id, run_id, project_id, chapter_id, source_text, result_payload, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)", (diagnosis.get("diagnosisId") or f"diag-{uuid.uuid4().hex[:12]}", run_id, project_id, chapter_id, source_text, dumps(diagnosis), now_iso()))
+
+    def save_retrieval(self, run_id: str, project_id: str, chapter_id: str | None, query: str, library_ids: list[str], result: dict[str, Any]) -> None:
+        with self._lock:
+            with self.conn:
+                self.conn.execute("INSERT INTO retrieval_runs (id, run_id, project_id, chapter_id, query, library_ids, result_payload, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)", (f"retrieval-{uuid.uuid4().hex[:12]}", run_id, project_id, chapter_id, query, dumps(library_ids), dumps(result), now_iso()))
+
+    def save_revision(self, run_id: str, project_id: str, chapter_id: str | None, source_text: str, revised_text: str, change_summary: list[str], used_material_ids: list[str], risk_warnings: list[str], diagnosis: dict[str, Any], retrieval: dict[str, Any]) -> RevisionRecordResponse:
+        with self._lock:
+            revision_id = f"rev-{uuid.uuid4().hex[:12]}"
+            timestamp = now_iso()
+            with self.conn:
+                self.conn.execute(
+                    """
+                    INSERT INTO revisions (id, run_id, project_id, chapter_id, source_text, revised_text, change_summary, used_material_ids, risk_warnings, diagnosis_payload, retrieval_payload, created_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (revision_id, run_id, project_id, chapter_id, source_text, revised_text, dumps(change_summary), dumps(used_material_ids), dumps(risk_warnings), dumps(diagnosis), dumps(retrieval), timestamp),
+                )
+            return self.get_revision(revision_id)
+
+    def get_revision(self, revision_id: str) -> RevisionRecordResponse:
+        row = self.conn.execute("SELECT * FROM revisions WHERE id = ?", (revision_id,)).fetchone()
+        if not row:
+            raise KeyError(f"Revision not found: {revision_id}")
+        return self._revision_from_row(row)
+
+    def list_revisions(self, project_id: str) -> list[RevisionRecordResponse]:
+        rows = self.conn.execute("SELECT * FROM revisions WHERE project_id = ? ORDER BY created_at DESC LIMIT 20", (project_id,)).fetchall()
+        return [self._revision_from_row(row) for row in rows]
+
+    def _revision_from_row(self, row: sqlite3.Row) -> RevisionRecordResponse:
+        return RevisionRecordResponse(id=row["id"], runId=row["run_id"], projectId=row["project_id"], chapterId=row["chapter_id"], sourceText=row["source_text"], revisedText=row["revised_text"], changeSummary=loads(row["change_summary"], []), usedMaterialIds=loads(row["used_material_ids"], []), riskWarnings=loads(row["risk_warnings"], []), createdAt=row["created_at"])
+
+    # ─── 伏笔事件（里程碑 4 提取/一致性） ────────────────────
+
+    def record_foreshadowing_event(
+        self,
+        project_id: str,
+        chapter_id: str,
+        chapter_order: int | None,
+        action: str,
+        description: str,
+    ) -> str:
+        """记录一条伏笔事件（planted/resolved），返回事件 id。"""
+        with self._lock:
+            event_id = f"foreshadow-{uuid.uuid4().hex[:12]}"
+            timestamp = now_iso()
+            with self.conn:
+                self.conn.execute(
+                    """
+                    INSERT INTO foreshadowing_events
+                        (id, project_id, chapter_id, chapter_order, action, description, created_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        event_id,
+                        project_id,
+                        chapter_id,
+                        int(chapter_order) if chapter_order is not None else None,
+                        action,
+                        (description or "").strip(),
+                        timestamp,
+                    ),
+                )
+            return event_id
+
+    def clear_foreshadowing_events(self, chapter_id: str) -> None:
+        """删除指定章节的全部伏笔事件（供 extract_and_update 幂等重写本章事件）。
+
+        P1-1：extract_and_update 每次全量回写本章事件，写前必须先清旧记录，
+        否则重复 extract 会把 foreshadowingProgress 翻倍累积。
+        """
+        with self._lock:
+            with self.conn:
+                self.conn.execute(
+                    "DELETE FROM foreshadowing_events WHERE chapter_id = ?",
+                    (chapter_id,),
+                )
+
+    def replace_foreshadowing_events(
+        self,
+        chapter_id: str,
+        project_id: str,
+        events: list[dict],
+    ) -> None:
+        """单事务内全量替换本章伏笔事件（P1-1：clear + record 原子化）。
+
+        events 每条 dict 至少含 chapter_order/action/description。先 DELETE 本章旧事件，
+        再逐条 INSERT，整个过程在一个事务内（with self.conn），失败则整体回滚，
+        避免出现“清空但未写入”的中间态。
+        """
+        with self._lock:
+            timestamp = now_iso()
+            with self.conn:
+                self.conn.execute(
+                    "DELETE FROM foreshadowing_events WHERE chapter_id = ?",
+                    (chapter_id,),
+                )
+                for ev in events or []:
+                    action = ev.get("action")
+                    description = (ev.get("description") or "").strip()
+                    if action not in ("planted", "resolved") or not description:
+                        continue
+                    order = ev.get("chapter_order")
+                    event_id = f"foreshadow-{uuid.uuid4().hex[:12]}"
+                    self.conn.execute(
+                        """
+                        INSERT INTO foreshadowing_events
+                            (id, project_id, chapter_id, chapter_order, action, description, created_at)
+                        VALUES (?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            event_id,
+                            project_id,
+                            chapter_id,
+                            int(order) if order is not None else None,
+                            action,
+                            description,
+                            timestamp,
+                        ),
+                    )
+
+    def list_foreshadowing_events(self, project_id: str) -> list[dict]:
+        """按 chapter_order、created_at 升序返回全部伏笔事件。"""
+        rows = self.conn.execute(
+            """
+            SELECT * FROM foreshadowing_events
+            WHERE project_id = ?
+            ORDER BY COALESCE(chapter_order, 0) ASC, created_at ASC
+            """,
+            (project_id,),
+        ).fetchall()
+        return [
+            {
+                "id": row["id"],
+                "project_id": row["project_id"],
+                "chapter_id": row["chapter_id"],
+                "chapter_order": row["chapter_order"],
+                "action": row["action"],
+                "description": row["description"],
+                "created_at": row["created_at"],
+            }
+            for row in rows
+        ]
+
+    def list_unresolved_foreshadowing(self, project_id: str) -> list[dict]:
+        """返回所有未回收的 planted 事件：planted 列表 − 已在 resolved 中匹配的。
+
+        匹配规则（宽松）：planted.description 与某 resolved.description 文本相似
+        （一方包含另一方，或子串重合），即视为已回收。简化逻辑即可。
+        """
+        events = self.list_foreshadowing_events(project_id)
+        planted = [e for e in events if e.get("action") == "planted"]
+        resolved = [e for e in events if e.get("action") == "resolved"]
+
+        def _similar(a: str, b: str) -> bool:
+            # P1-2：放宽匹配以减少漏报——token 长度阈值 4→3，命中数 ≥2→≥1，
+            # 让“纸条上的笔迹” vs “纸条”这类短词也能匹配上，避免伏笔被误判为未回收。
+            # 整串互为子串仍算相似。
+            a = (a or "").strip()
+            b = (b or "").strip()
+            if not a or not b:
+                return False
+            if a in b or b in a:
+                return True
+            toks_a = [t for t in re.split(r"[，,\s。；;！!？?\-—]+", a) if t and len(t) >= 3]
+            hits = sum(1 for tok in toks_a if tok in b)
+            return hits >= 1
+
+        unresolved: list[dict] = []
+        for p in planted:
+            pdesc = p.get("description", "")
+            if not any(_similar(pdesc, r.get("description", "")) for r in resolved):
+                unresolved.append(p)
+        return unresolved

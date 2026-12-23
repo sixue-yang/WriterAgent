@@ -1,0 +1,16 @@
+langchain-anthropic>=0.3.0
+langchain-openai>=0.3.0
+langchain-core>=0.3.0
+python-dotenv>=1.0.0
+pydantic>=2.10.0
+pyyaml>=6.0.0
+fastapi>=0.115.0
+uvicorn>=0.32.0
+python-multipart>=0.0.12
+
+# 测试
+pytest>=9.1.1
+
+# 说明：2026-07-29 移除 rich（仅旧 CLI 使用）与 langgraph
+# （唯一使用者 chat_graph.py 已删，聊天走 intake_graph/phase_graph）。
+# 如需恢复 LangGraph 编排，重新加回 langgraph>=0.4.0 即可。

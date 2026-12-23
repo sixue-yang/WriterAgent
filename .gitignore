@@ -1,0 +1,37 @@
+# Python
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+.env
+
+# Runtime data
+.runtime/
+*.db
+*.db-shm
+*.db-wal
+
+# Frontend
+node_modules/
+.next/
+out/
+dist/
+build/
+*.tsbuildinfo
+apps/web/output/
+.playwright-cli/
+apps/web/debug-*.cjs
+
+# IDE / OS / local scratch
+.idea/
+.vscode/
+.claude/
+worktrees/
+output/
+*.iml
+.DS_Store
+Thumbs.db
+
+# Large local models and third-party reference repos (never publish in OSS)
+models/
+references/

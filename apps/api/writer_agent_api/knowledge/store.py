@@ -1,0 +1,417 @@
+"""知识系统统一抽象（KnowledgeStore）与阶段 0 桩实现。
+
+详见 docs/知识系统设计方案.md §4.2。
+
+里程碑 1 只定义接口 + 一个从 workspace.story_assets / 前章拼静态上下文的
+最薄实现，供后续里程碑的消费（创作链装配）和演进（图/向量后端）铺路。
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from typing import Protocol
+
+
+@dataclass
+class ChapterIntent:
+    """写前装配的章节意图（里程碑 2 起消费）。"""
+
+    chapter_id: str | None = None
+    goal: str = ""
+
+
+@dataclass
+class WritingContext:
+    """装配结果。sections 为分类文本，text 为拼好的完整上下文。"""
+
+    sections: dict[str, str] = field(default_factory=dict)
+    text: str = ""
+    token_estimate: int = 0
+
+
+@dataclass
+class ExtractResult:
+    """写后提取结果（里程碑 4 实现真实逻辑）。"""
+
+    updated: bool = False
+    notes: str = ""
+
+
+@dataclass
+class Answer:
+    text: str = ""
+
+
+@dataclass
+class Issue:
+    severity: str = "info"  # info / warning / error
+    message: str = ""
+
+
+class KnowledgeStore(Protocol):
+    """知识系统的统一抽象。上层 service 只认这个接口。"""
+
+    async def assemble_context(
+        self, project_id: str, chapter_intent: ChapterIntent | None = None
+    ) -> WritingContext:
+        """写前：组装创作上下文。"""
+        ...
+
+    async def extract_and_update(
+        self, project_id: str, chapter_id: str, chapter_text: str
+    ) -> ExtractResult:
+        """写后：从成稿提取并回写知识。"""
+        ...
+
+    async def query(self, project_id: str, question: str) -> Answer:
+        """自然语言查询。"""
+        ...
+
+    async def verify_consistency(self, project_id: str, chapter_id: str) -> list[Issue]:
+        """一致性检查。"""
+        ...
+
+
+class StubKnowledgeStore:
+    """阶段 0 桩实现：从 workspace 的 story_assets + 前一章正文拼静态上下文。
+
+    - 不做任何 LLM 调用，纯本地拼装。
+    - 不修改任何数据（extract_and_update / verify_consistency 暂为空操作）。
+    - 依赖 WorkspaceService 的同步方法，因此内部是同步实现，但接口声明为 async，
+      以便未来替换为真实的异步后端（SQLite+图+向量）时不破坏上层。
+    """
+
+    def __init__(self, workspace) -> None:
+        # 避免循环 import，workspace 以 duck-typing 注入
+        self._ws = workspace
+
+    def _asset_lines(self, project_id: str) -> list[str]:
+        try:
+            assets = self._ws.list_story_assets(project_id)
+        except Exception:
+            return []
+        grouped: dict[str, list[str]] = {}
+        type_label = {
+            "story_core": "故事核",
+            "worldbuilding": "世界观",
+            "outline": "大纲",
+            "character": "人物",
+            "foreshadow": "伏笔",
+            "note": "笔记",
+        }
+        for a in assets:
+            label = type_label.get(a.type, a.type)
+            grouped.setdefault(label, []).append(f"- {a.title}：{a.content}")
+        lines: list[str] = []
+        for label, items in grouped.items():
+            lines.append(f"【{label}】")
+            lines.extend(items)
+        return lines
+
+    def _previous_chapter_text(self, project_id: str, chapter_intent: ChapterIntent | None) -> str:
+        if not chapter_intent or not chapter_intent.chapter_id:
+            return ""
+        try:
+            chapters = self._ws.list_chapters(project_id)
+        except Exception:
+            return ""
+        target = chapter_intent.chapter_id
+        prev = None
+        for idx, ch in enumerate(chapters):
+            if ch.id == target and idx > 0:
+                prev = chapters[idx - 1]
+                break
+        if not prev or not prev.content:
+            return ""
+        snippet = prev.content[:600]
+        return f"【前一章 {prev.title}（节选）】\n{snippet}"
+
+    async def assemble_context(
+        self, project_id: str, chapter_intent: ChapterIntent | None = None
+    ) -> WritingContext:
+        asset_lines = self._asset_lines(project_id)
+        prev_text = self._previous_chapter_text(project_id, chapter_intent)
+        sections = {"assets": "\n".join(asset_lines), "previous_chapter": prev_text}
+        parts = [p for p in (sections["assets"], sections["previous_chapter"]) if p]
+        text = "\n\n".join(parts)
+        token_estimate = int(len(text) / 1.5)
+        return WritingContext(sections=sections, text=text, token_estimate=token_estimate)
+
+    async def extract_and_update(
+        self, project_id: str, chapter_id: str, chapter_text: str
+    ) -> ExtractResult:
+        return ExtractResult(updated=False, notes="stub: 提取能力待里程碑 4 实现")
+
+    async def query(self, project_id: str, question: str) -> Answer:
+        return Answer(text="（知识系统查询能力待后续里程碑实现）")
+
+    async def verify_consistency(self, project_id: str, chapter_id: str) -> list[Issue]:
+        return []
+
+
+class RealKnowledgeStore:
+    """真实装配器：前章摘要 + 按需筛选 + token 预算。
+
+    装配优先级（总预算约 6000 token）：
+    1. L1 必装：故事核 + 世界观规则（全文，强约束且通常短）
+    2. L4 记忆：最近 3 章摘要（不是全文）+ 紧邻前章结尾 200 字（衔接感）
+    3. L2 相关：本章相关角色（goal 提及 + 最近 2 章出场）+ 未回收伏笔
+    4. L1 补充：大纲（如不超预算）
+    超预算时按 4→3（砍大纲/远端伏笔/前章结尾）降级，保 1+2。
+
+    依赖 WorkspaceService 的同步方法，故内部同步实现，但接口声明为 async，
+    与 ``StubKnowledgeStore`` 对齐，便于上层 ``asyncio.run`` 包装。
+    """
+
+    TOTAL_BUDGET = 6000
+
+    def __init__(self, workspace, summarizer=None, verifier=None, llm=None) -> None:
+        self._ws = workspace
+        self._summarizer = summarizer
+        self._verifier = verifier
+        self._llm = llm
+
+    # ─── 内部装配素材获取 ─────────────────────────────────
+
+    def _assets_by_type(self, project_id: str) -> dict[str, list]:
+        try:
+            assets = self._ws.list_story_assets(project_id)
+        except Exception:
+            assets = []
+        by: dict[str, list] = {}
+        for a in assets:
+            by.setdefault(a.type, []).append(a)
+        return by
+
+    def _recent_summaries(self, project_id: str, n: int = 3) -> list[dict]:
+        try:
+            sums = self._ws.list_chapter_summaries(project_id)
+            return sums[-n:] if sums else []
+        except Exception:
+            return []
+
+    def _previous_chapter_tail(self, project_id: str, chapter_intent: ChapterIntent | None) -> str:
+        """紧邻目标章之前一章的正文结尾 200 字（衔接感）。"""
+        if not chapter_intent or not chapter_intent.chapter_id:
+            return ""
+        try:
+            chapters = self._ws.list_chapters(project_id)
+        except Exception:
+            return ""
+        for idx, ch in enumerate(chapters):
+            if ch.id == chapter_intent.chapter_id and idx > 0:
+                prev = chapters[idx - 1]
+                return prev.content[-200:] if prev.content else ""
+        return ""
+
+    def _relevant_characters(
+        self, project_id: str, goal: str, recent_summaries: list[dict]
+    ) -> list:
+        """按 goal 命中 + 最近 2 章出场筛选相关角色；无相关则降级取前 3。"""
+        by = self._assets_by_type(project_id)
+        chars = by.get("character", [])
+        if not chars:
+            return []
+        # 最近 2 章摘要里出现过的角色名
+        recent_names: set[str] = set()
+        for s in recent_summaries[-2:]:
+            for name in (s.get("characters_present") or []):
+                if name:
+                    recent_names.add(name)
+        scored: list[tuple[int, object]] = []
+        for c in chars:
+            score = 0
+            if c.title in goal:
+                score += 2
+            if any(name and name in c.title for name in recent_names):
+                score += 1
+            if c.title in recent_names:
+                score += 1
+            scored.append((score, c))
+        scored.sort(key=lambda x: -x[0])
+        # 有相关则取相关的前 5；无相关则取前 3
+        if any(s > 0 for s, _ in scored):
+            picked = [c for _, c in scored[:5]]
+        else:
+            picked = [c for _, c in scored[:3]]
+        return picked
+
+    # ─── KnowledgeStore 接口实现 ──────────────────────────
+
+    async def assemble_context(
+        self, project_id: str, chapter_intent: ChapterIntent | None = None
+    ) -> WritingContext:
+        by = self._assets_by_type(project_id)
+        goal = (chapter_intent.goal if chapter_intent else "") or ""
+        recent = self._recent_summaries(project_id, 3)
+        sections: dict[str, str] = {}
+
+        # L1 必装：故事核 + 世界观规则
+        sections["story_core"] = "\n".join(
+            f"- {a.title}：{a.content}" for a in by.get("story_core", [])
+        )
+        sections["worldbuilding"] = "\n".join(
+            f"- {a.title}：{a.content}" for a in by.get("worldbuilding", [])
+        )
+
+        # L4 记忆：近章摘要（不是全文）
+        summary_lines: list[str] = []
+        for s in recent:
+            ch_label = s.get("chapter_order", "?")
+            summary_lines.append(f"【第{ch_label}章摘要】{s.get('summary', '')}")
+            ev = s.get("key_events") or []
+            if ev:
+                summary_lines.append(f"  关键：{'；'.join(str(e) for e in ev[:3])}")
+        sections["recent_summaries"] = "\n".join(summary_lines)
+
+        # 前章结尾（衔接感）
+        sections["previous_tail"] = self._previous_chapter_tail(project_id, chapter_intent)
+
+        # L2 相关：角色 + 未回收伏笔
+        chars = self._relevant_characters(project_id, goal, recent)
+        sections["characters"] = "\n".join(f"- {c.title}：{c.content}" for c in chars)
+        fore = by.get("foreshadow", [])
+        sections["foreshadowing"] = "\n".join(f"- {f.title}：{f.content}" for f in fore[:8])
+
+        # L1 补充：大纲（低优先级，超预算优先砍）
+        sections["outline"] = "\n".join(
+            f"- {o.title}：{o.content[:200]}" for o in by.get("outline", [])[:2]
+        )
+
+        # ─── token 预算裁剪 ───────────────────────────────
+        # 顺序即优先级：靠前必保，靠后超预算可跳过。
+        order = [
+            "story_core",
+            "worldbuilding",
+            "recent_summaries",
+            "previous_tail",
+            "characters",
+            "foreshadowing",
+            "outline",
+        ]
+        # 低优先级段：超预算时允许跳过（保 1+2 = 故事核/世界观/近章摘要）
+        droppable = {"outline", "foreshadowing", "previous_tail"}
+        kept: dict[str, str] = {}
+        used = 0
+        for key in order:
+            text = sections.get(key, "")
+            if not text:
+                continue
+            t = int(len(text) / 1.5)
+            if used + t > self.TOTAL_BUDGET and key in droppable:
+                continue  # 低优先级超预算则跳过
+            kept[key] = text
+            used += t
+
+        # 组装最终文本
+        label_map = {
+            "story_core": "故事核",
+            "worldbuilding": "世界观规则",
+            "recent_summaries": "近章摘要",
+            "previous_tail": "前章结尾",
+            "characters": "相关人物",
+            "foreshadowing": "伏笔",
+            "outline": "大纲",
+        }
+        parts = [f"【{label_map.get(k, k)}】\n{v}" for k, v in kept.items() if v]
+        return WritingContext(
+            sections=kept, text="\n\n".join(parts), token_estimate=used
+        )
+
+    async def extract_and_update(
+        self, project_id: str, chapter_id: str, chapter_text: str
+    ) -> ExtractResult:
+        """写后提取：生成章节摘要 + 把 foreshadowingProgress 回写为伏笔事件。"""
+        if not self._summarizer:
+            return ExtractResult(updated=False, notes="无 summarizer")
+        try:
+            ch = self._ws.get_chapter(project_id, chapter_id)
+            result = self._summarizer.summarize_and_save(
+                chapter_id, project_id, ch.title, chapter_text
+            )
+            # P1-1：clear + 多次 record 改为单事务 replace，保证原子性，避免出现
+            # “清空但未写入”的中间态。replace 内部统一校验 action/description。
+            order = getattr(ch, "chapter_order", None)
+            raw_events = (
+                result.get("foreshadowingProgress")
+                or result.get("foreshadowing_progress")
+                or []
+            )
+            events: list[dict] = []
+            for fp in raw_events:
+                if isinstance(fp, dict):
+                    events.append(
+                        {
+                            "chapter_order": order,
+                            "action": fp.get("action"),
+                            "description": fp.get("description"),
+                        }
+                    )
+            self._ws.replace_foreshadowing_events(chapter_id, project_id, events)
+            events_added = sum(
+                1
+                for e in events
+                if e.get("action") in ("planted", "resolved")
+                and (e.get("description") or "").strip()
+            )
+            # P0.6：角色状态变化回写 character_states 表
+            raw_changes = (
+                result.get("characterStateChanges")
+                or result.get("character_state_changes")
+                or []
+            )
+            state_count = 0
+            if raw_changes:
+                try:
+                    all_chars = self._ws.list_characters(project_id)
+                except Exception:
+                    all_chars = []
+                for change in raw_changes:
+                    if not isinstance(change, dict):
+                        continue
+                    name = str(change.get("name", "")).strip()
+                    if not name:
+                        continue
+                    matched = next((c for c in all_chars if c.get("name") == name), None)
+                    if matched:
+                        payload = {}
+                        for f in ("currentGoal", "resource", "relationshipChange", "publicImage", "secret"):
+                            if change.get(f):
+                                payload[f] = str(change[f])
+                        if payload:
+                            try:
+                                self._ws.upsert_character_state(project_id, chapter_id, str(matched["id"]), payload)
+                                state_count += 1
+                            except Exception:
+                                pass
+            return ExtractResult(
+                updated=True,
+                notes=f"已生成摘要，记录 {events_added} 条伏笔事件，{state_count} 个角色状态变化",
+            )
+        except Exception as e:
+            return ExtractResult(updated=False, notes=f"提取失败：{e}")
+
+    async def query(self, project_id: str, question: str) -> Answer:
+        """自然语言查询：装配项目知识 + LLM 回答。"""
+        if not self._llm or not getattr(self._llm, "is_real", False):
+            return Answer(text="（知识查询需要 LLM，当前不可用）")
+        try:
+            ctx = await self.assemble_context(project_id, None)
+            from ..llm.prompts import knowledge_query_messages
+
+            resp = self._llm.chat(
+                knowledge_query_messages(ctx.text, question),
+                temperature=0.3,
+            )
+            return Answer(text=(resp.text or "").strip() or "（无回答）")
+        except Exception as e:
+            return Answer(text=f"查询失败：{e}")
+
+    async def verify_consistency(self, project_id: str, chapter_id: str) -> list[Issue]:
+        """一致性检查：委托 ConsistencyVerifier（无注入则返回空）。"""
+        if self._verifier is None:
+            return []
+        try:
+            return self._verifier.verify_chapter(project_id, chapter_id)
+        except Exception:
+            return []

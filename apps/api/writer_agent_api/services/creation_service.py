@@ -1,0 +1,383 @@
+"""创作链服务（里程碑 2）：基于知识系统装配的上下文，用 LLM 生成下一章正文。
+
+设计要点：
+- 复用 ``KnowledgeStore.assemble_context`` 装配创作上下文（知识系统首次被消费）。
+- LLM 不可用时降级返回占位提示，保证服务不挂。
+- 生成的正文以 draft 状态落库为新章节。
+- ``generate_chapter_stream`` 流式 yield 文本 delta（不落库，前端拿全文后落库）。
+- ``generate_outline`` 基于设定生成 N 章大纲并落为 outline 资产。
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+from collections.abc import Coroutine
+import json
+from collections.abc import Iterator
+
+from ..knowledge import ChapterIntent, KnowledgeStore, WritingContext
+from ..llm import BaseLLMClient
+from ..llm.prompts import (
+    extract_json,
+    generate_chapter_messages,
+    generate_outline_messages,
+)
+from ..schemas import (
+    ChapterResponse,
+    ContextPreview,
+    ContextPreviewSection,
+    GenerateChapterRequest,
+    GenerateChapterResponse,
+    GenerateOutlineRequest,
+    GenerateOutlineResponse,
+    OutlineItem,
+)
+
+logger = logging.getLogger(__name__)
+
+
+def run_coro_blocking(coro: Coroutine):
+    """在同步代码里跑协程，无论当前线程有没有运行中的事件循环。
+
+    背景：本服务的方法既被同步 REST 端点调用，也被 async SSE 路径经
+    ``to_thread`` 间接调用。裸 ``asyncio.run`` 在后者会抛
+    ``RuntimeError: asyncio.run() cannot be called from a running event loop``，
+    而调用点的 ``except`` 会把它吞成"空上下文"——正文在没有故事核、
+    没有前章、没有角色的情况下照样生成，且用户完全不知道。
+    """
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return asyncio.run(coro)  # 无运行中的 loop：正常路径
+    # 有运行中的 loop：不能嵌套 asyncio.run，改在独立线程里跑一个新 loop
+    import concurrent.futures
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+        return pool.submit(asyncio.run, coro).result()
+
+
+_LABEL_MAP = {
+    "story_core": "故事核",
+    "worldbuilding": "世界观规则",
+    "recent_summaries": "近章摘要",
+    "previous_tail": "前章结尾",
+    "characters": "相关人物",
+    "character_states": "角色状态",
+    "foreshadowing": "伏笔",
+    "foreshadows": "伏笔计划",
+    "volume_outline": "当前卷纲",
+    "chapter_outline": "当前章纲",
+    "constitution": "创作宪法",
+    "phase_execution": "当前阶段规约",
+    "outline": "大纲",
+    "assets": "资产",
+    "previous_chapter": "前一章",
+}
+
+
+class CreationService:
+    """「续写下一章」生成服务。"""
+
+    def __init__(
+        self,
+        workspace,
+        knowledge: KnowledgeStore,
+        llm: BaseLLMClient | None = None,
+    ) -> None:
+        self.workspace = workspace
+        self.knowledge = knowledge
+        self._llm = llm
+
+    def _assemble_ctx(
+        self, project_id: str, after_chapter_id: str | None, goal: str
+    ) -> WritingContext:
+        """组装创作上下文：优先走 P0.5 build_context_blocks，失败降级到旧 assemble_context。"""
+        try:
+            # P0.5: 新上下文装配（读 characters 表 + character_states + 阶段执行规约）
+            from ..knowledge.context_blocks import build_context_blocks
+            phase = ""
+            try:
+                phase = self.workspace.get_project_phase_state(project_id).get("current_phase") or ""
+            except Exception:
+                pass
+            assembly = build_context_blocks(
+                project_id, self.workspace,
+                chapter_id=after_chapter_id,
+                current_phase=phase,
+                token_budget=4000,
+            )
+            return WritingContext(
+                sections={b.id: b.text for b in assembly.blocks},
+                text=assembly.text,
+                token_estimate=assembly.token_estimate,
+            )
+        except Exception:
+            logger.warning("build_context_blocks failed, falling back", exc_info=True)
+        # 降级：旧 assemble_context
+        try:
+            return run_coro_blocking(
+                self.knowledge.assemble_context(
+                    project_id, ChapterIntent(chapter_id=after_chapter_id, goal=goal)
+                )
+            )
+        except Exception:
+            # 空上下文会让正文脱离设定生成，必须留下痕迹而不是静默通过
+            logger.error(
+                "context assembly failed for project=%s; generating with EMPTY context",
+                project_id, exc_info=True,
+            )
+            return WritingContext(sections={}, text="", token_estimate=0)
+
+    def _assemble(self, project_id: str, after_chapter_id: str | None, goal: str) -> str:
+        """仅返回装配文本（向后兼容旧调用点）。"""
+        return self._assemble_ctx(project_id, after_chapter_id, goal).text
+
+    @staticmethod
+    def _build_context_preview(ctx: WritingContext) -> ContextPreview:
+        """把 WritingContext.sections 转为前端可读的分段预览。"""
+        sections: list[ContextPreviewSection] = []
+        for key, text in ctx.sections.items():
+            if not text:
+                continue
+            sections.append(
+                ContextPreviewSection(
+                    key=key,
+                    label=_LABEL_MAP.get(key, key),
+                    text=text,
+                    tokens=int(len(text) / 1.5),
+                )
+            )
+        return ContextPreview(sections=sections, total_tokens=ctx.token_estimate)
+
+    def _generate_text(self, context_text: str, goal: str) -> str | None:
+        """调用 LLM 生成正文；stub/异常时返回 None 触发降级。"""
+        if self._llm is None or not getattr(self._llm, "is_real", False):
+            return None
+        try:
+            resp = self._llm.chat(
+                generate_chapter_messages(context_text, goal),
+                temperature=0.8,
+            )
+            text = (resp.text or "").strip()
+            # 防御性剥离 markdown 代码围栏
+            if text.startswith("```"):
+                text = text.strip("`").strip()
+            return text or None
+        except Exception:
+            return None
+
+    def prepare_chapter_draft(self, request: GenerateChapterRequest) -> GenerateChapterResponse:
+        """生成可审阅正文草案，不写数据库。"""
+        project_id = request.project_id
+        context_chapter_id = request.target_chapter_id or request.after_chapter_id
+        ctx = self._assemble_ctx(project_id, context_chapter_id, request.user_goal)
+        context_text = ctx.text
+        content = self._generate_text(context_text, request.user_goal)
+        preview = self._build_context_preview(ctx)
+
+        if content is None:
+            return GenerateChapterResponse(
+                chapter=None,
+                content="（LLM 不可用，无法生成正文。请在 .env 配置 OPENCODE_API_KEY 后重试。）",
+                source="fallback",
+                contextAssembled=bool(context_text),
+                contextPreview=preview,
+            )
+
+        target = None
+        if request.target_chapter_id:
+            target = self.workspace.get_chapter(project_id, request.target_chapter_id)
+        return GenerateChapterResponse(
+            chapter=target,
+            content=content,
+            source="llm",
+            contextAssembled=bool(context_text),
+            contextPreview=preview,
+        )
+
+    def generate_chapter(self, request: GenerateChapterRequest) -> GenerateChapterResponse:
+        """生成正文并落库。PhaseGraph 使用 prepare_chapter_draft 先审后写。"""
+        project_id = request.project_id
+        prepared = self.prepare_chapter_draft(request)
+        content = prepared.content
+        if prepared.source != "llm" or not content:
+            return prepared
+
+        # 有章纲占位时写回目标章节；否则自动新建下一章。
+        chapters = self.workspace.list_chapters(project_id)
+        if request.target_chapter_id:
+            target = next((chapter for chapter in chapters if chapter.id == request.target_chapter_id), None)
+            if target is None:
+                raise ValueError(f"目标章节不存在：{request.target_chapter_id}")
+            chapter = self.workspace.update_chapter(
+                project_id,
+                target.id,
+                content,
+                status="draft",
+            )
+        else:
+            next_order = (max((c.chapter_order for c in chapters), default=0) or 0) + 1
+            existing_titles = {c.title for c in chapters}
+            title = f"第 {next_order} 章"
+            n = next_order
+            while title in existing_titles:
+                n += 1
+                title = f"第 {n} 章"
+
+            chapter = self.workspace.create_chapter(
+                project_id,
+                title=title,
+                chapter_order=next_order,
+                content=content,
+                status="draft",
+            )
+
+        # 落库后生成章节摘要（里程碑 3 L4 滚动记忆，简化为同步调用）
+        try:
+            if self.knowledge and hasattr(self.knowledge, "extract_and_update"):
+                run_coro_blocking(
+                    self.knowledge.extract_and_update(project_id, chapter.id, content)
+                )
+        except Exception:
+            # 提取失败不阻塞建章，但必须记日志（原来是静默 pass，摘要/伏笔悄悄丢）
+            logger.warning(
+                "extract_and_update failed for chapter=%s", chapter.id, exc_info=True,
+            )
+
+        return GenerateChapterResponse(
+            chapter=chapter,
+            content=content,
+            source="llm",
+            contextAssembled=prepared.context_assembled,
+            contextPreview=prepared.context_preview,
+        )
+
+    def generate_chapter_stream(
+        self,
+        project_id: str,
+        after_chapter_id: str | None,
+        user_goal: str,
+    ) -> Iterator[str]:
+        """流式生成下一章正文，逐块 yield 文本 delta。不落库（由前端拿到全文后落库）。"""
+        context_text = self._assemble(project_id, after_chapter_id, user_goal)
+        if self._llm is None or not getattr(self._llm, "is_real", False):
+            yield "（LLM 不可用，无法生成正文。请在 .env 配置 OPENCODE_API_KEY 后重试。）"
+            return
+        try:
+            for delta in self._llm.stream(
+                generate_chapter_messages(context_text, user_goal),
+                temperature=0.8,
+            ):
+                if delta:
+                    yield delta
+        except Exception as e:
+            yield f"\n\n[生成中断：{e}]"
+
+    def generate_outline(self, request: GenerateOutlineRequest) -> GenerateOutlineResponse:
+        """基于故事核/世界观/人物生成 N 章大纲，并存为 outline 资产。"""
+        project_id = request.project_id
+        target = request.target_count or 10
+        user_goal = request.user_goal or ""
+
+        # 装配设定
+        try:
+            assets = self.workspace.list_story_assets(project_id)
+        except Exception:
+            assets = []
+
+        def _by(t: str) -> str:
+            return "\n".join(f"- {a.title}：{a.content}" for a in assets if a.type == t)
+
+        story_core = _by("story_core")
+        worldbuilding = _by("worldbuilding")
+        characters = _by("character")
+
+        try:
+            existing_count = len(self.workspace.list_chapters(project_id))
+        except Exception:
+            existing_count = 0
+
+        # LLM 不可用：降级
+        if self._llm is None or not getattr(self._llm, "is_real", False):
+            return GenerateOutlineResponse(
+                outline=[],
+                asset_id=None,
+                source="fallback",
+                message="LLM 不可用，无法生成大纲。",
+            )
+
+        try:
+            resp = self._llm.chat(
+                generate_outline_messages(
+                    story_core, worldbuilding, characters,
+                    existing_count, target, user_goal,
+                ),
+                temperature=0.7,
+            )
+            data = extract_json(resp.text)
+            if not isinstance(data, list):
+                data = []
+            # spike-B：每章落 chapter_outlines 表（13 字段含 participants），不再写 story_assets.content。
+            # chapter_outlines.chapter_id FK→chapters.id，故先 create_chapter 空壳再 upsert 章纲。
+            items: list[OutlineItem] = []
+            for it in data:
+                if not isinstance(it, dict):
+                    continue
+                chapter = it.get("chapter")
+                chapter_num = chapter if isinstance(chapter, int) else None
+                title = str(it.get("title") or f"第{chapter_num or '?'}章")
+                # 1) 创建 chapter 空壳（draft），拿 chapter_id 作章纲 FK
+                ch = self.workspace.create_chapter(project_id, title, chapter_order=chapter_num)
+                # 2) upsert 章纲 13 字段（participants 必填非空，spike 用 name 占位，P0.6 解析为 characterId）
+                participants = it.get("participants") or []
+                if not isinstance(participants, list):
+                    participants = []
+                self.workspace.upsert_chapter_outline(project_id, ch.id, {
+                    "chapterFunction": it.get("chapterFunction") or "",
+                    "protagonistGoal": it.get("protagonistGoal") or "",
+                    "externalObstacle": it.get("externalObstacle") or "",
+                    "internalObstacle": it.get("internalObstacle") or "",
+                    "sceneSequence": it.get("sceneSequence") or [],
+                    "infoRelease": it.get("infoRelease") or [],
+                    "payoffBeat": it.get("payoffBeat") or "",
+                    "foreshadowActions": it.get("foreshadowActions") or [],
+                    "chapterEndHook": it.get("chapterEndHook") or "",
+                    "stateChange": it.get("stateChange") or "",
+                    "participants": participants,
+                    "status": "draft",
+                })
+                # OutlineItem 给前端列表展示（扁平兼容旧契约）
+                items.append(
+                    OutlineItem(
+                        chapter=chapter_num,
+                        title=title,
+                        summary=str(it.get("summary") or it.get("chapterFunction") or ""),
+                        key_events=[str(e) for e in (it.get("infoRelease") or [])],
+                    )
+                )
+
+            return GenerateOutlineResponse(
+                outline=items,
+                asset_id=None,
+                source="llm",
+            )
+        except Exception as e:
+            return GenerateOutlineResponse(
+                outline=[],
+                asset_id=None,
+                source="error",
+                message=str(e),
+            )
+
+    @staticmethod
+    def _format_outline(items: list[OutlineItem], existing_count: int) -> str:
+        lines: list[str] = []
+        for it in items:
+            ch = it.chapter if it.chapter is not None else "?"
+            title = it.title or ""
+            summary = it.summary or ""
+            events = it.key_events
+            ev = "；".join(str(e) for e in events) if events else ""
+            lines.append(f"【第{ch}章 {title}】{summary}。关键：{ev}")
+        return "\n".join(lines) if lines else "（空大纲）"

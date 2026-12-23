@@ -1,0 +1,48 @@
+default_profile: deepseek
+
+profiles:
+  # ─── DeepSeek 官方端点（OpenAI 兼容，优先读环境变量或密钥文件）──────
+  deepseek:
+    provider: openai
+    model: deepseek-chat
+    api_key_env: DEEPSEEK_API_KEY
+    api_key_file_env: DEEPSEEK_API_KEY_FILE
+    base_url: https://api.deepseek.com/v1
+    max_tokens: 8192
+    temperature: 0.7
+
+  # ─── OpenAI 官方或兼容中转端点 ───────────────────────────────────────
+  openai:
+    provider: openai
+    model: gpt-4o
+    api_key_env: OPENAI_API_KEY
+    base_url: https://api.openai.com/v1
+    max_tokens: 8192
+    temperature: 0.7
+
+  # ─── Anthropic Claude 端点 ──────────────────────────────────────────
+  anthropic:
+    provider: claude
+    model: claude-sonnet-4-20250514
+    api_key_env: ANTHROPIC_API_KEY
+    base_url: https://api.anthropic.com
+    max_tokens: 8192
+    temperature: 0.7
+
+  # ─── OpenRouter 聚合端点 ────────────────────────────────────────────
+  openrouter:
+    provider: openai
+    model: deepseek/deepseek-chat
+    api_key_env: OPENROUTER_API_KEY
+    base_url: https://openrouter.ai/api/v1
+    max_tokens: 8192
+    temperature: 0.7
+
+  # ─── 本地 Ollama 端点 ───────────────────────────────────────────────
+  ollama:
+    provider: openai
+    model: qwen2.5:14b
+    api_key_env: LOCAL_API_KEY
+    base_url: http://127.0.0.1:11434/v1
+    max_tokens: 8192
+    temperature: 0.7

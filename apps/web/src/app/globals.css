@@ -1,0 +1,166 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+:root {
+  --paper: #FBF9F5;
+  --parchment: #F4F1EA;
+  --card: #FFFFFF;
+  --sunken: #F7F5F0;
+  --ink: #1C1917;
+  --ink-secondary: #57534E;
+  --ink-muted: #8C857B;
+  --border: #E8E3D9;
+  --border-strong: #DDD6C9;
+  --accent: #C25934;
+  --accent-soft: #FAF0EA;
+  --accent-border: #EED2C3;
+  --success: #2F7D57;
+  --success-soft: #ECF7F1;
+  --warn: #B45309;
+  --warn-soft: #FEF8EC;
+  --danger: #C0394D;
+  --danger-soft: #FDF2F4;
+}
+
+@layer base {
+  * {
+    box-sizing: border-box;
+    border-color: var(--border);
+  }
+
+  html {
+    scroll-behavior: smooth;
+    color-scheme: light;
+  }
+
+  body {
+    margin: 0;
+    min-height: 100vh;
+    background-color: var(--paper);
+    color: var(--ink);
+    font-family: "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", Inter, system-ui, -apple-system, sans-serif;
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+    line-height: 1.6;
+  }
+
+  button,
+  input,
+  textarea,
+  select {
+    font: inherit;
+  }
+
+  button:not(:disabled) {
+    cursor: pointer;
+  }
+
+  ::selection {
+    background-color: rgba(194, 89, 52, 0.16);
+    color: var(--ink);
+  }
+
+  :focus-visible {
+    outline: 2px solid rgba(194, 89, 52, 0.45);
+    outline-offset: 2px;
+  }
+}
+
+/* 温润细滚动条 */
+* {
+  scrollbar-width: thin;
+  scrollbar-color: #D6CFC2 transparent;
+}
+
+*::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+*::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+*::-webkit-scrollbar-thumb {
+  background-color: #D6CFC2;
+  border-radius: 9999px;
+}
+
+*::-webkit-scrollbar-thumb:hover {
+  background-color: #BDB5A6;
+}
+
+/* TipTap 纸感正文排版 */
+.ProseMirror {
+  outline: none;
+  color: #1C1917;
+  font-size: 16px;
+  line-height: 1.95;
+  letter-spacing: 0.01em;
+}
+
+.ProseMirror p {
+  margin: 0 0 1em 0;
+}
+
+.ProseMirror p:last-child {
+  margin-bottom: 0;
+}
+
+.ProseMirror p.is-editor-empty:first-child::before {
+  content: attr(data-placeholder);
+  float: left;
+  color: #A8A29E;
+  pointer-events: none;
+  height: 0;
+}
+
+.ProseMirror h1,
+.ProseMirror h2,
+.ProseMirror h3 {
+  color: #1C1917;
+  font-weight: 650;
+  line-height: 1.4;
+  margin: 1.4em 0 0.6em;
+}
+
+.ProseMirror blockquote {
+  border-left: 3px solid #EED2C3;
+  padding-left: 1em;
+  color: #57534E;
+  margin: 1em 0;
+}
+
+.ProseMirror ul,
+.ProseMirror ol {
+  padding-left: 1.4em;
+  margin: 0.8em 0;
+}
+
+/* 容器查询响应式卡片网格：随双栏右侧实际宽度切换单/双列 */
+.wa-container {
+  container-type: inline-size;
+}
+
+.wa-card-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+}
+
+@container (min-width: 760px) {
+  .wa-card-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    scroll-behavior: auto !important;
+    transition-duration: 0.01ms !important;
+  }
+}
