@@ -4,141 +4,136 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Project Overview
 
-WriterAgent 是中文网文写作 Agent，产品形态是 FastAPI 后端 + Next.js 前端的 Web 工作台。
-核心能力：探索对话（intake）→ 9 阶段创作门 → 草案确认后落表 → 章节正文生成与修订。
+WriterAgent 是面向独立中文网文作者的个人 AI 小说生成助手，采用 **Next.js 15（Warm Paper 暖白纸感双栏工作台）+ FastAPI（REST & Streamable HTTP MCP）+ DeepSeek Harness（`@deepseek-ai/dsh`）+ 本地三库 SQLite（`workspace.db` / `materials.db` / `styles.db`）** 架构。
 
-交流用中文，代码标识符用英文。依赖用 `requirements.txt` 管理。
+核心能力：书架开书 → 左侧 AI 搭档（DSH + 22 个 MCP 工具）与右侧可视化画布实时联动 → 角色/关系/卷纲/章纲/伏笔层级设定 → 样章风格包（FTS5 `trigram` 节奏指纹 + 声音宪法）→ 0-Token 去 AI 味体检与融合精修 → 定稿锁定与单章/整书 TXT/Markdown 导出。
 
-> 历史说明：仓库曾有一个 `novel_agent/` CLI 架构（LangGraph 编排 + Milvus + Kuzu），
-> 已于 2026-07-29 删除——它与 `apps/` 无任何 import 关系，长期无人维护。
-> 需要查阅可从 git 历史取（`git show 6320749:novel_agent/...`）。
+交流用中文，代码标识符用英文。Python 依赖使用 `uv` + `pyproject.toml` 管理，前端依赖使用 `apps/web/package.json`。
+
+> **已归档旧架构说明**：
+> - 旧版 `9 阶段创作门 / intake_graph / phase_graph / project_drafts` 与暗黑 UI（`#080d18` / `cyan-300`）已在当前版本中下线归档，不再作为开发基准。
+> - 旧版 `llm_profiles.yaml` 静态缓存与静默回退 `StubLLMClient` 行为已在 v1.1 废除，统一改由动态配置真相源 `llm_settings.json` + `DynamicLLMClient` 驱动。
+> - 早期 `novel_agent/` CLI 架构已删除（如需查阅可从 git 历史获取：`git show 6320749:novel_agent/...`）。
 
 ## Commands
 
 ```bash
-# 安装依赖
-pip install -r requirements.txt
+# 安装后端依赖（uv）
+uv sync
 
-# 后端（端口 8000）
-cd apps/api && PYTHONPATH=. ../../.venv/Scripts/python.exe -m uvicorn writer_agent_api.main:app --reload --port 8000
+# 安装 DeepSeek Harness 运行时（需 Node.js >= 24）
+cd apps/dsh && npm install
 
-# 前端（Next.js 15 + turbo）
-npm --prefix apps/web run dev
+# 启动后端 API（端口 8000，含 /mcp 端点）
+uv run uvicorn apps.api.writer_agent_api.main:app --host 127.0.0.1 --port 8000 --reload
 
-# 后端测试（stub 模式，不调真实 LLM）
-WRITER_AGENT_LLM_MODE=stub PYTHONPATH=apps/api pytest apps/api/tests -q
+# 启动前端（Next.js 15 + Warm Paper 工作台）
+cd apps/web && npm install
+NEXT_PUBLIC_WRITER_AGENT_API=http://127.0.0.1:8000 npm run dev -- --port 3000
 
-# 单个测试
-WRITER_AGENT_LLM_MODE=stub PYTHONPATH=apps/api pytest apps/api/tests/test_phase_contracts.py -v
+# 后端回归测试（显式 stub 模式，不发起外部 LLM 请求）
+WRITER_AGENT_LLM_MODE=stub uv run pytest apps/api/tests -q
 
-# 前端类型检查（必须零错误）
+# 前端类型检查（必须 0 Error）
 npm --prefix apps/web run typecheck
 
-# 重置开发数据（慎用）
-rm .runtime/api/workspace.db*
+# 前端生产构建校验
+npm --prefix apps/web run build
+
+# 前端单元测试（Node 24 内置 node:test）
+node --test apps/web/src/__tests__/wt3-editor-safe.test.ts apps/web/src/__tests__/wt4-chat-export.test.ts
 ```
 
-注意：`npm run lint` 目前不可用——仓库从未有 eslint 配置文件，`next lint` 会弹交互式向导。
+注意：`npm run lint` 未配置 eslint 规则文件，`next lint` 会弹出交互式向导；质量门禁以 `npm run typecheck`、`npm run build`、`node --test` 与 `pytest` 为准。
 
 ## Architecture
 
+```text
+apps/
+├── api/writer_agent_api/
+│   ├── main.py                     # FastAPI app + CORS（暴露导出响应头）+ lifespan
+│   ├── deps.py                     # 动态 LLM 代理与服务依赖装配
+│   ├── schemas.py                  # Pydantic 统一请求/响应 Schema 与结构化错误码
+│   ├── mcp/
+│   │   └── server.py               # Streamable HTTP MCP 服务端（22 工具 + 写入枚举强校验）
+│   ├── routers/
+│   │   ├── chat.py                 # DSH SSE 流式对话、历史游标分页（GET /api/chat/messages）、重置与状态
+│   │   ├── workspace.py            # 项目/章节/资产/层级 REST（含 locked 409 保护与记忆同步状态）
+│   │   ├── export.py               # 单章与整书 TXT / Markdown 导出（RFC 5987 中文文件名）
+│   │   ├── llm_settings.py         # 运行时模型与 API Key 配置及远程模型拉取
+│   │   ├── materials.py            # 语料库上传（≤10MB 流式限额）、粘贴导入、检索与绑定
+│   │   ├── styles.py               # 风格包样章提取、绑定与 0-Token 去 AI 味体检
+│   │   ├── diagnose.py / revise.py # 段落诊断与素材融合修订
+│   │   └── health.py               # 服务健康探测（/api/health）
+│   ├── services/
+│   │   ├── dsh_runner.py           # DSH 子进程管理（安全 YAML、会话互斥锁、stderr 并发消费、超时回收）
+│   │   ├── llm_settings_service.py # llm_settings.json 原子持久化、热版本号、SSRF 与跨源 Key 防护
+│   │   ├── workspace_service.py    # workspace.db CRUD、atomic_write 事务、IDOR 隔离与分页查询
+│   │   ├── memory_sync_service.py  # 章节保存后异步防抖记忆提取队列（防覆写 DSH 高质量摘要）
+│   │   ├── export_service.py       # 按卷/章序排版输出 UTF-8 TXT / Markdown
+│   │   ├── sqlite_utils.py         # 三库统一线程隔离 SQLite 基座（WAL + busy_timeout + foreign_keys）
+│   │   ├── style_service.py        # 节奏指纹、声音宪法提炼（失败显式降级提示）与 FTS5 trigram 检索
+│   │   ├── material_library_service.py # materials.db 语料库管理与检索
+│   │   ├── summary_service.py / verify_service.py / creation_service.py
+│   │   └── diagnosis_service.py / revision_service.py / workflow_service.py
+│   ├── knowledge/
+│   │   ├── store.py                # RealKnowledgeStore：装配/提取/查询/一致性
+│   │   └── context_blocks.py       # 写前上下文分块装配（token 预算）
+│   └── llm/
+│       ├── base.py                 # BaseLLMClient 协议与 LlmNotConfiguredError / LlmProtocolUnsupportedError
+│       ├── dynamic_client.py       # DynamicLLMClient 热刷新代理 + GeminiRestLLMClient
+│       ├── langchain_client.py     # DeepSeek / OpenAI 兼容 / Anthropic 客户端封装
+│       └── prompts.py / skill_refs/# 任务 Prompt 与写作规约模板
+├── dsh/                            # DeepSeek Harness 运行时与无头配置（novel-headless.yml）
+└── web/src/
+    ├── app/                        # Next.js App Router 路由与 Warm Paper 语义 Token（globals.css）
+    ├── stores/workspace-store.ts   # Zustand 全局状态（切章同步、跨项目竞态防护、脏态守卫、模型弹窗触发器）
+    ├── lib/api/writer-agent-api.ts # API 客户端、结构化 ApiError 人话映射、导出下载与本地隐私事件 Hook
+    └── components/
+        ├── app-shell/AppShell.tsx          # 双栏主框架（面板保活、脏态拦截、真实健康检测、导出入口）
+        ├── chat/ContextChatPanel.tsx       # AI 搭档对话（历史游标分页、停止保字、切项目 abort SSE、安全 Markdown）
+        ├── editor/ChapterEditorClient.tsx  # TipTap 纸面编辑器（文本保真防 XSS、自动保存、本地草稿、定稿锁定）
+        ├── export/ExportModal.tsx          # 整书 TXT / Markdown 导出弹窗（四态与可选开关）
+        ├── home/BookshelfHome.tsx          # 暖白纸感书架首页（开书、整书导出、环境自检）
+        ├── settings/ModelApiSettingsPanel.tsx # 模型与 API 配置面板（清 Key 危险确认、换源/SSRF 指引）
+        ├── materials/MaterialImportClient.tsx # 风格包与语料库管理（上传/粘贴导入，已停用本机路径）
+        ├── asset-hierarchy/                # 设定树、角色卡、卷纲、章纲、伏笔看板
+        ├── relations/RelationsGraphPanel.tsx # 人物关系力导向图（空态恢复与 rAF 休眠）
+        └── ui/                             # Toast（支持 Action 按钮）与 ConfirmDialog（危险操作默认聚焦取消）
 ```
-apps/api/writer_agent_api/
-├── main.py              # FastAPI app + CORS
-├── deps.py              # lru_cache 单例 DI 容器
-├── routers/
-│   ├── chat.py          # SSE 聊天：/api/chat/messages/stream、/resume、/state
-│   ├── workspace.py     # 项目/章节/资产/层级 REST（48 个端点）
-│   └── materials.py     # 素材库
-├── services/
-│   ├── intake_graph.py  # 探索对话图：五要素提取 → confirm_start
-│   ├── phase_graph.py   # 阶段创作图：草案生成 → 确认/拒绝/重生成/跳转/回退
-│   ├── phase_manager.py # current_phase 唯一权威读写点
-│   ├── gate_service.py  # PhaseValidator：某阶段是否达标 / 缺什么
-│   ├── draft_service.py # project_drafts 生命周期 + 确认后批量落表
-│   ├── agent_runtime.py # Planner（规划）+ Executor（执行）+ PhaseDialogueAgent
-│   ├── scoring_service.py     # 草案自检评分（软门 + 一票否决）
-│   ├── conversation_service.py # pending_action 持久化 + 活跃图判定
-│   ├── harness_service.py     # 意图路由：讨论 vs 出草案 vs 元问题
-│   ├── creation_service.py    # 正文生成（同步 + 流式）+ 大纲
-│   ├── workspace_service.py   # SQLite 全表 CRUD（约 1770 行）
-│   └── workflow_service.py    # 诊断 + 融合修订
-├── knowledge/
-│   ├── store.py         # RealKnowledgeStore：装配/提取/查询/一致性
-│   └── context_blocks.py # 写前上下文分块装配（token 预算）
-└── llm/
-    ├── config.py        # llm_profiles.yaml + .env 加载
-    ├── langchain_client.py # chat/achat/stream/*_with_tools
-    ├── prompts.py       # 各任务 prompt + extract_json
-    └── skill_refs/      # 9 阶段执行规约（md，按阶段注入）
-```
-
-前端 `apps/web/src/`：`components/app-shell/AppShell.tsx` 是主框架（按 panel 切换总览/资产/正文/关系图），
-`components/chat/` 是聊天与草案卡，`lib/api/writer-agent-api.ts` 收拢所有 API 调用，
-`stores/workspace-store.ts` 是 zustand 全局状态。
 
 ## Key Patterns
 
-### 阶段真相源
-`projects.current_phase` 是唯一真相源，只能由 `PhaseManager` 读写。
-`GateService` 只负责纯校验（某阶段达标否），**不决定**当前阶段是什么。
-资产存在与否不能自动改写阶段——只有用户确认草案或手动跳转/回退才能推进。
+### 单一模型配置真相源（热生效，零静默 Stub）
+- 页面「模型与 API 设置」写入 `<runtime_root>/llm_settings.json` 并递增内存配置版本号；所有 AI 能力（聊天、摘要、一致性、问设定库、诊断、融合、风格宪法）统一通过 `DynamicLLMClient` 实时读取，无需重启后端。
+- 未配置 API Key（且非本地免密 Ollama、非显式 `WRITER_AGENT_LLM_MODE=stub`）时，后端直接返回 `HTTP 400`（`code: "LLM_NOT_CONFIGURED"`），前端通过带「去配置 API」按钮的 Toast/错误卡片直达配置弹窗，**绝不静默降级为 `[stub-llm]`**。
 
-```python
-phase = phase_manager().get_current_phase(project_id)   # 权威读
-missing = gate_service().validate_phase(project_id, phase)  # 纯校验
-```
+### 编辑器防丢稿与定稿锁定闭环
+- 正文文本经 HTML 实体转义与单换行分段保真往返，杜绝 `<系统提示>` 被吞及 DOM XSS。
+- 编辑器具备 500ms 本地 `localStorage` 草稿暂存、2000ms 防抖自动保存、`Ctrl/Cmd+S` 快捷键以及切章/切 Tab/切项目/关页离开守卫。
+- 章节状态为 `locked` 时，后端对修改正文/标题/删除/AI 覆写返回 `HTTP 409 CHAPTER_LOCKED`，前端置为只读并展示顶部锁定横幅与【解锁章节】入口。
 
-### 草案确认才落表
-Agent 产出的是 `project_drafts` 里的待确认草案（含 `write_plan`），
-用户确认后才由 `DraftService.batch_write_assets` 执行写入。
-未确认时**禁止**写正式资产。
+### 异步记忆解耦与对话历史分页
+- 章节保存不再阻塞等待 LLM 提取，保存提交后投递至 `MemorySyncService` 10s 防抖队列；异常或未配置 Key 时仅记录日志与状态，严禁清空或覆写 DSH 已写入的高质量摘要与伏笔。
+- 对话历史默认返回最新 50 条并支持顶部「加载更早的对话」游标分页（`GET /api/chat/messages`），加载后自动锚定滚动位置防跳动。
 
-确认写入是真事务：`WorkspaceService.atomic_write` 用 `BEGIN IMMEDIATE` +
-`_DeferredCommitConnection` 压制内层 `with self.conn:` 的自行提交，任一步失败整体回滚。
-并发确认由 `draft_service._confirm_lock()`（按事件循环惰性创建的 `asyncio.Lock`）串行化。
-
-> 不要改回"整库快照 + 失败恢复"：那样会抹掉并发请求已提交的数据。
-> 回归测试见 `apps/api/tests/test_concurrent_confirm_safety.py`。
-
-### async 路径必须用 achat
-LLM 的 `chat()` 是阻塞的。在 async SSE 生成器里直接调用会占住事件循环，
-单个用户生成期间所有其他请求（含读接口）全部排队。
-
-```python
-resp = await llm.achat(messages, temperature=0.5)   # async 路径
-resp = llm.chat(messages)                            # 仅同步 REST 端点
-```
-
-同理，同步代码里跑协程要用 `creation_service.run_coro_blocking`，
-不要裸用 `asyncio.run`（已有运行中的 loop 时会抛 RuntimeError）。
-
-### LLM 多 profile
-`llm_profiles.yaml` 定义端点，`.env` 存 key。`default_profile` 决定用哪个。
-`provider: claude` 走 ChatAnthropic，其余走 ChatOpenAI（兼容任意 OpenAI 兼容端点）。
-缺 key 或构造失败会**静默降级**为 `StubLLMClient`（`is_real=False`），
-所以配错不会报错，只会让回复变成 `[stub-llm] ...`。
-
-`WRITER_AGENT_LLM_MODE=stub` 可强制走桩（CI/测试用）。
-
-### 意图路由
-`HarnessService.awants_phase_draft` 两级判定：关键词快路径命中即 true，
-未命中调一次 LLM 三分类（draft/discuss/meta）兜底。LLM 不可用时回退关键词。
-否定词检测（`_has_negation`）防止"我不确定"被当成确认。
-
-### 层级资产 upsert
-层级表（volumes/characters/chapter_outlines/foreshadows 等）走 `_hier_upsert`：
-dict body、camelCase → snake_case 规范化、按白名单列写入、JSON 列自动序列化。
+### 安全与并发基座
+- `workspace.db`、`materials.db`、`styles.db` 统一启用线程隔离连接、`WAL` 模式、`busy_timeout` 与 `foreign_keys=ON`。
+- 上传端点（`/api/materials/import-upload`、`/api/styles/extract-upload`）执行扩展名白名单与 10MB 流式限额；`POST /api/materials/import-file-path` 默认禁用（`403`），前端已移除「本机路径」导入 Tab。
+- `/api/llm/models` 禁止跨源复用已存 Key、拦截 SSRF 与 3xx 重定向、全链路密钥脱敏。
+- DSH 子进程通过 `yaml.safe_dump` 安全序列化、会话互斥锁（`409 CHAT_TURN_IN_PROGRESS`）、并发 drain `stderr` 与双重超时强杀回收防僵尸。
 
 ## Storage
 
-- SQLite：`.runtime/api/workspace.db`（业务主库）+ `materials.db`（素材库）
-- 路径可用 `WRITER_AGENT_RUNTIME` 覆盖（测试用）
+- 本地 SQLite 数据库位于 `.runtime/api/`（可通过 `WRITER_AGENT_RUNTIME` 覆盖）：
+  - `workspace.db`（项目、章节、设定、对话、摘要、伏笔、修订记录）
+  - `materials.db`（语料库与项目关联）
+  - `styles.db`（风格包与 FTS5 trigram 范例索引）
+- 模型配置持久化于 `<runtime_root>/llm_settings.json`（POSIX 权限 `0600`，忽略 Git 提交）。
 
 ## Conventions
 
-- **不破坏现有功能**：项目切换、章节 CRUD/拖拽/状态、聊天流式、生成下一章、诊断修订、面板布局。
-- **Tailwind 风格**：深色底 `#080d18`/`#0d1728`、cyan-300 强调、`rounded-2xl`、`border-white/10`、中文 UI。
-- **确认弹窗**：用 `components/ui/confirm-dialog.tsx` 的 `useConfirm` / `useConfirmDanger`，
-  不要用 `window.confirm` / `window.prompt`。
-- **提交**：里程碑结束统一 commit，message 含改动摘要 + 验证结果。
+- **设计系统（Warm Paper）**：严格遵循 `docs/design/DESIGN.md` 与 `docs/design/writer-agent-v1.1-ui-spec.md`，使用语义 Tailwind Token（`bg-paper` / `bg-parchment` / `bg-card` / `text-ink` / `text-ink-secondary` / `text-ink-muted` / `text-accent` 等），严禁使用低对比 `#A8A29E`/`#C7BFAF` 可读文字或已归档的旧暗黑样式。
+- **人话文案与去技术黑话**：全站错误提示统一走 `writer-agent-api.ts` 的 `getReadableErrorMessage()`，严禁向作者暴露 `/api/... failed: <status>` 或堆栈原文；交互文案以 `docs/ops/writer-agent-v1.1-ops.md` 核定表为准。
+- **确认弹窗**：统一使用 `components/ui/confirm-dialog.tsx` 的 `useConfirm` / `useConfirmDanger`（`danger: true` 默认聚焦「取消」防回车误删），禁止使用 `window.confirm` / `window.prompt`。
+- **本地隐私埋点**：仅使用 `emitLocalEvent()` 写本机调试日志，严禁外发任何网络请求或记录书名/正文/密钥/本机绝对路径。
