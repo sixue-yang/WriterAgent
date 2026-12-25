@@ -2,29 +2,43 @@
 
 设计目标：
 - 上层 service 只依赖 ``BaseLLMClient`` 抽象，底层实现可替换（接口隔离）。
-- 借鉴 ``novel_agent/llm`` 的设计（profile 路由、LangChain 封装），但不依赖 novel_agent。
-- 同步起步（langchain ``.invoke``），未来可扩展 async / 流式。
-
-里程碑 1 范围：诊断 / 修订 / 对话三处 service 通过本层接入真实 LLM。
+- 统一由 ``DynamicLLMClient`` 从 ``LlmSettingsService`` 热解析生效配置，支持多协议路由与缓存失效。
+- 同步/异步/流式接口统一，不再静默回退 ``StubLLMClient``。
 """
 
-from .base import BaseLLMClient, ChatMessage, LLMResponse, StubLLMClient
+from .base import (
+    BaseLLMClient,
+    ChatMessage,
+    LLMResponse,
+    LlmError,
+    LlmNotConfiguredError,
+    LlmProtocolUnsupportedError,
+    StubLLMClient,
+    require_llm_configured,
+)
 from .config import (
     LLMProfile,
     default_profile_name,
     load_profiles,
     project_root,
 )
+from .dynamic_client import DynamicLLMClient, GeminiRestLLMClient
 from .langchain_client import LangChainLLMClient
 
 __all__ = [
     "BaseLLMClient",
     "ChatMessage",
     "LLMResponse",
+    "LlmError",
+    "LlmNotConfiguredError",
+    "LlmProtocolUnsupportedError",
+    "require_llm_configured",
     "StubLLMClient",
     "LLMProfile",
     "load_profiles",
     "default_profile_name",
     "project_root",
     "LangChainLLMClient",
+    "GeminiRestLLMClient",
+    "DynamicLLMClient",
 ]

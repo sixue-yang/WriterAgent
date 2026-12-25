@@ -5,10 +5,11 @@ and deterministic 0-token de-AI / style-drift / anti-plagiarism scanning.
 from __future__ import annotations
 
 import json
+import logging
 import math
+import os
 import re
 import sqlite3
-import threading
 import uuid
 from collections import Counter
 from datetime import datetime, timezone
@@ -16,6 +17,9 @@ from pathlib import Path
 from typing import Any
 
 from ..llm import BaseLLMClient, ChatMessage, StubLLMClient
+from .sqlite_utils import ThreadLocalSQLiteMixin
+
+logger = logging.getLogger(__name__)
 
 _SENT_SPLIT_RE = re.compile(r"(?<=[。！？!?…])")
 _QUOTE_RE = re.compile(r"[“「『\"]([^”」』\"]{1,300})[”」』\"]")
@@ -400,53 +404,73 @@ def synthesize_voice_constitution(
     }
 
     # Optional single-pass LLM refinement when real LLM is configured
-    if use_llm and llm is not None and not isinstance(llm, StubLLMClient) and exemplars:
-        picked: list[dict[str, Any]] = []
-        used_types: set[str] = set()
-        for ex in exemplars:
-            if ex["sceneType"] not in used_types:
-                picked.append(ex)
-                used_types.add(ex["sceneType"])
-            if len(picked) >= 4:
-                break
-        if len(picked) < 3:
-            picked = exemplars[:3]
+    allow_fallback = (os.environ.get("WRITER_STYLE_LLM_FALLBACK", "true").strip().lower() not in ("0", "false", "no"))
+    if use_llm and llm is not None and exemplars:
+        is_real = bool(getattr(llm, "is_real", False))
+        is_stub = bool(getattr(llm, "is_stub", isinstance(llm, StubLLMClient)))
+        if not is_real:
+            if not is_stub:
+                logger.warning(
+                    "Style voice constitution LLM refinement skipped: LLM not configured; "
+                    "falling back to deterministic rules"
+                )
+                constitution["llmFallbackReason"] = "unconfigured"
+        else:
+            picked: list[dict[str, Any]] = []
+            used_types: set[str] = set()
+            for ex in exemplars:
+                if ex["sceneType"] not in used_types:
+                    picked.append(ex)
+                    used_types.add(ex["sceneType"])
+                if len(picked) >= 4:
+                    break
+            if len(picked) < 3:
+                picked = exemplars[:3]
 
-        samples_block = "\n\n".join(
-            f"[范例{i+1} · {ex['sceneType']}]\n{ex['text'][:280]}" for i, ex in enumerate(picked)
-        )
-        prompt = (
-            "你是资深中文网文文风分析专家。请根据统计指纹与代表片段，提炼可直接用于写作约束的「声音宪法」。\n"
-            f"统计指纹：均句={avg_s}字，短句占比={short_pct}%，对话占比={dial_pct}%，单句成段率={single_pct}%\n\n"
-            f"{samples_block}\n\n"
-            "仅输出严格 JSON（不要 markdown 多余文字），键名为：\n"
-            '{"toneSummary":"一句话概括文风气质(<=40字)",'
-            '"rhythmRules":["可量化节奏规则1","规则2"],'
-            '"emotionRules":["情绪外化技法1","技法2"],'
-            '"dialogueRules":["对白与潜台词规则1","规则2"],'
-            '"forbiddenPatterns":["该文风严禁的AI腔或违和表达1","表达2"]}'
-        )
-        try:
-            resp = llm.chat(
-                [ChatMessage(role="user", content=prompt)],
-                temperature=0.2,
-                max_tokens=500,
-                response_format="json",
+            samples_block = "\n\n".join(
+                f"[范例{i+1} · {ex['sceneType']}]\n{ex['text'][:280]}" for i, ex in enumerate(picked)
             )
-            parsed = _extract_json_dict(resp.content)
-            if parsed:
-                if isinstance(parsed.get("toneSummary"), str) and parsed["toneSummary"].strip():
-                    constitution["toneSummary"] = parsed["toneSummary"].strip()[:120]
-                for key in ("rhythmRules", "emotionRules", "dialogueRules", "forbiddenPatterns"):
-                    val = parsed.get(key)
-                    if isinstance(val, list) and val:
-                        cleaned_list = [str(x).strip()[:120] for x in val if str(x).strip()]
-                        if cleaned_list:
-                            constitution[key] = cleaned_list[:5]
-                constitution["sourceMode"] = "llm_refined"
-        except Exception:
-            # Graceful fallback to deterministic constitution
-            pass
+            prompt = (
+                "你是资深中文网文文风分析专家。请根据统计指纹与代表片段，提炼可直接用于写作约束的「声音宪法」。\n"
+                f"统计指纹：均句={avg_s}字，短句占比={short_pct}%，对话占比={dial_pct}%，单句成段率={single_pct}%\n\n"
+                f"{samples_block}\n\n"
+                "仅输出严格 JSON（不要 markdown 多余文字），键名为：\n"
+                '{"toneSummary":"一句话概括文风气质(<=40字)",'
+                '"rhythmRules":["可量化节奏规则1","规则2"],'
+                '"emotionRules":["情绪外化技法1","技法2"],'
+                '"dialogueRules":["对白与潜台词规则1","规则2"],'
+                '"forbiddenPatterns":["该文风严禁的AI腔或违和表达1","表达2"]}'
+            )
+            try:
+                resp = llm.chat(
+                    [ChatMessage(role="user", content=prompt)],
+                    temperature=0.2,
+                    max_tokens=500,
+                )
+                parsed = _extract_json_dict(resp.text)
+                if parsed:
+                    if isinstance(parsed.get("toneSummary"), str) and parsed["toneSummary"].strip():
+                        constitution["toneSummary"] = parsed["toneSummary"].strip()[:120]
+                    for key in ("rhythmRules", "emotionRules", "dialogueRules", "forbiddenPatterns"):
+                        val = parsed.get(key)
+                        if isinstance(val, list) and val:
+                            cleaned_list = [str(x).strip()[:120] for x in val if str(x).strip()]
+                            if cleaned_list:
+                                constitution[key] = cleaned_list[:5]
+                    constitution["sourceMode"] = "llm_refined"
+                else:
+                    logger.warning(
+                        "Style voice constitution LLM returned non-JSON payload; falling back to deterministic rules"
+                    )
+                    constitution["llmFallbackReason"] = "invalid_json"
+            except Exception:
+                logger.warning(
+                    "Style voice constitution LLM refinement failed; falling back to deterministic rules",
+                    exc_info=True,
+                )
+                if not allow_fallback:
+                    raise
+                constitution["llmFallbackReason"] = "llm_error"
 
     return constitution
 
@@ -463,17 +487,13 @@ def _scan_cliches_non_overlapping(text: str) -> list[tuple[str, str, int, int]]:
     return hits
 
 
-class StyleService:
+class StyleService(ThreadLocalSQLiteMixin):
     """SQLite + FTS5 trigram style profile store, injector, and 0-token scanner."""
 
     def __init__(self, db_path: Path, llm: BaseLLMClient | None = None) -> None:
         self.db_path = db_path
-        self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._llm = llm
-        self._lock = threading.RLock()
-        self.conn = sqlite3.connect(self.db_path, check_same_thread=False)
-        self.conn.row_factory = sqlite3.Row
-        self.conn.execute("PRAGMA journal_mode=WAL")
+        self._init_sqlite_store(self.db_path, busy_timeout_ms=5000)
         self._init_schema()
 
     def _init_schema(self) -> None:

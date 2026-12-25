@@ -8,19 +8,53 @@ SSE events and triggering live workspace refreshes when mutations occur.
 from __future__ import annotations
 
 import asyncio
+import ipaddress
 import json
 import logging
 import os
 import re
 import secrets
 import shutil
-from collections.abc import AsyncIterator
+import signal
+import threading
+import time
+import urllib.parse
+from collections.abc import AsyncIterator, Mapping
 from pathlib import Path
 from typing import Any
 
+import yaml
+
+from .llm_settings_service import SUPPORTED_PROTOCOLS, sanitize_secret_text
 from .workspace_service import WorkspaceService
 
 logger = logging.getLogger(__name__)
+
+
+class DshTurnConflictError(RuntimeError):
+    """Raised when a second turn is started concurrently for the same conversation."""
+
+    status_code: int = 409
+    code: str = "CHAT_TURN_IN_PROGRESS"
+
+    def __init__(
+        self,
+        detail: str = "AI 搭档正在处理上一轮请求，请等待完成或点击“停止”后再发送。",
+    ) -> None:
+        super().__init__(detail)
+        self.detail = detail
+
+
+class DshSecurityError(ValueError):
+    """Raised when DSH runtime parameters fail security validation."""
+
+    status_code: int = 400
+    code: str = "DSH_SECURITY_BLOCKED"
+
+    def __init__(self, detail: str, *, code: str = "DSH_SECURITY_BLOCKED") -> None:
+        super().__init__(detail)
+        self.detail = detail
+        self.code = code
 
 _REPO_ROOT = Path(__file__).resolve().parents[4]
 _DSH_DIR = _REPO_ROOT / "apps" / "dsh"
@@ -68,13 +102,262 @@ MUTATING_TOOLS: dict[str, str] = {
     "sync_chapter_memory": "character_state",
 }
 
+_CHILD_ENV_ALLOWLIST = frozenset({
+    "PATH",
+    "PATHEXT",
+    "SYSTEMROOT",
+    "WINDIR",
+    "COMSPEC",
+    "TEMP",
+    "TMP",
+    "HOME",
+    "USERPROFILE",
+    "HOMEDRIVE",
+    "HOMEPATH",
+    "APPDATA",
+    "LOCALAPPDATA",
+    "PROGRAMDATA",
+    "LANG",
+    "LC_ALL",
+    "LC_CTYPE",
+    "NODE_OPTIONS",
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "NO_PROXY",
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+    "NODE_EXTRA_CA_CERTS",
+})
+
 _STRIP_ENV_PREFIXES = (
+    "AWS_",
     "OPENAI_",
     "ANTHROPIC_",
+    "GEMINI_",
+    "GOOGLE_",
+    "DEEPSEEK_",
+    "OPENROUTER_",
+    "SILICONFLOW_",
     "LANGCHAIN_",
     "LANGSMITH_",
     "WRITER_",
 )
+
+_STRIP_ENV_SUFFIXES = (
+    "_API_KEY",
+    "_TOKEN",
+    "_SECRET",
+    "_PASSWORD",
+)
+
+
+def _float_env(name: str, default: float, *, minimum: float = 0.05) -> float:
+    raw = (os.environ.get(name) or "").strip()
+    if not raw:
+        return default
+    try:
+        val = float(raw)
+        return val if val >= minimum else default
+    except ValueError:
+        return default
+
+
+def _is_loopback_host(host: str) -> bool:
+    h = (host or "").strip().lower()
+    if h == "localhost":
+        return True
+    try:
+        ip = ipaddress.ip_address(h)
+        if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+            ip = ip.ipv4_mapped
+        return ip.is_loopback
+    except ValueError:
+        return False
+
+
+def validate_mcp_url(url: str) -> str:
+    """Validate that the internal MCP callback URL is safe (loopback unless explicitly overridden)."""
+    raw = (url or "").strip()
+    if not raw or any(ch.isspace() or ord(ch) < 32 for ch in raw):
+        raise DshSecurityError("无效的内部 MCP 回调地址。", code="MCP_URL_BLOCKED")
+    try:
+        parsed = urllib.parse.urlparse(raw)
+        scheme = (parsed.scheme or "").lower()
+        host = (parsed.hostname or "").lower()
+        _ = parsed.port
+    except Exception as exc:
+        raise DshSecurityError("无效的内部 MCP 回调地址。", code="MCP_URL_BLOCKED") from exc
+
+    if scheme not in ("http", "https") or not host or parsed.username or parsed.password:
+        raise DshSecurityError("无效的内部 MCP 回调地址。", code="MCP_URL_BLOCKED")
+
+    allow_non_loopback = (os.environ.get("WRITER_MCP_ALLOW_NON_LOOPBACK") or "").strip() == "1"
+    if not allow_non_loopback and not _is_loopback_host(host):
+        logger.warning("security_guard_triggered guard=mcp_url http_status=400 host=%s", host)
+        raise DshSecurityError(
+            "MCP 回调地址仅允许本机 loopback 地址（如需放开请显式设置 WRITER_MCP_ALLOW_NON_LOOPBACK=1）。",
+            code="MCP_URL_BLOCKED",
+        )
+    return raw
+
+
+def resolve_internal_mcp_url(http_request: Any = None) -> str:
+    """Resolve trusted internal /mcp URL without trusting the HTTP Host header."""
+    env_url = (os.environ.get("WRITER_MCP_URL") or "").strip()
+    if env_url:
+        return validate_mcp_url(env_url)
+
+    port = 8000
+    if http_request is not None:
+        scope = getattr(http_request, "scope", None)
+        if isinstance(scope, Mapping):
+            server = scope.get("server")
+            if isinstance(server, (tuple, list)) and len(server) >= 2:
+                try:
+                    candidate_port = int(server[1])
+                    if 1 <= candidate_port <= 65535:
+                        port = candidate_port
+                except (TypeError, ValueError):
+                    pass
+    else:
+        raw_port = (os.environ.get("WRITER_API_PORT") or "").strip()
+        if raw_port.isdigit() and 1 <= int(raw_port) <= 65535:
+            port = int(raw_port)
+    return f"http://127.0.0.1:{port}/mcp"
+
+
+def build_dsh_child_env(
+    source_env: Mapping[str, str],
+    *,
+    dsh_home: Path,
+    use_official: bool,
+    api_key: str,
+    key_source: str = "",
+) -> dict[str, str]:
+    """Construct a minimal, secret-scrubbed environment dict for DSH child processes."""
+    child_env: dict[str, str] = {}
+    for k, v in source_env.items():
+        ku = k.upper()
+        if ku not in _CHILD_ENV_ALLOWLIST:
+            continue
+        if ku.startswith(_STRIP_ENV_PREFIXES) or ku.endswith(_STRIP_ENV_SUFFIXES):
+            continue
+        child_env[k] = v
+
+    child_env["PYTHONIOENCODING"] = "utf-8"
+    child_env["DSH_HOME"] = str(dsh_home)
+    if use_official:
+        if api_key:
+            child_env["DEEPSEEK_API_KEY"] = api_key
+    else:
+        effective_key = api_key or ("ollama" if key_source == "local" else "")
+        if effective_key:
+            child_env["WRITER_CUSTOM_API_KEY"] = effective_key
+    return child_env
+
+
+async def _drain_stderr(stream: asyncio.StreamReader | None, max_bytes: int = 65536) -> bytes:
+    """Continuously drain child stderr into a bounded head+tail buffer to prevent pipe deadlock."""
+    if stream is None:
+        return b""
+    half = max(1024, max_bytes // 2)
+    head = bytearray()
+    tail = bytearray()
+    truncated = False
+    try:
+        while True:
+            chunk = await stream.read(4096)
+            if not chunk:
+                break
+            if not truncated and len(head) + len(chunk) <= max_bytes:
+                head.extend(chunk)
+            else:
+                if not truncated:
+                    truncated = True
+                    overflow = bytes(head[half:])
+                    del head[half:]
+                    tail.extend(overflow)
+                tail.extend(chunk)
+                if len(tail) > half:
+                    del tail[: len(tail) - half]
+    except asyncio.CancelledError:
+        raise
+    except Exception:
+        logger.debug("Error while draining DSH stderr", exc_info=True)
+    if not truncated:
+        return bytes(head)
+    return bytes(head) + b"\n...[stderr truncated]...\n" + bytes(tail)
+
+
+async def _terminate_process_tree(proc: asyncio.subprocess.Process, *, grace_sec: float = 3.0) -> None:
+    """Terminate a subprocess and its descendants cleanly across Windows and POSIX, always reaping."""
+    if proc.returncode is not None:
+        return
+
+    pid = proc.pid
+    if os.name != "nt":
+        try:
+            os.killpg(pid, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+        except Exception:
+            try:
+                proc.terminate()
+            except ProcessLookupError:
+                pass
+        try:
+            await asyncio.wait_for(proc.wait(), timeout=grace_sec)
+            return
+        except asyncio.TimeoutError:
+            pass
+        try:
+            os.killpg(pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        except Exception:
+            try:
+                proc.kill()
+            except ProcessLookupError:
+                pass
+        try:
+            await asyncio.wait_for(proc.wait(), timeout=5.0)
+        except Exception:
+            logger.debug("Wait after SIGKILL timed out or failed for pid=%s", pid, exc_info=True)
+        return
+
+    # Windows: attempt graceful terminate first, then force-kill entire process tree via taskkill /F /T
+    try:
+        proc.terminate()
+    except ProcessLookupError:
+        return
+    except Exception:
+        logger.debug("proc.terminate() raised on Windows for pid=%s", pid, exc_info=True)
+    try:
+        await asyncio.wait_for(proc.wait(), timeout=grace_sec)
+        return
+    except asyncio.TimeoutError:
+        pass
+
+    try:
+        killer = await asyncio.create_subprocess_exec(
+            "taskkill",
+            "/F",
+            "/T",
+            "/PID",
+            str(pid),
+            stdout=asyncio.subprocess.DEVNULL,
+            stderr=asyncio.subprocess.DEVNULL,
+        )
+        await asyncio.wait_for(killer.wait(), timeout=5.0)
+    except Exception:
+        try:
+            proc.kill()
+        except ProcessLookupError:
+            pass
+    try:
+        await asyncio.wait_for(proc.wait(), timeout=5.0)
+    except Exception:
+        logger.debug("Final proc.wait() after taskkill failed for pid=%s", pid, exc_info=True)
 
 
 def _short_tool_name(raw_name: str) -> str:
@@ -197,8 +480,8 @@ def _extract_tool_target(parsed: dict[str, Any] | None) -> tuple[str, str]:
     return "", ""
 
 
-def _clean_stderr_error(stderr_text: str, rc: int | None) -> str:
-    """Extract a readable, stack-free error summary from DSH stderr."""
+def _clean_stderr_error(stderr_text: str, rc: int | None, secret: str = "") -> str:
+    """Extract a readable, stack-free, secret-redacted error summary from DSH stderr."""
     lines = [line.strip() for line in (stderr_text or "").splitlines() if line.strip()]
     meaningful = [
         line
@@ -217,8 +500,7 @@ def _clean_stderr_error(stderr_text: str, rc: int | None) -> str:
     if not picked:
         return f"DeepSeek Harness 进程异常退出 (code={rc})"
     cleaned = re.sub(r"file:///[^\s)]+", "[path]", picked)
-    cleaned = re.sub(r"\bsk-[A-Za-z0-9_-]{8,}", "[REDACTED]", cleaned)
-    return cleaned[:240]
+    return sanitize_secret_text(cleaned, secret)
 
 
 def _is_official_deepseek_url(base_url: str) -> bool:
@@ -289,6 +571,44 @@ class DshRunner:
         self._provider = os.environ.get("WRITER_DSH_PROVIDER", "deepseek-official")
         self._model = os.environ.get("WRITER_DSH_MODEL", "deepseek-chat")
         self._llm_settings = llm_settings
+        self._turn_locks: dict[tuple[str, str], asyncio.Lock] = {}
+        self._turn_locks_guard = threading.Lock()
+
+    def _turn_key(self, project_id: str, conversation_id: str) -> tuple[str, str]:
+        return (str(project_id or ""), str(conversation_id or ""))
+
+    def get_turn_lock(self, project_id: str, conversation_id: str) -> asyncio.Lock:
+        key = self._turn_key(project_id, conversation_id)
+        with self._turn_locks_guard:
+            lock = self._turn_locks.get(key)
+            if lock is None:
+                lock = asyncio.Lock()
+                self._turn_locks[key] = lock
+            return lock
+
+    def is_turn_in_progress(self, project_id: str, conversation_id: str) -> bool:
+        key = self._turn_key(project_id, conversation_id)
+        with self._turn_locks_guard:
+            lock = self._turn_locks.get(key)
+            return bool(lock is not None and lock.locked())
+
+    async def acquire_turn_lock(self, project_id: str, conversation_id: str) -> asyncio.Lock:
+        """Non-blocking acquire of the per-conversation turn lock; raises DshTurnConflictError if busy."""
+        lock = self.get_turn_lock(project_id, conversation_id)
+        if lock.locked():
+            raise DshTurnConflictError()
+        await lock.acquire()
+        return lock
+
+    def release_turn_lock(self, project_id: str, conversation_id: str) -> None:
+        """Release the per-conversation turn lock and prune idle entry."""
+        key = self._turn_key(project_id, conversation_id)
+        with self._turn_locks_guard:
+            lock = self._turn_locks.get(key)
+            if lock is not None and lock.locked():
+                lock.release()
+            if lock is not None and not lock.locked():
+                self._turn_locks.pop(key, None)
 
     def _effective_llm_config(self) -> dict[str, Any]:
         if self._llm_settings is not None:
@@ -334,7 +654,7 @@ class DshRunner:
         node_bin = shutil.which("node")
         dsh_ready = bool(node_bin) and _DSH_BIN_JS.is_file() and _DEFAULT_PATCH_TEMPLATE.is_file()
         cfg = self._effective_llm_config()
-        has_key = bool(cfg.get("api_key"))
+        has_key = bool(cfg.get("api_key")) or cfg.get("key_source") == "local"
         stub = self._is_stub_mode()
         protocol = str(cfg.get("protocol") or "deepseek-official")
         base_url = str(cfg.get("base_url") or "")
@@ -443,50 +763,116 @@ class DshRunner:
     def reset_session(self, project_id: str, conversation_id: str) -> None:
         self._save_dsh_session_id(project_id, conversation_id, None)
 
+    def _safe_project_dir_name(self, project_id: str) -> str:
+        safe_id = re.sub(r"[^A-Za-z0-9_.-]", "_", (project_id or "").strip())
+        if not safe_id or safe_id in (".", ".."):
+            return "default"
+        return safe_id
+
     def _prepare_project_home(self, project_id: str) -> Path:
-        safe_id = re.sub(r"[^A-Za-z0-9_.-]", "_", project_id or "default")
-        home = self._dsh_root / safe_id
+        root = self._dsh_root.resolve()
+        safe_id = self._safe_project_dir_name(project_id)
+        home = (root / safe_id).resolve()
+        if not home.is_relative_to(root) or home == root:
+            raise DshSecurityError("无效的项目运行目录路径。", code="DSH_SECURITY_BLOCKED")
         home.mkdir(parents=True, exist_ok=True)
         if _DEFAULT_AGENTS_MD.is_file():
             shutil.copyfile(_DEFAULT_AGENTS_MD, home / "AGENTS.md")
         return home
 
+    def cleanup_project_home(self, project_id: str) -> bool:
+        """Safely delete ``<dsh_root>/<safe_project_id>`` with strict root containment assertion."""
+        safe_id = re.sub(r"[^A-Za-z0-9_.-]", "_", (project_id or "").strip())
+        if not safe_id or safe_id in (".", ".."):
+            return False
+        root = self._dsh_root.resolve()
+        target = (root / safe_id).resolve()
+        if not target.is_relative_to(root) or target == root:
+            logger.warning("Blocked unsafe DSH project home cleanup path for project_id=%s", project_id)
+            return False
+        if not target.exists():
+            return False
+        shutil.rmtree(target, ignore_errors=True)
+        return not target.exists()
+
     def _write_turn_patch(self, target: Path, mcp_url: str, effective_cfg: dict[str, Any] | None = None) -> None:
         cfg = effective_cfg or self._effective_llm_config()
-        protocol = str(cfg.get("protocol") or "deepseek-official")
+        protocol = str(cfg.get("protocol") or "deepseek-official").strip()
+        if protocol not in SUPPORTED_PROTOCOLS:
+            logger.warning("security_guard_triggered guard=yaml_invalid http_status=400 protocol=%s", protocol)
+            raise DshSecurityError(f"不支持的接口协议：{protocol}", code="LLM_PROTOCOL_UNSUPPORTED")
+
+        validated_mcp_url = validate_mcp_url(mcp_url)
         base_url = str(cfg.get("base_url") or "").strip()
         model = str(cfg.get("model") or self._model).strip() or "deepseek-chat"
         use_official = protocol == "deepseek-official" and _is_official_deepseek_url(base_url)
 
         provider_key = "deepseek-official" if use_official else "writer-custom"
-        template = _DEFAULT_PATCH_TEMPLATE.read_text(encoding="utf-8")
+        template_text = _DEFAULT_PATCH_TEMPLATE.read_text(encoding="utf-8")
+        # Back-compat safeguard if any custom template still has !!js process.cwd()
+        if "!!js" in template_text:
+            template_text = re.sub(r"!!js[^\r\n]*", "'__WORKSPACE_ROOT__'", template_text)
+        docs = yaml.safe_load(template_text)
+        if not isinstance(docs, list):
+            raise DshSecurityError("DSH 配置模板格式无效。", code="DSH_SECURITY_BLOCKED")
+
         skills_dir = (_DSH_DIR / "skills").resolve().as_posix()
-        content = template.replace("__SKILLS_DIR__", skills_dir)
-        content = re.sub(r"(^\s*url:\s*).*$", rf"\g<1>{mcp_url}", content, flags=re.MULTILINE)
-        content = re.sub(r"(^\s*provider:\s*).*$", rf"\g<1>{provider_key}", content, flags=re.MULTILINE)
-        content = re.sub(r"(^\s*model:\s*).*$", rf"\g<1>{model}", content, flags=re.MULTILINE)
+        workspace_root = str(_DSH_DIR.resolve())
+
+        for item in docs:
+            if not isinstance(item, dict):
+                continue
+            item_id = item.get("id")
+            item_cfg = item.get("config")
+            if item_id == "agent-default-model" and isinstance(item_cfg, dict):
+                item_cfg["provider"] = provider_key
+                item_cfg["model"] = model
+            elif item_id == "sandbox-policy" and isinstance(item_cfg, dict):
+                if item_cfg.get("workspaceRoot") == "__WORKSPACE_ROOT__":
+                    item_cfg["workspaceRoot"] = workspace_root
+            elif item_id == "skill-filesystem" and isinstance(item_cfg, dict):
+                dirs = item_cfg.get("customSkillDirs")
+                if isinstance(dirs, list):
+                    item_cfg["customSkillDirs"] = [
+                        skills_dir if d == "__SKILLS_DIR__" else d for d in dirs
+                    ]
+            inserts = item.get("insert")
+            if isinstance(inserts, list):
+                for entry in inserts:
+                    if isinstance(entry, dict) and entry.get("id") == "mcp-novel":
+                        ecfg = entry.get("config")
+                        if isinstance(ecfg, dict):
+                            ecfg["url"] = validated_mcp_url
 
         if not use_official:
             pi_api = "openai-completions" if protocol == "deepseek-official" else protocol
             effective_base = base_url or "https://api.openai.com/v1"
-            content += (
-                "\n\n# 动态挂载作者配置的自定义 API / 模型\n"
-                "- insert:\n"
-                "    - id: llm-writer-custom\n"
-                "      name: '@deepseek-ai/dsh-llm-pi-ai'\n"
-                "      config:\n"
-                "        providers:\n"
-                "          writer-custom:\n"
-                "            apiKeyEnv: WRITER_CUSTOM_API_KEY\n"
-                "            displayName: Custom API\n"
-                f"            api: {json.dumps(pi_api)}\n"
-                f"            baseURL: {json.dumps(effective_base)}\n"
-                "            defaultContextWindow: 131072\n"
-                "            defaultMaxTokens: 8192\n"
-                "            models:\n"
-                f"              - id: {json.dumps(model)}\n"
+            docs.append(
+                {
+                    "insert": [
+                        {
+                            "id": "llm-writer-custom",
+                            "name": "@deepseek-ai/dsh-llm-pi-ai",
+                            "config": {
+                                "providers": {
+                                    "writer-custom": {
+                                        "apiKeyEnv": "WRITER_CUSTOM_API_KEY",
+                                        "displayName": "Custom API",
+                                        "api": pi_api,
+                                        "baseURL": effective_base,
+                                        "defaultContextWindow": 131072,
+                                        "defaultMaxTokens": 8192,
+                                        "models": [{"id": model}],
+                                    }
+                                }
+                            },
+                        }
+                    ]
+                }
             )
-        target.write_text(content, encoding="utf-8")
+
+        rendered = yaml.safe_dump(docs, allow_unicode=True, sort_keys=False)
+        target.write_text(rendered, encoding="utf-8")
 
     def _build_prompt(
         self,
@@ -554,8 +940,9 @@ class DshRunner:
                 if binding and binding.get("profile"):
                     lines.append(f"- 绑定风格包: {binding['profile'].get('name', '')}")
             except Exception:
-                pass
+                logger.warning("Failed to load project style binding for prompt project_id=%s", project_id, exc_info=True)
         except Exception:
+            logger.warning("Failed to capture creation state for prompt project_id=%s", project_id, exc_info=True)
             lines.append(f"- project_id: {project_id}")
 
         chapter_id = getattr(context, "chapter_id", None)
@@ -589,211 +976,276 @@ class DshRunner:
         user_message: str,
         context: Any,
         mcp_url: str,
+        lock_already_held: bool = False,
     ) -> AsyncIterator[dict[str, Any]]:
         """Execute one DSH agent turn and yield normalized SSE event dicts."""
-        if self._is_stub_mode():
-            async for ev in self._stream_stub(project_id, user_message, conversation_id=conversation_id):
-                yield ev
-            return
-
-        node_bin = shutil.which("node")
-        if not node_bin or not _DSH_BIN_JS.is_file():
-            yield {"type": "error", "error": "DeepSeek Harness 运行时未就绪，请先在 apps/dsh 执行 npm install。"}
-            return
-
-        effective_cfg = self._effective_llm_config()
-        api_key = str(effective_cfg.get("api_key") or "").strip()
-        protocol = str(effective_cfg.get("protocol") or "deepseek-official")
-        base_url = str(effective_cfg.get("base_url") or "")
-        use_official = protocol == "deepseek-official" and _is_official_deepseek_url(base_url)
-        if not api_key:
-            yield {"type": "error", "error": "未检测到 API Key，请点击右上角「模型与 API」填写并保存后重试。"}
-            return
-
-        dsh_home = self._prepare_project_home(project_id)
-        nonce = secrets.token_hex(12)
-        ephemeral_patch = dsh_home / f"novel-headless.{nonce}.yml"
-        self._write_turn_patch(ephemeral_patch, mcp_url, effective_cfg=effective_cfg)
-
-        dsh_session_id = self._get_dsh_session_id(conversation_id)
-        prompt_text = self._build_prompt(project_id, user_message, context, conversation_id=conversation_id)
-
-        cmd = [
-            node_bin,
-            str(_DSH_BIN_JS),
-            "headless",
-            "--patch",
-            str(ephemeral_patch),
-            "--json",
-        ]
-        if dsh_session_id:
-            cmd.extend(["--session-id", dsh_session_id])
-        cmd.append("-")
-
-        child_env = {
-            k: v
-            for k, v in os.environ.items()
-            if not k.upper().startswith(_STRIP_ENV_PREFIXES)
-        }
-        child_env["PYTHONIOENCODING"] = "utf-8"
-        child_env["DSH_HOME"] = str(dsh_home)
-        if use_official:
-            child_env["DEEPSEEK_API_KEY"] = api_key
-        else:
-            child_env["WRITER_CUSTOM_API_KEY"] = api_key
-
-        proc: asyncio.subprocess.Process | None = None
-        got_final = False
-        last_text_block = ""
-        emitted_any_text = False
-        tool_call_names: dict[str, str] = {}
-        tool_call_args: dict[str, dict[str, Any]] = {}
+        acquired_locally = False
+        if not lock_already_held:
+            await self.acquire_turn_lock(project_id, conversation_id)
+            acquired_locally = True
 
         try:
-            proc = await asyncio.create_subprocess_exec(
-                *cmd,
-                cwd=str(_DSH_DIR),
-                env=child_env,
-                stdin=asyncio.subprocess.PIPE,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-                limit=4 * 1024 * 1024,
+            if self._is_stub_mode():
+                async for ev in self._stream_stub(project_id, user_message, conversation_id=conversation_id):
+                    yield ev
+                return
+
+            node_bin = shutil.which("node")
+            if not node_bin or not _DSH_BIN_JS.is_file():
+                yield {"type": "error", "error": "DeepSeek Harness 运行时未就绪，请先在 apps/dsh 执行 npm install。"}
+                return
+
+            effective_cfg = self._effective_llm_config()
+            api_key = str(effective_cfg.get("api_key") or "").strip()
+            key_source = str(effective_cfg.get("key_source") or "none").strip()
+            protocol = str(effective_cfg.get("protocol") or "deepseek-official").strip()
+            base_url = str(effective_cfg.get("base_url") or "")
+            use_official = protocol == "deepseek-official" and _is_official_deepseek_url(base_url)
+            if not api_key and key_source != "local":
+                yield {
+                    "type": "error",
+                    "code": "LLM_NOT_CONFIGURED",
+                    "error": "尚未配置模型 API Key，请先打开“模型与 API”完成配置后再使用该功能。",
+                }
+                return
+
+            dsh_home = self._prepare_project_home(project_id)
+            nonce = secrets.token_hex(12)
+            ephemeral_patch = dsh_home / f"novel-headless.{nonce}.yml"
+            try:
+                self._write_turn_patch(ephemeral_patch, mcp_url, effective_cfg=effective_cfg)
+            except DshSecurityError as exc:
+                ephemeral_patch.unlink(missing_ok=True)
+                yield {"type": "error", "code": exc.code, "error": exc.detail}
+                return
+
+            dsh_session_id = self._get_dsh_session_id(conversation_id)
+            prompt_text = self._build_prompt(project_id, user_message, context, conversation_id=conversation_id)
+
+            cmd = [
+                node_bin,
+                str(_DSH_BIN_JS),
+                "headless",
+                "--patch",
+                str(ephemeral_patch),
+                "--json",
+            ]
+            if dsh_session_id:
+                cmd.extend(["--session-id", dsh_session_id])
+            cmd.append("-")
+
+            child_env = build_dsh_child_env(
+                os.environ,
+                dsh_home=dsh_home,
+                use_official=use_official,
+                api_key=api_key,
+                key_source=key_source,
             )
-            assert proc.stdin is not None
-            assert proc.stdout is not None
-            proc.stdin.write(prompt_text.encode("utf-8"))
-            await proc.stdin.drain()
-            proc.stdin.close()
 
-            while True:
-                raw_line = await proc.stdout.readline()
-                if not raw_line:
-                    break
-                line = raw_line.decode("utf-8", errors="replace").strip()
-                if not line:
-                    continue
-                try:
-                    ev = json.loads(line)
-                except json.JSONDecodeError:
-                    continue
-                if not isinstance(ev, dict):
-                    continue
+            idle_timeout = _float_env("WRITER_DSH_IDLE_TIMEOUT_SEC", 120.0)
+            total_timeout = _float_env("WRITER_DSH_TOTAL_TIMEOUT_SEC", 300.0)
+            deadline = time.monotonic() + total_timeout
 
-                ev_type = ev.get("type")
-                if ev_type == "session" and ev.get("sessionId"):
-                    self._save_dsh_session_id(project_id, conversation_id, str(ev["sessionId"]))
-                    continue
+            proc: asyncio.subprocess.Process | None = None
+            stderr_task: asyncio.Task[bytes] | None = None
+            got_final = False
+            timed_out = False
+            last_text_block = ""
+            emitted_any_text = False
+            tool_call_names: dict[str, str] = {}
+            tool_call_args: dict[str, dict[str, Any]] = {}
 
-                if ev_type == "status":
-                    yield {"type": "status", "phase": str(ev.get("phase") or "")}
-                    continue
+            try:
+                spawn_kwargs: dict[str, Any] = {
+                    "cwd": str(_DSH_DIR),
+                    "env": child_env,
+                    "stdin": asyncio.subprocess.PIPE,
+                    "stdout": asyncio.subprocess.PIPE,
+                    "stderr": asyncio.subprocess.PIPE,
+                    "limit": 4 * 1024 * 1024,
+                }
+                if os.name != "nt":
+                    spawn_kwargs["start_new_session"] = True
 
-                if ev_type == "thinking":
-                    text = str(ev.get("text") or "")
-                    if text:
-                        yield {"type": "thinking", "text": text}
-                    continue
+                proc = await asyncio.create_subprocess_exec(*cmd, **spawn_kwargs)
+                assert proc.stdin is not None
+                assert proc.stdout is not None
+                # Start draining stderr immediately so >64KB stderr output never deadlocks the pipe
+                stderr_task = asyncio.create_task(_drain_stderr(proc.stderr, max_bytes=65536))
 
-                if ev_type == "text":
-                    text = str(ev.get("text") or "")
-                    if text:
-                        prefix = "\n\n" if emitted_any_text else ""
-                        last_text_block = text
-                        emitted_any_text = True
-                        yield {"type": "delta", "delta": prefix + text}
-                    continue
+                proc.stdin.write(prompt_text.encode("utf-8"))
+                await proc.stdin.drain()
+                proc.stdin.close()
 
-                if ev_type == "tool_call":
-                    call_id = str(ev.get("callId") or f"call_{secrets.token_hex(6)}")
-                    short_name = _short_tool_name(str(ev.get("tool") or ""))
-                    args_obj = ev.get("input") if isinstance(ev.get("input"), dict) else {}
-                    tool_call_names[call_id] = short_name
-                    tool_call_args[call_id] = args_obj
-                    yield {
-                        "type": "tool_call",
-                        "callId": call_id,
-                        "tool": short_name,
-                        "title": _friendly_title(short_name),
-                        "args": args_obj,
-                    }
-                    continue
-
-                if ev_type == "tool_result":
-                    call_id = str(ev.get("callId") or "")
-                    short_name = tool_call_names.get(call_id, "")
-                    failed = ev.get("status") == "error"
-                    summary, parsed = _summarize_tool_result(
-                        ev.get("result"),
-                        short_name=short_name,
-                        args=tool_call_args.get(call_id),
-                    )
-                    if parsed and parsed.get("ok") is False:
-                        failed = True
-                    mutating_kind = MUTATING_TOOLS.get(short_name) if not failed else None
-                    target_id, target_title = _extract_tool_target(parsed)
-                    yield {
-                        "type": "tool_result",
-                        "callId": call_id,
-                        "tool": short_name,
-                        "title": _friendly_title(short_name),
-                        "ok": not failed,
-                        "summary": summary,
-                        "kind": mutating_kind or "",
-                        "targetId": target_id,
-                        "targetTitle": target_title,
-                    }
-                    if mutating_kind:
-                        try:
-                            yield {
-                                "type": "workspace_update",
-                                "kind": mutating_kind,
-                                "workspace": self._workspace_snapshot(project_id),
-                            }
-                        except Exception:
-                            logger.warning("Failed to build workspace snapshot after %s", short_name, exc_info=True)
-                    continue
-
-                if ev_type == "final":
-                    got_final = True
-                    if ev.get("sessionId"):
-                        self._save_dsh_session_id(project_id, conversation_id, str(ev["sessionId"]))
+                while True:
+                    remaining_total = deadline - time.monotonic()
+                    if remaining_total <= 0:
+                        timed_out = True
+                        break
+                    step_timeout = min(idle_timeout, remaining_total)
                     try:
-                        self._save_last_turn_state(project_id, conversation_id, self._capture_creation_state(project_id))
-                    except Exception:
-                        pass
-                    final_text = str(ev.get("text") or "").strip()
-                    if final_text and final_text != last_text_block.strip():
-                        prefix = "\n\n" if emitted_any_text else ""
-                        yield {"type": "delta", "delta": prefix + final_text}
-                    yield {"type": "final", "text": final_text or last_text_block}
-                    continue
+                        raw_line = await asyncio.wait_for(proc.stdout.readline(), timeout=step_timeout)
+                    except asyncio.TimeoutError:
+                        timed_out = True
+                        break
+                    if not raw_line:
+                        break
+                    line = raw_line.decode("utf-8", errors="replace").strip()
+                    if not line:
+                        continue
+                    try:
+                        ev = json.loads(line)
+                    except json.JSONDecodeError:
+                        continue
+                    if not isinstance(ev, dict):
+                        continue
 
-                if ev_type == "error":
-                    msg = str(ev.get("message") or "DeepSeek Harness 执行异常")
-                    if dsh_session_id and "session" in msg.lower():
-                        self._save_dsh_session_id(project_id, conversation_id, None)
-                    yield {"type": "error", "error": msg}
+                    ev_type = ev.get("type")
+                    if ev_type == "session" and ev.get("sessionId"):
+                        self._save_dsh_session_id(project_id, conversation_id, str(ev["sessionId"]))
+                        continue
+
+                    if ev_type == "status":
+                        yield {"type": "status", "phase": str(ev.get("phase") or "")}
+                        continue
+
+                    if ev_type == "thinking":
+                        text = str(ev.get("text") or "")
+                        if text:
+                            yield {"type": "thinking", "text": text}
+                        continue
+
+                    if ev_type == "text":
+                        text = str(ev.get("text") or "")
+                        if text:
+                            prefix = "\n\n" if emitted_any_text else ""
+                            last_text_block = text
+                            emitted_any_text = True
+                            yield {"type": "delta", "delta": prefix + text}
+                        continue
+
+                    if ev_type == "tool_call":
+                        call_id = str(ev.get("callId") or f"call_{secrets.token_hex(6)}")
+                        short_name = _short_tool_name(str(ev.get("tool") or ""))
+                        args_obj = ev.get("input") if isinstance(ev.get("input"), dict) else {}
+                        tool_call_names[call_id] = short_name
+                        tool_call_args[call_id] = args_obj
+                        yield {
+                            "type": "tool_call",
+                            "callId": call_id,
+                            "tool": short_name,
+                            "title": _friendly_title(short_name),
+                            "args": args_obj,
+                        }
+                        continue
+
+                    if ev_type == "tool_result":
+                        call_id = str(ev.get("callId") or "")
+                        short_name = tool_call_names.get(call_id, "")
+                        failed = ev.get("status") == "error"
+                        summary, parsed = _summarize_tool_result(
+                            ev.get("result"),
+                            short_name=short_name,
+                            args=tool_call_args.get(call_id),
+                        )
+                        if parsed and parsed.get("ok") is False:
+                            failed = True
+                        mutating_kind = MUTATING_TOOLS.get(short_name) if not failed else None
+                        target_id, target_title = _extract_tool_target(parsed)
+                        yield {
+                            "type": "tool_result",
+                            "callId": call_id,
+                            "tool": short_name,
+                            "title": _friendly_title(short_name),
+                            "ok": not failed,
+                            "summary": summary,
+                            "kind": mutating_kind or "",
+                            "targetId": target_id,
+                            "targetTitle": target_title,
+                        }
+                        if mutating_kind:
+                            try:
+                                yield {
+                                    "type": "workspace_update",
+                                    "kind": mutating_kind,
+                                    "workspace": self._workspace_snapshot(project_id),
+                                }
+                            except Exception:
+                                logger.warning("Failed to build workspace snapshot after %s", short_name, exc_info=True)
+                        continue
+
+                    if ev_type == "final":
+                        got_final = True
+                        if ev.get("sessionId"):
+                            self._save_dsh_session_id(project_id, conversation_id, str(ev["sessionId"]))
+                        try:
+                            self._save_last_turn_state(project_id, conversation_id, self._capture_creation_state(project_id))
+                        except Exception:
+                            logger.warning(
+                                "Failed to save last_turn_state for project_id=%s conversation_id=%s",
+                                project_id,
+                                conversation_id,
+                                exc_info=True,
+                            )
+                        final_text = str(ev.get("text") or "").strip()
+                        if final_text and final_text != last_text_block.strip():
+                            prefix = "\n\n" if emitted_any_text else ""
+                            yield {"type": "delta", "delta": prefix + final_text}
+                        yield {"type": "final", "text": final_text or last_text_block}
+                        continue
+
+                    if ev_type == "error":
+                        msg = sanitize_secret_text(str(ev.get("message") or "DeepSeek Harness 执行异常"), api_key)
+                        if dsh_session_id and "session" in msg.lower():
+                            self._save_dsh_session_id(project_id, conversation_id, None)
+                        yield {"type": "error", "error": msg}
+                        return
+
+                if timed_out:
+                    logger.warning(
+                        "DSH subprocess timed out project_id=%s conversation_id=%s idle_sec=%.1f total_sec=%.1f",
+                        project_id,
+                        conversation_id,
+                        idle_timeout,
+                        total_timeout,
+                    )
+                    await _terminate_process_tree(proc)
+                    yield {
+                        "type": "error",
+                        "code": "DSH_TIMEOUT",
+                        "error": "AI 响应超时已自动中止，请重试或精简本轮指令。",
+                    }
                     return
 
-            stderr_bytes = await proc.stderr.read() if proc.stderr else b""
-            rc = await proc.wait()
-            if not got_final:
-                stderr_text = stderr_bytes.decode("utf-8", errors="replace")
-                err_msg = _clean_stderr_error(stderr_text, rc)
-                if dsh_session_id and "session" in err_msg.lower():
-                    self._save_dsh_session_id(project_id, conversation_id, None)
-                yield {"type": "error", "error": err_msg}
-        finally:
-            if proc is not None and proc.returncode is None:
-                try:
-                    proc.terminate()
-                    await asyncio.wait_for(proc.wait(), timeout=2.0)
-                except Exception:
+                rc = await proc.wait()
+                stderr_bytes = await stderr_task if stderr_task is not None else b""
+                if not got_final:
+                    stderr_text = stderr_bytes.decode("utf-8", errors="replace")
+                    err_msg = _clean_stderr_error(stderr_text, rc, secret=api_key)
+                    if dsh_session_id and "session" in err_msg.lower():
+                        self._save_dsh_session_id(project_id, conversation_id, None)
+                    yield {"type": "error", "error": err_msg}
+            finally:
+                if proc is not None and proc.returncode is None:
                     try:
-                        proc.kill()
+                        await _terminate_process_tree(proc)
                     except Exception:
+                        logger.warning("Error during DSH subprocess tree cleanup", exc_info=True)
+                        try:
+                            proc.kill()
+                            await proc.wait()
+                        except Exception:
+                            logger.debug("Fallback proc.kill() failed during cleanup", exc_info=True)
+                if stderr_task is not None and not stderr_task.done():
+                    stderr_task.cancel()
+                    try:
+                        await stderr_task
+                    except (asyncio.CancelledError, Exception):
                         pass
-            ephemeral_patch.unlink(missing_ok=True)
+                ephemeral_patch.unlink(missing_ok=True)
+        finally:
+            if acquired_locally:
+                self.release_turn_lock(project_id, conversation_id)
 
     async def _stream_stub(
         self,
@@ -813,6 +1265,7 @@ class DshRunner:
             proj = self._ws.get_project(project_id)
             summary = f"《{proj.name}》（{proj.genre or '未定题材'}）"
         except Exception:
+            logger.debug("Stub turn could not load project=%s", project_id, exc_info=True)
             summary = f"项目 {project_id}"
         yield {
             "type": "tool_result",
@@ -827,7 +1280,7 @@ class DshRunner:
             try:
                 self._save_last_turn_state(project_id, conversation_id, self._capture_creation_state(project_id))
             except Exception:
-                pass
+                logger.debug("Stub turn could not persist last_turn_state for project=%s", project_id, exc_info=True)
         reply = f"【DSH Stub】已收到你的请求（{len(user_message)} 字），已读取 {summary} 的工作区上下文。"
         yield {"type": "delta", "delta": reply}
         yield {"type": "final", "text": reply}

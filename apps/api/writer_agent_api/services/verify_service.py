@@ -6,9 +6,13 @@
 """
 from __future__ import annotations
 
+import logging
+
 from ..knowledge.store import Issue
-from ..llm import BaseLLMClient
+from ..llm import BaseLLMClient, LlmError, require_llm_configured
 from ..llm.prompts import extract_json, verify_chapter_messages
+
+logger = logging.getLogger(__name__)
 
 
 class ConsistencyVerifier:
@@ -36,6 +40,8 @@ class ConsistencyVerifier:
         unresolved_text = (
             "\n".join(f"- {u['description']}" for u in unresolved) or "（无）"
         )
+
+        require_llm_configured(self._llm)
 
         if self._llm is None or not getattr(self._llm, "is_real", False):
             # P2-2：LLM 不可用时返回明确的 info Issue，让用户知道是降级态，
@@ -66,6 +72,14 @@ class ConsistencyVerifier:
                             )
                         )
             return issues
+        except LlmError:
+            raise
         except Exception:
+            logger.warning(
+                "Consistency verification LLM call failed for project_id=%s chapter_id=%s",
+                project_id,
+                chapter_id,
+                exc_info=True,
+            )
             # P2-2：异常降级时也给出明确的 info Issue，避免空列表误导。
             return [Issue(severity="info", message="LLM 检查异常，未执行真实一致性检查")]

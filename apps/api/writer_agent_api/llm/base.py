@@ -13,6 +13,64 @@ from dataclasses import dataclass, field
 from typing import Any, Protocol, TypedDict
 
 
+class LlmError(RuntimeError):
+    """Structured LLM domain exception carrying HTTP status and RFC error code."""
+
+    status_code: int = 400
+    code: str = "LLM_ERROR"
+
+    def __init__(
+        self,
+        detail: str,
+        *,
+        code: str | None = None,
+        status_code: int | None = None,
+    ) -> None:
+        super().__init__(detail)
+        self.detail = detail
+        if code is not None:
+            self.code = code
+        if status_code is not None:
+            self.status_code = status_code
+
+
+class LlmNotConfiguredError(LlmError):
+    """Raised when an AI capability is invoked in non-stub mode without an API key."""
+
+    status_code: int = 400
+    code: str = "LLM_NOT_CONFIGURED"
+
+    def __init__(
+        self,
+        detail: str = "尚未配置模型 API Key，请先打开“模型与 API”完成配置后再使用该功能。",
+    ) -> None:
+        super().__init__(detail, code="LLM_NOT_CONFIGURED", status_code=400)
+
+
+class LlmProtocolUnsupportedError(LlmError):
+    """Raised when the configured LLM protocol is not supported."""
+
+    status_code: int = 400
+    code: str = "LLM_PROTOCOL_UNSUPPORTED"
+
+    def __init__(self, detail: str = "不支持的接口协议。") -> None:
+        super().__init__(detail, code="LLM_PROTOCOL_UNSUPPORTED", status_code=400)
+
+
+def require_llm_configured(llm: Any | None) -> None:
+    """Validate that a non-stub LLM client is properly configured.
+
+    - ``None`` or ``StubLLMClient`` (or ``DynamicLLMClient`` in stub mode): no-op.
+    - ``DynamicLLMClient`` in real mode without API key: raises ``LlmNotConfiguredError``.
+    - ``DynamicLLMClient`` with unsupported protocol: raises ``LlmProtocolUnsupportedError``.
+    """
+    if llm is None:
+        return
+    check = getattr(llm, "require_configured", None)
+    if callable(check):
+        check()
+
+
 class ChatMessage(TypedDict):
     """统一消息结构。role ∈ {"system", "user", "assistant"}。"""
 
@@ -136,6 +194,13 @@ class StubLLMClient:
     @property
     def is_real(self) -> bool:
         return False
+
+    @property
+    def is_stub(self) -> bool:
+        return True
+
+    def require_configured(self) -> None:
+        return None
 
     def chat(
         self,
