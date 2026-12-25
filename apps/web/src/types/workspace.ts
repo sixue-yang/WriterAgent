@@ -115,6 +115,29 @@ export interface RevisionRecordSummary {
   createdAt: string;
 }
 
+export type MemorySyncStatus =
+  | 'idle'
+  | 'pending'
+  | 'syncing'
+  | 'synced'
+  | 'failed'
+  | 'skipped_unconfigured';
+
+export interface ChapterMemorySyncStatus {
+  projectId?: string;
+  chapterId?: string;
+  status: MemorySyncStatus;
+  updatedAt?: string;
+  error?: string | null;
+}
+
+export interface ChatMessagesPage {
+  conversationId: string;
+  messages: ChatMessage[];
+  hasMore: boolean;
+  beforeCursor: string | null;
+}
+
 export interface WorkspaceSnapshot {
   projects: ProjectSummary[];
   project: ProjectSummary;
@@ -125,6 +148,8 @@ export interface WorkspaceSnapshot {
   availableMaterialLibraries: MaterialLibrarySummary[];
   context: WorkspaceContext;
   messages: ChatMessage[];
+  hasMoreMessages?: boolean;
+  messagesBeforeCursor?: string | null;
   agentRuns: AgentRunSummary[];
   revisions: RevisionRecordSummary[];
 }
@@ -153,7 +178,7 @@ export interface CharacterCard {
   projectId: string;
   name: string;
   aliases?: string[];
-  storyRole: 'protagonist' | 'antagonist' | 'supporting' | 'minor' | string;
+  storyRole: 'protagonist' | 'antagonist' | 'deuteragonist' | 'supporting' | 'minor' | string;
   faction?: string;
   primaryFunction?: string;
   externalGoal?: string;
