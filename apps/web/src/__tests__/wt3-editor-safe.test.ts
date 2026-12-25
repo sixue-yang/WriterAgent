@@ -78,6 +78,7 @@ const storeMod = await import('../stores/workspace-store');
 const confirmMod = await import('../components/ui/confirm-dialog');
 const editorMod = await import('../components/editor/ChapterEditorClient');
 const charMod = await import('../components/asset-hierarchy/CharacterEditDrawer');
+const outlineMod = await import('../components/asset-hierarchy/ChapterOutlineEditor');
 const graphMod = await import('../components/relations/RelationsGraphPanel');
 
 function makeChapter(overrides: Partial<ChapterSummary> & { id: string }): ChapterSummary {
@@ -579,5 +580,107 @@ describe('WT-3: 高危弹窗焦点、角色卡稳定分区与关系图谱 rAF �
       }
     }
     assert.ok(sleptAtStep > 0 && sleptAtStep <= 400, `力导向图应在有限步内收敛休眠（实际步数：${sleptAtStep}）`);
+  });
+
+  it('BUG-P0-01: Keep-Alive ChapterEditorClient 不得调用 setActivePanel 抢占导航，且顶栏切出 editor 保持稳定', async () => {
+    const editorSrc = fs.readFileSync(
+      path.join(SRC_ROOT, 'components', 'editor', 'ChapterEditorClient.tsx'),
+      'utf8'
+    );
+    assert.equal(
+      editorSrc.includes('setActivePanel('),
+      false,
+      '保活态 ChapterEditorClient 严禁在 useEffect 中调用 setActivePanel 抢回 editor 面板'
+    );
+
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = (async (_url: string | URL | Request, init?: RequestInit) => {
+      const body = init?.body ? JSON.parse(String(init.body)) : {};
+      return new Response(
+        JSON.stringify({
+          projectId: 'proj-nav',
+          chapterId: 'ch-1',
+          activePanel: body.activePanel ?? 'editor',
+          selectedText: '',
+          selectedParagraphIds: [],
+          activeMaterialLibraryIds: []
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }) as typeof fetch;
+
+    try {
+      const store = storeMod.useWorkspaceStore.getState();
+      store.registerLeaveGuard(null);
+      store.setEditorDirty(false);
+      store.applyWorkspace(
+        makeWorkspace('proj-nav', [makeChapter({ id: 'ch-1', projectId: 'proj-nav', content: '正文' })], 'ch-1')
+      );
+      assert.equal(storeMod.useWorkspaceStore.getState().context.activePanel, 'editor');
+
+      // 切到设定（assets）与总览（dashboard），activePanel 必须稳定保持目标值
+      storeMod.useWorkspaceStore.getState().setActivePanel('assets');
+      await new Promise((r) => setTimeout(r, 15));
+      assert.equal(storeMod.useWorkspaceStore.getState().context.activePanel, 'assets');
+
+      storeMod.useWorkspaceStore.getState().setActivePanel('dashboard');
+      await new Promise((r) => setTimeout(r, 15));
+      assert.equal(storeMod.useWorkspaceStore.getState().context.activePanel, 'dashboard');
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it('BUG-P1-01: 章纲多行 textarea 保留回车草稿、保存时切分为去空数组、切章时正确重置', () => {
+    // 1) 初始化加载章纲生成草稿
+    const initialDrafts = outlineMod.buildMultilineDrafts({
+      chapterId: 'ch-1',
+      projectId: 'proj-1',
+      sceneSequence: ['场景一：码头雾起', '场景二：电台异响'],
+      infoRelease: ['十年前失踪案日期'],
+      foreshadowActions: ['埋设：匿名频率']
+    });
+    assert.equal(initialDrafts.sceneSequence, '场景一：码头雾起\n场景二：电台异响');
+
+    // 2) 模拟用户连续敲回车（含中间空行与尾部回车）：草稿必须原样保留换行，不得吞掉
+    const typingDrafts = {
+      ...initialDrafts,
+      sceneSequence: '第一幕\n\n第二幕\n',
+      infoRelease: '线索A\n线索B\n',
+      foreshadowActions: '  伏笔1  \n\n伏笔2\r\n'
+    };
+    assert.equal(typingDrafts.sceneSequence.endsWith('\n'), true);
+    assert.equal(typingDrafts.sceneSequence.split('\n').length, 4);
+
+    // 3) 提交保存时才切分为去空白行字符串数组
+    const payload = outlineMod.applyMultilineDraftsToOutline(
+      { chapterId: 'ch-1', projectId: 'proj-1', status: 'draft' },
+      typingDrafts
+    );
+    assert.deepEqual(payload.sceneSequence, ['第一幕', '第二幕']);
+    assert.deepEqual(payload.infoRelease, ['线索A', '线索B']);
+    assert.deepEqual(payload.foreshadowActions, ['伏笔1', '伏笔2']);
+
+    // 4) 切章到空章纲时重置本地草稿，不串入上一章内容
+    const resetDrafts = outlineMod.buildMultilineDrafts({
+      chapterId: 'ch-2',
+      projectId: 'proj-1',
+      status: 'draft'
+    });
+    assert.deepEqual(resetDrafts, {
+      sceneSequence: '',
+      infoRelease: '',
+      foreshadowActions: ''
+    });
+
+    // 5) 源码契约：textarea 不得在 onChange 内直接调用 textToArray 吞换行
+    const outlineSrc = fs.readFileSync(
+      path.join(SRC_ROOT, 'components', 'asset-hierarchy', 'ChapterOutlineEditor.tsx'),
+      'utf8'
+    );
+    assert.equal(outlineSrc.includes('textToArray(e.target.value)'), false);
+    assert.ok(outlineSrc.includes('value={multilineDrafts.sceneSequence}'));
+    assert.ok(outlineSrc.includes('value={multilineDrafts.infoRelease}'));
+    assert.ok(outlineSrc.includes('value={multilineDrafts.foreshadowActions}'));
   });
 });

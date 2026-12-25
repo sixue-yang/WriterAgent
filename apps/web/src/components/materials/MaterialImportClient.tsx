@@ -93,6 +93,21 @@ export function validateUploadFile(
   return { ok: true };
 }
 
+/** REV MINOR-1: 上传前本地预检，短路超大（>10MB）或非法扩展名文件并记录安全护栏本地事件。 */
+export function preflightUploadFile(
+  file: { name: string; size: number },
+  kind: 'material' | 'style'
+): UploadValidationResult {
+  const result = validateUploadFile(file, kind);
+  if (!result.ok) {
+    emitLocalEvent('security_guard_triggered', {
+      guard: result.code === 'UPLOAD_TOO_LARGE' ? 'upload_limit' : 'upload_ext',
+      http_status: result.code === 'UPLOAD_TOO_LARGE' ? 413 : 400
+    });
+  }
+  return result;
+}
+
 type BoardView = 'styles' | 'corpus';
 type ImportTab = 'upload' | 'text';
 type StyleExtractTab = 'paste' | 'file';
@@ -330,6 +345,13 @@ export function MaterialImportClient() {
   async function handleExtractFile(event: ChangeEvent<HTMLInputElement>) {
     const file = event.target.files?.[0];
     if (!file) return;
+    const preflight = preflightUploadFile(file, 'style');
+    if (!preflight.ok) {
+      setError(preflight.message);
+      show(preflight.message, { type: 'error' });
+      event.target.value = '';
+      return;
+    }
     setIsBusy(true);
     setError('');
     try {
@@ -415,6 +437,13 @@ export function MaterialImportClient() {
   async function handleFileUpload(event: ChangeEvent<HTMLInputElement>) {
     const file = event.target.files?.[0];
     if (!file) return;
+    const preflight = preflightUploadFile(file, 'material');
+    if (!preflight.ok) {
+      setError(preflight.message);
+      show(preflight.message, { type: 'error' });
+      event.target.value = '';
+      return;
+    }
     setIsBusy(true);
     setError('');
     try {

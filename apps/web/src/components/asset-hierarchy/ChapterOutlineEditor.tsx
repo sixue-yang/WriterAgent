@@ -2,11 +2,51 @@
 
 import { useEffect, useState } from 'react';
 import { Check, ClipboardList, Loader2, Save } from 'lucide-react';
-import { getChapterOutline, updateChapterOutline } from '@/lib/api/writer-agent-api';
+import {
+  getChapterOutline,
+  getReadableErrorMessage,
+  updateChapterOutline
+} from '@/lib/api/writer-agent-api';
 import { useToast } from '@/components/ui/toast';
 import { useWorkspaceStore } from '@/stores/workspace-store';
 import { Field, inputCls } from './CharacterEditDrawer';
 import type { ChapterOutline } from '@/types/workspace';
+
+export type MultilineArrayField = 'sceneSequence' | 'infoRelease' | 'foreshadowActions';
+export type MultilineDrafts = Record<MultilineArrayField, string>;
+
+export function arrayToText(arr?: Array<unknown>): string {
+  if (!arr) return '';
+  return arr.map((item) => (typeof item === 'string' ? item : JSON.stringify(item))).join('\n');
+}
+
+export function textToArray(text: string): string[] {
+  return (text || '')
+    .replace(/\r\n?/g, '\n')
+    .split('\n')
+    .map((s) => s.trim())
+    .filter(Boolean);
+}
+
+export function buildMultilineDrafts(outline?: Partial<ChapterOutline> | null): MultilineDrafts {
+  return {
+    sceneSequence: arrayToText(outline?.sceneSequence),
+    infoRelease: arrayToText(outline?.infoRelease),
+    foreshadowActions: arrayToText(outline?.foreshadowActions)
+  };
+}
+
+export function applyMultilineDraftsToOutline(
+  outline: ChapterOutline,
+  drafts: MultilineDrafts
+): ChapterOutline {
+  return {
+    ...outline,
+    sceneSequence: textToArray(drafts.sceneSequence),
+    infoRelease: textToArray(drafts.infoRelease),
+    foreshadowActions: textToArray(drafts.foreshadowActions)
+  };
+}
 
 type Props = { projectId: string; chapterId: string };
 
@@ -14,6 +54,9 @@ export function ChapterOutlineEditor({ projectId, chapterId }: Props) {
   const { show } = useToast();
   const hydrateWorkspace = useWorkspaceStore((state) => state.hydrateWorkspace);
   const [outline, setOutline] = useState<ChapterOutline | null>(null);
+  const [multilineDrafts, setMultilineDrafts] = useState<MultilineDrafts>(() =>
+    buildMultilineDrafts(null)
+  );
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [dirty, setDirty] = useState(false);
@@ -22,11 +65,23 @@ export function ChapterOutlineEditor({ projectId, chapterId }: Props) {
     let cancelled = false;
     setLoading(true);
     setDirty(false);
+    setMultilineDrafts(buildMultilineDrafts(null));
     void getChapterOutline(projectId, chapterId)
-      .then((o) => { if (!cancelled) setOutline(o ?? { chapterId, projectId, status: 'draft' }); })
-      .catch((e) => { if (!cancelled) show('加载章纲失败：' + (e instanceof Error ? e.message : String(e)), { type: 'error' }); })
-      .finally(() => { if (!cancelled) setLoading(false); });
-    return () => { cancelled = true; };
+      .then((o) => {
+        if (cancelled) return;
+        const nextOutline: ChapterOutline = o ?? { chapterId, projectId, status: 'draft' };
+        setOutline(nextOutline);
+        setMultilineDrafts(buildMultilineDrafts(nextOutline));
+      })
+      .catch((e) => {
+        if (!cancelled) show(getReadableErrorMessage(e), { type: 'error' });
+      })
+      .finally(() => {
+        if (!cancelled) setLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
   }, [projectId, chapterId, show]);
 
   function patch<K extends keyof ChapterOutline>(key: K, value: ChapterOutline[K]) {
@@ -34,17 +89,28 @@ export function ChapterOutlineEditor({ projectId, chapterId }: Props) {
     setDirty(true);
   }
 
+  function handleMultilineChange(field: MultilineArrayField, rawValue: string) {
+    setMultilineDrafts((prev) => ({ ...prev, [field]: rawValue }));
+    setDirty(true);
+  }
+
+  function commitMultilineField(field: MultilineArrayField) {
+    setOutline((prev) => (prev ? { ...prev, [field]: textToArray(multilineDrafts[field]) } : prev));
+  }
+
   async function handleSave() {
     if (!outline || saving) return;
     setSaving(true);
     try {
-      const updated = await updateChapterOutline(projectId, chapterId, outline);
+      const payload = applyMultilineDraftsToOutline(outline, multilineDrafts);
+      const updated = await updateChapterOutline(projectId, chapterId, payload);
       setOutline(updated);
+      setMultilineDrafts(buildMultilineDrafts(updated));
       setDirty(false);
       await hydrateWorkspace(projectId);
       show('章纲已保存', { type: 'success' });
     } catch (e) {
-      show('保存失败：' + (e instanceof Error ? e.message : String(e)), { type: 'error' });
+      show(getReadableErrorMessage(e), { type: 'error' });
     } finally {
       setSaving(false);
     }
@@ -80,16 +146,18 @@ export function ChapterOutlineEditor({ projectId, chapterId }: Props) {
           </div>
           <Field label="场景序列（每行一条）">
             <textarea
-              value={arrayToText(outline.sceneSequence)}
-              onChange={(e) => patch('sceneSequence', textToArray(e.target.value))}
+              value={multilineDrafts.sceneSequence}
+              onChange={(e) => handleMultilineChange('sceneSequence', e.target.value)}
+              onBlur={() => commitMultilineField('sceneSequence')}
               rows={4}
               className={inputCls + ' resize-y'}
             />
           </Field>
           <Field label="信息释放（每行一条）">
             <textarea
-              value={arrayToText(outline.infoRelease)}
-              onChange={(e) => patch('infoRelease', textToArray(e.target.value))}
+              value={multilineDrafts.infoRelease}
+              onChange={(e) => handleMultilineChange('infoRelease', e.target.value)}
+              onBlur={() => commitMultilineField('infoRelease')}
               rows={3}
               className={inputCls + ' resize-y'}
             />
@@ -97,8 +165,9 @@ export function ChapterOutlineEditor({ projectId, chapterId }: Props) {
           <Field label="回报节拍"><input value={outline.payoffBeat ?? ''} onChange={(e) => patch('payoffBeat', e.target.value)} className={inputCls} /></Field>
           <Field label="伏笔动作（每行一条）">
             <textarea
-              value={arrayToText(outline.foreshadowActions)}
-              onChange={(e) => patch('foreshadowActions', textToArray(e.target.value))}
+              value={multilineDrafts.foreshadowActions}
+              onChange={(e) => handleMultilineChange('foreshadowActions', e.target.value)}
+              onBlur={() => commitMultilineField('foreshadowActions')}
               rows={3}
               className={inputCls + ' resize-y'}
             />
@@ -109,13 +178,4 @@ export function ChapterOutlineEditor({ projectId, chapterId }: Props) {
       </div>
     </div>
   );
-}
-
-function arrayToText(arr?: Array<unknown>): string {
-  if (!arr) return '';
-  return arr.map((item) => (typeof item === 'string' ? item : JSON.stringify(item))).join('\n');
-}
-
-function textToArray(text: string): string[] {
-  return text.split('\n').map((s) => s.trim()).filter(Boolean);
 }

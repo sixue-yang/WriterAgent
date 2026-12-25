@@ -23,11 +23,9 @@ class ConsistencyVerifier:
         self._llm = llm
 
     def verify_chapter(self, project_id: str, chapter_id: str) -> list[Issue]:
-        """对给定章节做一致性检查。章节不存在直接返回 error Issue。"""
-        try:
-            chapter = self.workspace.get_chapter(project_id, chapter_id)
-        except Exception:
-            return [Issue(severity="error", message="章节不存在")]
+        """对给定章节做一致性检查。项目或章节不存在时抛 KeyError，由路由统一映射为 404。"""
+        self.workspace.ensure_project(project_id)
+        chapter = self.workspace.get_chapter(project_id, chapter_id)
 
         assets = self.workspace.list_story_assets(project_id)
 

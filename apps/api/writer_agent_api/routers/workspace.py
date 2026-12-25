@@ -6,7 +6,7 @@ import sqlite3
 import uuid
 from typing import Any
 
-from fastapi import APIRouter, Body, Depends, HTTPException
+from fastapi import APIRouter, Body, Depends
 from fastapi.responses import JSONResponse, StreamingResponse
 
 from ..deps import (
@@ -121,8 +121,8 @@ def create_project(request: ProjectCreateRequest) -> WorkspaceResponse:
 def update_project(project_id: str, request: ProjectUpdateRequest) -> ProjectResponse:
     try:
         return workspace_service().update_project(project_id, request.name, request.genre, request.state, request.story_core)
-    except KeyError as exc:
-        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except KeyError:
+        return _not_found()  # type: ignore[return-value]
 
 
 @router.post("/projects/{project_id}/chapters", response_model=ChapterResponse, response_model_by_alias=True)
@@ -215,9 +215,10 @@ def generate_outline(
     if payload.project_id != project_id:
         payload = payload.model_copy(update={"project_id": project_id})
     try:
+        workspace_service().ensure_project(project_id)
         return creation.generate_outline(payload)
-    except KeyError as exc:
-        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except KeyError:
+        return _not_found()  # type: ignore[return-value]
 
 
 @router.post("/projects/{project_id}/story-assets", response_model=StoryAssetResponse, response_model_by_alias=True)
@@ -312,10 +313,10 @@ def reorder_chapters(project_id: str, request: ChapterReorderRequest) -> list[Ch
     """按传入顺序批量更新章节 chapter_order（1..N），事务保证一致性。"""
     try:
         return workspace_service().reorder_chapters(project_id, request.chapter_ids)
-    except KeyError as exc:
-        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except KeyError:
+        return _not_found()  # type: ignore[return-value]
     except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return _bad_request(str(exc))  # type: ignore[return-value]
 
 
 @router.patch(
@@ -327,10 +328,10 @@ def update_chapter_status(project_id: str, chapter_id: str, request: ChapterStat
     """便捷端点：仅切换章节状态（draft/reviewing/revised/locked）。"""
     try:
         return workspace_service().set_chapter_status(project_id, chapter_id, request.status)
-    except KeyError as exc:
-        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except KeyError:
+        return _not_found()  # type: ignore[return-value]
     except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return _bad_request(str(exc))  # type: ignore[return-value]
 
 
 @router.delete("/projects/{project_id}")
@@ -483,10 +484,11 @@ def context_preview(
     after_chapter_id = payload.get("afterChapterId")
     user_goal = payload.get("userGoal") or ""
     try:
+        workspace_service().ensure_project(project_id)
         service = creation_service()
         ctx = service._assemble_ctx(project_id, after_chapter_id, user_goal)
-    except KeyError as exc:
-        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except KeyError:
+        return _not_found()  # type: ignore[return-value]
     return service._build_context_preview(ctx)
 
 
@@ -647,8 +649,8 @@ def verify_chapter(project_id: str, chapter_id: str) -> VerifyResponse:
     """一致性检查：对比章节正文 vs 设定/角色/未回收伏笔，产出 Issue 列表。"""
     try:
         issues = verifier().verify_chapter(project_id, chapter_id)
-    except KeyError as exc:
-        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except KeyError:
+        return _not_found()  # type: ignore[return-value]
     return VerifyResponse(
         issues=[
             IssueModel(severity=i.severity, message=i.message) for i in issues
@@ -666,7 +668,10 @@ def knowledge_query(
 ) -> KnowledgeQueryResponse:
     """基于项目知识（设定/人物/伏笔/近章摘要）的自然语言查询。"""
     if not request.question.strip():
-        raise HTTPException(status_code=422, detail="question 不能为空")
+        return JSONResponse(  # type: ignore[return-value]
+            status_code=422,
+            content={"detail": "question 不能为空", "code": "VALIDATION_ERROR"},
+        )
     try:
         answer = run_coro_blocking(
             knowledge_store().query(project_id, request.question)
@@ -696,8 +701,8 @@ def get_foreshadowing(project_id: str) -> ForeshadowingTrackingResponse:
     ws = workspace_service()
     try:
         ws.ensure_project(project_id)
-    except KeyError as exc:
-        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except KeyError:
+        return _not_found()  # type: ignore[return-value]
     events = ws.list_foreshadowing_events(project_id)
     unresolved = ws.list_unresolved_foreshadowing(project_id)
     return ForeshadowingTrackingResponse(

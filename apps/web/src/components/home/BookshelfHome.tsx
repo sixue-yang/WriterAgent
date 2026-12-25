@@ -304,7 +304,7 @@ export function BookshelfHome() {
                     )}
                     {status && !status.configured && (
                       <li>
-                        · 尚未检测到 API Key，可点击右侧「立即配置 API 与模型」，或在{' '}
+                        · 尚未检测到 API Key，可点击「立即配置 API 与模型」，或在{' '}
                         <code className="rounded bg-card/80 px-1.5 py-0.5 font-mono text-[11px]">
                           .env
                         </code>{' '}
@@ -626,7 +626,7 @@ export function BookshelfHome() {
           </div>
         )}
 
-        {!loadingProjects && !backendError && projects.length > 0 && (
+        {!loadingProjects && !backendError && (
           <div className="flex items-center justify-center gap-1.5 text-[11px] text-ink-muted">
             <CheckCircle2 size={12} className="text-success" />
             <span>{BOOKSHELF_PRIVACY_FOOTER_COPY}</span>

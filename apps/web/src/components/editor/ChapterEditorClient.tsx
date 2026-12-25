@@ -257,7 +257,6 @@ export function ChapterEditorClient() {
     workspace,
     applyWorkspace,
     updateChapterInWorkspace,
-    setActivePanel,
     setChapter,
     setSelection,
     clearSelection,
@@ -463,10 +462,13 @@ export function ChapterEditorClient() {
     editor.setEditable(!isLocked);
   }, [editor, isLocked]);
 
+  // BUG-P0-01: Keep-Alive 保活状态下严禁随 workspace 变化抢占 activePanel，
+  // 仅当工作区尚未水合且已知 projectId 时按需触发 hydrateWorkspace。
   useEffect(() => {
-    setActivePanel('editor');
-    if (!workspace) void hydrateWorkspace(context.projectId);
-  }, [context.projectId, hydrateWorkspace, setActivePanel, workspace]);
+    if (!workspace && context.projectId) {
+      void hydrateWorkspace(context.projectId);
+    }
+  }, [context.projectId, hydrateWorkspace, workspace]);
 
   // 切章 / 空章强制同步内容，彻底消灭“有字章切空章残留上章正文”
   useEffect(() => {

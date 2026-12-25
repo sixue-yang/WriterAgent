@@ -307,19 +307,18 @@ class MaterialLibraryService(ThreadLocalSQLiteMixin):
                 self.conn.execute("DELETE FROM material_libraries WHERE id = ?", (library_id,))
                 self.conn.execute("DELETE FROM project_material_libraries WHERE library_id = ?", (library_id,))
 
-    def search(self, request: MaterialSearchRequest) -> MaterialSearchResponse:
-        categories = set(request.need_categories)
-        for problem in request.problems:
-            categories.update(PROBLEM_TO_CATEGORIES.get(problem, []))
-        need_types = set(request.need_types or ["word", "sentence", "paragraph-template"])
-        query_tokens = set(_tokens(" ".join([request.query, " ".join(request.problems), " ".join(categories)])))
-
+    def _query_material_rows(
+        self,
+        library_ids: list[str],
+        categories: set[str],
+        need_types: set[str],
+    ) -> list[sqlite3.Row]:
         sql = "SELECT * FROM materials"
         params: list[Any] = []
         clauses: list[str] = []
-        if request.library_ids:
-            clauses.append("library_id IN (%s)" % ",".join("?" for _ in request.library_ids))
-            params.extend(request.library_ids)
+        if library_ids:
+            clauses.append("library_id IN (%s)" % ",".join("?" for _ in library_ids))
+            params.extend(library_ids)
         if categories:
             clauses.append("category IN (%s)" % ",".join("?" for _ in categories))
             params.extend(sorted(categories))
@@ -329,8 +328,22 @@ class MaterialLibraryService(ThreadLocalSQLiteMixin):
         if clauses:
             sql += " WHERE " + " AND ".join(clauses)
         sql += " LIMIT 2000"
+        return self.conn.execute(sql, params).fetchall()
 
-        rows = self.conn.execute(sql, params).fetchall()
+    def search(self, request: MaterialSearchRequest) -> MaterialSearchResponse:
+        categories = set(request.need_categories)
+        for problem in request.problems:
+            categories.update(PROBLEM_TO_CATEGORIES.get(problem, []))
+        need_types = set(request.need_types or ["word", "sentence", "paragraph-template"])
+        query_tokens = set(_tokens(" ".join([request.query, " ".join(request.problems), " ".join(categories)])))
+
+        # DEF-01: 纯文本导入（import-text）统一写 category="文本导入"，检索带 problems/needCategories 时
+        # 纳入放行白名单（同时保留 _score_row 对精确分类的 +30 优先级加分）；若仍无命中则回退全分类关键词检索。
+        sql_categories = (categories | {"文本导入"}) if categories else set()
+        rows = self._query_material_rows(request.library_ids, sql_categories, need_types)
+        if not rows and categories:
+            rows = self._query_material_rows(request.library_ids, set(), need_types)
+
         scored: list[tuple[float, sqlite3.Row]] = []
         for row in rows:
             score = self._score_row(row, categories, need_types, query_tokens)

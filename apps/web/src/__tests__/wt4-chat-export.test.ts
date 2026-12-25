@@ -490,4 +490,74 @@ describe('WT-4: AppShell 健康状态、切换去重、换源检测、上传边�
     assert.ok(claudeMd.includes('DynamicLLMClient'), 'CLAUDE.md 必须对齐 v1.1 动态 LLM 架构');
     assert.ok(claudeMd.includes('已归档旧架构说明'), 'CLAUDE.md 必须明确标注旧架构归档');
   });
+
+  it('REV MINOR-1: preflightUploadFile 在发起上传前短路超限/非法文件并记录本地安全事件且零网络请求', () => {
+    apiMod.clearLocalEvents();
+    const originalFetch = globalThis.fetch;
+    let fetchCalled = false;
+    globalThis.fetch = (async () => {
+      fetchCalled = true;
+      throw new Error('preflight should short-circuit before fetch');
+    }) as typeof fetch;
+
+    try {
+      const tooBig = materialsMod.preflightUploadFile(
+        { name: 'oversized.json', size: materialsMod.MAX_UPLOAD_BYTES + 1 },
+        'material'
+      );
+      assert.equal(tooBig.ok, false);
+      if (!tooBig.ok) {
+        assert.equal(tooBig.code, 'UPLOAD_TOO_LARGE');
+        assert.equal(tooBig.message, '文件超过 10MB 上限，请拆分后再上传');
+      }
+
+      const badExt = materialsMod.preflightUploadFile(
+        { name: 'novel.pdf', size: 2048 },
+        'style'
+      );
+      assert.equal(badExt.ok, false);
+      if (!badExt.ok) {
+        assert.equal(badExt.code, 'UPLOAD_INVALID_TYPE');
+        assert.equal(badExt.message, '仅支持上传 .txt 或 .md 样章文件');
+      }
+
+      assert.equal(fetchCalled, false, '预检拦截不得发起网络上传请求');
+      const events = apiMod.getLocalEvents();
+      assert.equal(events.length, 2);
+      assert.deepEqual(events[0].payload, { guard: 'upload_limit', http_status: 413 });
+      assert.deepEqual(events[1].payload, { guard: 'upload_ext', http_status: 400 });
+
+      const materialsSrc = fs.readFileSync(
+        path.join(SRC_ROOT, 'components', 'materials', 'MaterialImportClient.tsx'),
+        'utf8'
+      );
+      const extractPreflightIdx = materialsSrc.indexOf("preflightUploadFile(file, 'style')");
+      const extractUploadIdx = materialsSrc.indexOf('extractStyleUpload(file,');
+      assert.ok(extractPreflightIdx > 0 && extractPreflightIdx < extractUploadIdx);
+
+      const corpusPreflightIdx = materialsSrc.indexOf("preflightUploadFile(file, 'material')");
+      const corpusUploadIdx = materialsSrc.indexOf('importMaterialUpload(file,');
+      assert.ok(corpusPreflightIdx > 0 && corpusPreflightIdx < corpusUploadIdx);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it('BUG-P2-01: BookshelfHome 在 0 书空态亦展示底部 C-21 声明且配置提示不含失准方位词「右侧」', () => {
+    const homeSrc = fs.readFileSync(
+      path.join(SRC_ROOT, 'components', 'home', 'BookshelfHome.tsx'),
+      'utf8'
+    );
+    assert.equal(
+      homeSrc.includes('点击右侧「立即配置 API 与模型」'),
+      false,
+      '环境提示条不得包含失准方位词「右侧」'
+    );
+    assert.equal(
+      homeSrc.includes('{!loadingProjects && !backendError && projects.length > 0 && ('),
+      false,
+      '底部 C-21 声明不得仅在 projects.length > 0 时渲染，0 书空态亦须展示'
+    );
+    assert.ok(homeSrc.includes('BOOKSHELF_PRIVACY_FOOTER_COPY'));
+  });
 });

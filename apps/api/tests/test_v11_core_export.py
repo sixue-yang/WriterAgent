@@ -1084,3 +1084,128 @@ def test_chapter_summary_response_serializes_token_count_camel_case():
     assert body["tokenCount"] > 0
     assert body["source"] == "manual"
     assert body["contentHash"] == "abc123"
+
+
+# ── Stage 5 QA R1 回归：DEF-01 (import-text 检索召回) & DEF-02 (404 code + verify 404) ──
+
+
+def test_def01_import_text_search_recall_with_problems_and_mcp(tmp_path: Path):
+    client = TestClient(app)
+    pid = client.post("/api/projects", json={"name": "纯文本语料召回测试"}).json()["project"]["id"]
+
+    # 1) 通过 /api/materials/import-text 导入纯文本语料（入库 category="文本导入"）
+    r_imp = client.post(
+        "/api/materials/import-text",
+        json={
+            "projectId": pid,
+            "fileName": "去AI味动作样本.txt",
+            "textContent": (
+                "他指节猛地一收，茶杯在桌面磕出一声闷响。\n"
+                "喉结滚了滚，话到嘴边却硬生生咽了回去。"
+            ),
+            "libraryName": "纯文本动作库",
+        },
+    )
+    assert r_imp.status_code == 200
+    lib_id = r_imp.json()["id"]
+    assert r_imp.json()["itemCount"] == 2
+
+    # 2) REST /api/materials/search 带 problems=["AI味重"] 必须稳定召回（不再返回 0 条）
+    r_search = client.post(
+        "/api/materials/search",
+        json={
+            "libraryIds": [lib_id],
+            "problems": ["AI味重"],
+            "query": "茶杯 动作",
+            "limit": 8,
+        },
+    )
+    assert r_search.status_code == 200
+    hits = r_search.json()["hits"]
+    assert len(hits) == 2
+    assert any("茶杯" in h["text"] for h in hits)
+
+    # 3) MCP search_materials 带 problems=["AI味重"] 同样可稳定召回
+    mcp = build_mcp_server(
+        deps.workspace_service,
+        deps.material_service,
+        deps.knowledge_store,
+        deps.gate_service,
+        deps.style_service,
+    )
+    mcp_res = _tool_dict(
+        asyncio.run(
+            mcp.call_tool(
+                "search_materials",
+                {
+                    "project_id": pid,
+                    "query": "茶杯 闷响",
+                    "problems": ["AI味重"],
+                    "limit": 8,
+                },
+            )
+        )
+    )
+    assert len(mcp_res["hits"]) >= 2
+    assert any("茶杯" in h["text"] for h in mcp_res["hits"])
+
+    # 4) 当同时存在精确分类（动作描写）与文本导入素材时，精确分类仍享受 +30 优先级加分排在前面
+    pkg = tmp_path / "exact_cat.json"
+    pkg.write_text(
+        json.dumps(
+            {
+                "packageInfo": {"id": "lib-exact-cat", "name": "精确分类库"},
+                "materials": [
+                    {
+                        "id": "m-exact",
+                        "type": "sentence",
+                        "text": "他抬腕一扣，茶杯稳稳停在半空。",
+                        "category": "动作描写",
+                        "usage": "用短促动作替代抽象情绪",
+                    }
+                ],
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    deps.material_service().import_file_path(str(pkg), project_id=pid)
+    r_mixed = client.post(
+        "/api/materials/search",
+        json={
+            "libraryIds": [lib_id, "lib-exact-cat"],
+            "problems": ["AI味重"],
+            "query": "茶杯",
+            "limit": 8,
+        },
+    )
+    assert r_mixed.status_code == 200
+    mixed_hits = r_mixed.json()["hits"]
+    assert len(mixed_hits) == 3
+    assert mixed_hits[0]["category"] == "动作描写"
+
+
+def test_def02_workspace_404_structured_code_and_verify_nonexistent_chapter():
+    client = TestClient(app)
+    pid_a = client.post("/api/projects", json={"name": "作品A"}).json()["project"]["id"]
+    pid_b = client.post("/api/projects", json={"name": "作品B"}).json()["project"]["id"]
+    ch_a = client.post(f"/api/projects/{pid_a}/chapters", json={"title": "A第1章", "content": "正文"}).json()
+
+    not_found_calls = [
+        ("PATCH", "/api/projects/no-such-proj", {"name": "改名"}),
+        ("POST", "/api/projects/no-such-proj/generate-outline", {"projectId": "no-such-proj", "targetCount": 3}),
+        ("PUT", "/api/projects/no-such-proj/chapters/reorder", {"chapterIds": ["c1"]}),
+        ("PATCH", f"/api/projects/{pid_b}/chapters/{ch_a['id']}/status", {"status": "revised"}),
+        ("POST", "/api/projects/no-such-proj/context-preview", {}),
+        ("POST", f"/api/projects/{pid_a}/chapters/no-such-ch/verify", {}),
+        ("POST", f"/api/projects/{pid_b}/chapters/{ch_a['id']}/verify", {}),
+        ("POST", "/api/projects/no-such-proj/chapters/no-such-ch/verify", {}),
+        ("GET", "/api/projects/no-such-proj/foreshadowing", None),
+    ]
+
+    for method, url, payload in not_found_calls:
+        resp = client.request(method, url, json=payload) if payload is not None else client.request(method, url)
+        assert resp.status_code == 404, f"{method} {url} expected 404, got {resp.status_code} ({resp.text})"
+        body = resp.json()
+        assert body.get("code") == "RESOURCE_NOT_FOUND", f"{method} {url} missing RESOURCE_NOT_FOUND: {body}"
+        assert body.get("detail")
