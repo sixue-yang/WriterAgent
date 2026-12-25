@@ -10,6 +10,7 @@ import {
 } from '@/lib/api/writer-agent-api';
 import type { ChapterSummary } from '@/types/workspace';
 import { useToast } from '@/components/ui/toast';
+import { isConfirmDialogOpen } from '@/components/settings/ModelApiSettingsPanel';
 
 export type ExportFormat = 'txt' | 'md';
 
@@ -163,13 +164,17 @@ export function ExportModal({
   useEffect(() => {
     if (!open) return;
     function onKeyDown(event: KeyboardEvent) {
-      if (event.key === 'Escape' && !downloading) {
-        event.preventDefault();
+      if (event.key !== 'Escape') return;
+      if (isConfirmDialogOpen()) return;
+      event.preventDefault();
+      event.stopPropagation();
+      event.stopImmediatePropagation();
+      if (!downloading) {
         onClose();
       }
     }
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
+    window.addEventListener('keydown', onKeyDown, true);
+    return () => window.removeEventListener('keydown', onKeyDown, true);
   }, [open, downloading, onClose]);
 
   const effectiveChapters = hasExternalChapters ? externalChapters : (fetchedChapters ?? []);
@@ -227,7 +232,7 @@ export function ExportModal({
 
   return (
     <div
-      className="fixed inset-0 z-[80] flex items-center justify-center bg-ink/35 p-4 backdrop-blur-[2px]"
+      className="fixed inset-0 z-[300] flex items-center justify-center bg-ink/35 p-4 backdrop-blur-[2px]"
       role="dialog"
       aria-modal="true"
       aria-labelledby="export-modal-title"

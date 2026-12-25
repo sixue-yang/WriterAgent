@@ -64,7 +64,10 @@ import type {
 } from '@/types/workspace';
 import { useToast } from '@/components/ui/toast';
 import { useConfirmDanger } from '@/components/ui/confirm-dialog';
-import { ModelApiSettingsModal } from '@/components/settings/ModelApiSettingsPanel';
+import {
+  isConfirmDialogOpen,
+  ModelApiSettingsModal
+} from '@/components/settings/ModelApiSettingsPanel';
 
 export type ServiceHealthState = 'checking' | 'online' | 'offline';
 
@@ -527,19 +530,33 @@ export function AppShell({ children, projectId, chapterId }: AppShellProps) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [projectId, chapterId]);
 
+  // UI-BLOCKER-01: 新建小说全局弹窗（z-[300]）使用捕获阶段拦截 Esc，避免穿透关闭底层 DrawerShell，并对更高层级 ConfirmDialog 让行
   useEffect(() => {
-    if (!projectMenuOpen && !moreMenuOpen && !newBookOpen && !statusMenuOpenFor) return;
+    if (!newBookOpen) return;
+    function onKeyDown(event: KeyboardEvent) {
+      if (event.key !== 'Escape') return;
+      if (isConfirmDialogOpen()) return;
+      event.preventDefault();
+      event.stopPropagation();
+      event.stopImmediatePropagation();
+      setNewBookOpen(false);
+    }
+    window.addEventListener('keydown', onKeyDown, true);
+    return () => window.removeEventListener('keydown', onKeyDown, true);
+  }, [newBookOpen]);
+
+  useEffect(() => {
+    if (!projectMenuOpen && !moreMenuOpen && !statusMenuOpenFor) return;
     function onKeyDown(e: KeyboardEvent) {
       if (e.key === 'Escape') {
         setProjectMenuOpen(false);
         setMoreMenuOpen(false);
-        setNewBookOpen(false);
         setStatusMenuOpenFor(null);
       }
     }
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [projectMenuOpen, moreMenuOpen, newBookOpen, statusMenuOpenFor]);
+  }, [projectMenuOpen, moreMenuOpen, statusMenuOpenFor]);
 
   useEffect(() => {
     if (!canvasFocus) return;
@@ -1226,7 +1243,7 @@ export function AppShell({ children, projectId, chapterId }: AppShellProps) {
       {/* 轻量级新建小说弹窗 */}
       {newBookOpen && (
         <div
-          className="fixed inset-0 z-[80] flex items-center justify-center bg-ink/35 p-4 backdrop-blur-[2px]"
+          className="fixed inset-0 z-[300] flex items-center justify-center bg-ink/35 p-4 backdrop-blur-[2px]"
           role="dialog"
           aria-modal="true"
           aria-labelledby="new-book-modal-title"

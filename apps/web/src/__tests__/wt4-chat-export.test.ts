@@ -560,4 +560,235 @@ describe('WT-4: AppShell 健康状态、切换去重、换源检测、上传边�
     );
     assert.ok(homeSrc.includes('BOOKSHELF_PRIVACY_FOOTER_COPY'));
   });
+
+  it('UI-BLOCKER-01: 全局弹窗层级统一为 z-[300]（严格介于 DrawerShell z-[200] 与 Toast/ConfirmDialog 之间）且无 z-[80] 残留', () => {
+    const settingsSrc = fs.readFileSync(
+      path.join(SRC_ROOT, 'components', 'settings', 'ModelApiSettingsPanel.tsx'),
+      'utf8'
+    );
+    const exportSrc = fs.readFileSync(
+      path.join(SRC_ROOT, 'components', 'export', 'ExportModal.tsx'),
+      'utf8'
+    );
+    const appShellSrc = fs.readFileSync(
+      path.join(SRC_ROOT, 'components', 'app-shell', 'AppShell.tsx'),
+      'utf8'
+    );
+    const editorSrc = fs.readFileSync(
+      path.join(SRC_ROOT, 'components', 'editor', 'ChapterEditorClient.tsx'),
+      'utf8'
+    );
+    const toastSrc = fs.readFileSync(
+      path.join(SRC_ROOT, 'components', 'ui', 'toast.tsx'),
+      'utf8'
+    );
+    const confirmSrc = fs.readFileSync(
+      path.join(SRC_ROOT, 'components', 'ui', 'confirm-dialog.tsx'),
+      'utf8'
+    );
+
+    const extractZ = (src: string, pattern: RegExp, label: string): number => {
+      const m = src.match(pattern);
+      assert.ok(m?.[1], `未找到 ${label} 的 z-index 定义`);
+      return Number(m[1]);
+    };
+
+    const drawerZ = extractZ(editorSrc, /fixed inset-0 z-\[(\d+)\] flex justify-end/, 'DrawerShell');
+    const settingsModalZ = extractZ(
+      settingsSrc,
+      /fixed inset-0 z-\[(\d+)\] flex items-center justify-center/,
+      'ModelApiSettingsModal'
+    );
+    const exportModalZ = extractZ(
+      exportSrc,
+      /fixed inset-0 z-\[(\d+)\] flex items-center justify-center/,
+      'ExportModal'
+    );
+    const newBookModalZ = extractZ(
+      appShellSrc,
+      /fixed inset-0 z-\[(\d+)\] flex items-center justify-center/,
+      'AppShell NewBookModal'
+    );
+    const toastZ = extractZ(toastSrc, /z-\[(\d+)\]/, 'Toast');
+    const confirmZ = extractZ(confirmSrc, /fixed inset-0 z-\[(\d+)\]/, 'ConfirmDialog');
+
+    assert.equal(drawerZ, 200);
+    assert.equal(settingsModalZ, 300);
+    assert.equal(exportModalZ, 300);
+    assert.equal(newBookModalZ, 300);
+    assert.ok(drawerZ < settingsModalZ && settingsModalZ < toastZ && toastZ < confirmZ);
+
+    assert.equal(settingsSrc.includes('z-[80]'), false, 'ModelApiSettingsPanel 不得残留 z-[80]');
+    assert.equal(exportSrc.includes('z-[80]'), false, 'ExportModal 不得残留 z-[80]');
+    assert.equal(appShellSrc.includes('z-[80]'), false, 'AppShell 不得残留 z-[80]');
+
+    // 三个全局弹窗的 Esc 监听均采用捕获阶段 + stopImmediatePropagation + ConfirmDialog 让行
+    for (const [name, src] of [
+      ['ModelApiSettingsModal', settingsSrc],
+      ['ExportModal', exportSrc],
+      ['AppShell NewBookModal', appShellSrc]
+    ] as const) {
+      assert.ok(
+        src.includes("window.addEventListener('keydown', onKeyDown, true)"),
+        `${name} 必须在捕获阶段注册 keydown 监听`
+      );
+      assert.ok(
+        src.includes("window.removeEventListener('keydown', onKeyDown, true)"),
+        `${name} 必须在捕获阶段清理 keydown 监听`
+      );
+      assert.ok(
+        src.includes('isConfirmDialogOpen()'),
+        `${name} 必须在 ConfirmDialog 打开时让行`
+      );
+      assert.ok(
+        src.includes('event.stopImmediatePropagation()'),
+        `${name} 必须调用 stopImmediatePropagation 防止穿透 DrawerShell`
+      );
+    }
+  });
+
+  it('UI-BLOCKER-01: 真实事件派发顺序验证 Esc 不穿透到底层 DrawerShell 且绝不阻断更高层级 ConfirmDialog', () => {
+    const prevDocument = (globalThis as { document?: unknown }).document;
+    let confirmOpen = false;
+
+    (globalThis as { document?: unknown }).document = {
+      querySelector: (selector: string) => {
+        if (confirmOpen && selector.includes('confirm-dialog-title')) {
+          return { id: 'confirm-dialog-root' };
+        }
+        return null;
+      },
+      getElementById: (id: string) => {
+        if (confirmOpen && id === 'confirm-dialog-title') {
+          return { id };
+        }
+        return null;
+      }
+    };
+
+    // 模拟浏览器 window DOM 事件派发（keydown 目标在 document/button 上，window 先走捕获阶段，再走冒泡阶段）
+    function createWindowDispatchHarness() {
+      type Listener = (ev: KeyboardEvent) => void;
+      const captureListeners: Listener[] = [];
+      const bubbleListeners: Listener[] = [];
+      return {
+        addEventListener(_type: string, fn: Listener, capture = false) {
+          (capture ? captureListeners : bubbleListeners).push(fn);
+        },
+        dispatchEscape() {
+          let defaultPrevented = false;
+          let propagationStopped = false;
+          let immediateStopped = false;
+          const ev = {
+            key: 'Escape',
+            get defaultPrevented() {
+              return defaultPrevented;
+            },
+            preventDefault() {
+              defaultPrevented = true;
+            },
+            stopPropagation() {
+              propagationStopped = true;
+            },
+            stopImmediatePropagation() {
+              propagationStopped = true;
+              immediateStopped = true;
+            }
+          } as unknown as KeyboardEvent;
+
+          for (const fn of captureListeners) {
+            if (immediateStopped) break;
+            fn(ev);
+          }
+          if (!propagationStopped) {
+            for (const fn of bubbleListeners) {
+              if (immediateStopped) break;
+              fn(ev);
+            }
+          }
+          return ev;
+        }
+      };
+    }
+
+    try {
+      // 场景 A：ConfirmDialog 未打开，DrawerShell 先在冒泡阶段挂载，GlobalModal 后在捕获阶段挂载
+      confirmOpen = false;
+      assert.equal(settingsMod.isConfirmDialogOpen(), false);
+      const winA = createWindowDispatchHarness();
+      let drawerClosedA = false;
+      let modalClosedA = false;
+
+      // DrawerShell 先注册（冒泡阶段）
+      winA.addEventListener('keydown', (ev) => {
+        if (ev.key === 'Escape') {
+          drawerClosedA = true;
+        }
+      });
+      // GlobalModal 后注册（捕获阶段）
+      winA.addEventListener(
+        'keydown',
+        (ev) => {
+          settingsMod.handleGlobalModalEscape(ev, () => {
+            modalClosedA = true;
+          });
+        },
+        true
+      );
+
+      const escEventA = winA.dispatchEscape();
+      assert.equal(modalClosedA, true, '顶层全局弹窗应优先捕获 Esc 并关闭');
+      assert.equal(drawerClosedA, false, 'Esc 严禁穿透关闭底层 DrawerShell');
+      assert.equal(escEventA.defaultPrevented, true);
+
+      // 场景 B：ConfirmDialog 已打开（例如「清除已存 Key」二次确认），GlobalModal 必须让行给 ConfirmDialog
+      confirmOpen = true;
+      assert.equal(settingsMod.isConfirmDialogOpen(), true);
+      const winB = createWindowDispatchHarness();
+      let modalClosedB = false;
+      let confirmClosedB = false;
+
+      winB.addEventListener(
+        'keydown',
+        (ev) => {
+          settingsMod.handleGlobalModalEscape(ev, () => {
+            modalClosedB = true;
+          });
+        },
+        true
+      );
+      winB.addEventListener('keydown', (ev) => {
+        if (ev.key === 'Escape') {
+          ev.preventDefault();
+          confirmClosedB = true;
+        }
+      });
+
+      winB.dispatchEscape();
+      assert.equal(confirmClosedB, true, 'ConfirmDialog 必须正常收到 Esc 并关闭');
+      assert.equal(modalClosedB, false, 'ConfirmDialog 打开时全局弹窗不得抢先关闭');
+    } finally {
+      if (prevDocument === undefined) {
+        delete (globalThis as { document?: unknown }).document;
+      } else {
+        (globalThis as { document?: unknown }).document = prevDocument;
+      }
+    }
+  });
+
+  it('UI P2 样式对齐：单章导出下拉菜单使用 w-48 且菜单项包含 whitespace-nowrap 防 (.md) 折行', () => {
+    const editorSrc = fs.readFileSync(
+      path.join(SRC_ROOT, 'components', 'editor', 'ChapterEditorClient.tsx'),
+      'utf8'
+    );
+    const menuStart = editorSrc.indexOf('role="menu"');
+    assert.ok(menuStart > 0);
+    const menuEnd = editorSrc.indexOf('</div>', menuStart);
+    assert.ok(menuEnd > menuStart);
+    const menuBlock = editorSrc.slice(menuStart, menuEnd);
+    assert.ok(menuBlock.includes('w-48'), '导出下拉菜单宽度必须为 w-48');
+    assert.equal(menuBlock.includes('w-44'), false, '导出下拉菜单不得继续使用偏窄的 w-44');
+    const nowrapCount = (menuBlock.match(/whitespace-nowrap/g) ?? []).length;
+    assert.ok(nowrapCount >= 2, '纯文本与 Markdown 两个菜单项均须包含 whitespace-nowrap');
+  });
 });

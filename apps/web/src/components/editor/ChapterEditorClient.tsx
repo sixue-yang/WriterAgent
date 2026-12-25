@@ -1382,24 +1382,24 @@ export function ChapterEditorClient() {
               {exportMenuOpen && (
                 <div
                   role="menu"
-                  className="absolute right-0 top-full z-[60] mt-1 w-44 rounded-xl border border-border bg-card p-1 shadow-[0_12px_32px_rgba(28,25,23,0.10)]"
+                  className="absolute right-0 top-full z-[60] mt-1 w-48 rounded-xl border border-border bg-card p-1 shadow-[0_12px_32px_rgba(28,25,23,0.10)]"
                 >
                   <button
                     type="button"
                     role="menuitem"
                     onClick={() => void handleExportChapter('txt')}
-                    className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs text-ink transition hover:bg-sunken"
+                    className="flex w-full items-center gap-2 whitespace-nowrap rounded-lg px-2.5 py-1.5 text-left text-xs text-ink transition hover:bg-sunken"
                   >
-                    <FileText size={12} className="text-ink-muted" />
+                    <FileText size={12} className="shrink-0 text-ink-muted" />
                     <span>导出为纯文本 (.txt)</span>
                   </button>
                   <button
                     type="button"
                     role="menuitem"
                     onClick={() => void handleExportChapter('md')}
-                    className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs text-ink transition hover:bg-sunken"
+                    className="flex w-full items-center gap-2 whitespace-nowrap rounded-lg px-2.5 py-1.5 text-left text-xs text-ink transition hover:bg-sunken"
                   >
-                    <FileText size={12} className="text-ink-muted" />
+                    <FileText size={12} className="shrink-0 text-ink-muted" />
                     <span>导出为 Markdown (.md)</span>
                   </button>
                 </div>
