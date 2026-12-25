@@ -37,7 +37,7 @@ import { ChapterTreeByVolume } from '@/components/chapter-tree/ChapterTreeByVolu
 import { CharacterStatePanel } from '@/components/chapter-tree/CharacterStatePanel';
 import { ContextChatPanel } from '@/components/chat/ContextChatPanel';
 import { ProjectDashboard } from '@/components/dashboard/ProjectDashboard';
-import { ChapterEditorClient } from '@/components/editor/ChapterEditorClient';
+import { ChapterEditorClient, clearLocalDraftOnLock } from '@/components/editor/ChapterEditorClient';
 import { ExportModal } from '@/components/export/ExportModal';
 import { RelationsGraphPanel } from '@/components/relations/RelationsGraphPanel';
 import { WorkbenchMain } from '@/components/workbench/WorkbenchMain';
@@ -459,6 +459,7 @@ export function AppShell({ children, projectId, chapterId }: AppShellProps) {
     try {
       const updated = await updateChapterStatus(activeProjectId, chId, nextStatus);
       updateChapterInWorkspace(updated);
+      clearLocalDraftOnLock(activeProjectId, chId, nextStatus);
       if (wasLocked && nextStatus !== 'locked') {
         show('已解锁本章，现在可以继续编辑', { type: 'success' });
       }

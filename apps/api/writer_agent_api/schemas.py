@@ -421,7 +421,7 @@ class ChapterSummaryResponse(BaseModel):
     key_events: list[str] = Field(default_factory=list, alias="keyEvents")
     characters_present: list[str] = Field(default_factory=list, alias="charactersPresent")
     foreshadowing_progress: list[dict] = Field(default_factory=list, alias="foreshadowingProgress")
-    token_count: int = 0
+    token_count: int = Field(default=0, alias="tokenCount")
     source_text_length: int = Field(default=0, alias="sourceTextLength")
     source: str = "auto"
     content_hash: str = Field(default="", alias="contentHash")

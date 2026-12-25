@@ -185,6 +185,76 @@ describe('WT-3: 安全编辑器文本保真与防 XSS（AC-05 / AC-06）', () =>
       true
     );
   });
+
+  it('Q-06: 章节切换为 locked 时立即清除 localStorage 本地草稿，解锁后不弹过期草稿恢复条', () => {
+    const storageMap = new Map<string, string>();
+    const prevWindow = (globalThis as { window?: unknown }).window;
+    (globalThis as { window?: unknown }).window = {
+      localStorage: {
+        getItem: (k: string) => storageMap.get(k) ?? null,
+        setItem: (k: string, v: string) => {
+          storageMap.set(k, v);
+        },
+        removeItem: (k: string) => {
+          storageMap.delete(k);
+        }
+      }
+    };
+
+    try {
+      const pid = 'proj-lock';
+      const cid = 'ch-lock';
+      const draftKey = editorMod.buildLocalDraftKey(pid, cid);
+      editorMod.writeLocalDraft(pid, cid, {
+        content: '未同步的旧草稿',
+        updatedAt: '2026-12-25T12:10:00.000Z',
+        savedFailed: true
+      });
+      assert.ok(storageMap.has(draftKey), '写入后 localStorage 应存在草稿键');
+
+      // 非 locked 状态不清除草稿
+      assert.equal(editorMod.clearLocalDraftOnLock(pid, cid, 'revised'), false);
+      assert.ok(editorMod.readLocalDraft(pid, cid) !== null, '非锁定切换不得误删草稿');
+
+      // 切换为 locked 立即清除 localStorage 对应草稿
+      assert.equal(editorMod.clearLocalDraftOnLock(pid, cid, 'locked'), true);
+      assert.equal(storageMap.has(draftKey), false, '锁章后必须立即删除 localStorage 草稿键');
+      assert.equal(editorMod.readLocalDraft(pid, cid), null);
+
+      // 模拟随后解锁并重新打开该章：不再触发过期草稿恢复
+      assert.equal(
+        editorMod.shouldOfferDraftRecovery(
+          editorMod.readLocalDraft(pid, cid),
+          '服务端定稿正文',
+          '2026-12-25T12:00:00.000Z',
+          false
+        ),
+        false
+      );
+    } finally {
+      if (prevWindow === undefined) {
+        delete (globalThis as { window?: unknown }).window;
+      } else {
+        (globalThis as { window?: unknown }).window = prevWindow;
+      }
+    }
+  });
+
+  it('Q-02 & Q-06 源码契约：未保存导出失败走确认弹窗兜底，且锁章调用 clearLocalDraftOnLock', () => {
+    const editorSrc = fs.readFileSync(
+      path.join(SRC_ROOT, 'components', 'editor', 'ChapterEditorClient.tsx'),
+      'utf8'
+    );
+    const confirmIdx = editorSrc.indexOf("title: '暂无法同步到本机服务'");
+    const localExportIdx = editorSrc.indexOf('downloadLocalTextExport(activeChapter.title, currentPlain, format)');
+    assert.ok(confirmIdx > 0, '单章导出自动保存失败必须弹出确认弹窗');
+    assert.ok(localExportIdx > confirmIdx, '必须在用户确认后才触发 downloadLocalTextExport');
+    assert.ok(editorSrc.includes("confirmLabel: '直接导出本地内容'"));
+    assert.ok(
+      editorSrc.includes('clearLocalDraftOnLock(context.projectId, activeChapter.id, nextStatus)'),
+      'handleStatusChange 锁章必须调用 clearLocalDraftOnLock 清理 localStorage 草稿'
+    );
+  });
 });
 
 describe('WT-3: 统一错误码人话映射（OPS §4.2 + PMO 裁定）与导出工具', () => {

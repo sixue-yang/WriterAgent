@@ -1052,3 +1052,35 @@ def test_dynamic_updated_label_and_workspace_concurrency(tmp_path: Path):
     finally:
         ws.close_all()
         ms.close_all()
+
+
+def test_chapter_summary_response_serializes_token_count_camel_case():
+    client = TestClient(app)
+    pid = client.post("/api/projects", json={"name": "摘要契约测试"}).json()["project"]["id"]
+    ch = client.post(
+        f"/api/projects/{pid}/chapters",
+        json={"title": "第 1 章 契约", "content": "林雾推开铁门，看到桌上的电台正在发报。"},
+    ).json()
+    cid = ch["id"]
+
+    ws = deps.workspace_service()
+    ws.save_chapter_summary(
+        cid,
+        pid,
+        "主角林雾进入旧电台，发现异常摩斯电码信号并触发主线悬念。",
+        ["发现发报电台"],
+        ["林雾"],
+        [],
+        source_text_length=20,
+        source="manual",
+        content_hash="abc123",
+    )
+
+    r_get = client.get(f"/api/projects/{pid}/chapters/{cid}/summary")
+    assert r_get.status_code == 200
+    body = r_get.json()
+    assert "tokenCount" in body
+    assert isinstance(body["tokenCount"], int)
+    assert body["tokenCount"] > 0
+    assert body["source"] == "manual"
+    assert body["contentHash"] == "abc123"

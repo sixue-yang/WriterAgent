@@ -190,6 +190,17 @@ export function removeLocalDraft(projectId: string, chapterId: string): void {
   }
 }
 
+/** Q-06：章节状态成功切换为 locked 时立即清除本地草稿缓存，防止解锁后弹出过期草稿覆写定稿。 */
+export function clearLocalDraftOnLock(
+  projectId: string,
+  chapterId: string,
+  nextStatus: ChapterStatus
+): boolean {
+  if (nextStatus !== 'locked' || !projectId || !chapterId) return false;
+  removeLocalDraft(projectId, chapterId);
+  return true;
+}
+
 /** 判断打开章节时是否应弹出本地草稿恢复横幅（locked 章节不弹出）。 */
 export function shouldOfferDraftRecovery(
   draft: LocalChapterDraft | null,
@@ -539,6 +550,9 @@ export function ChapterEditorClient() {
     if (activeChapter.status !== chapterStatus && !statusUpdating) {
       setChapterStatus(activeChapter.status);
       if (activeChapter.status === 'locked') {
+        clearPendingTimers();
+        clearLocalDraftOnLock(context.projectId, activeChapter.id, activeChapter.status);
+        setPendingLocalDraft(null);
         setSaveStatus('locked');
       } else if (!isDirtyRef.current) {
         setSaveStatus('saved');
@@ -705,24 +719,31 @@ export function ChapterEditorClient() {
             error_code: code
           });
 
-          // 失败时立即落盘本地草稿，保障断网不丢稿
-          writeLocalDraft(targetProjectId, targetChapterId, {
-            content: contentToSave,
-            updatedAt: new Date().toISOString(),
-            baseChapterUpdatedAt: ch.updatedAt,
-            savedFailed: true
-          });
-
-          if (
-            activeChapterRef.current?.id === targetChapterId &&
-            projectIdRef.current === targetProjectId
-          ) {
-            if (status === 409 || code === 'CHAPTER_LOCKED') {
+          // 失败时立即落盘本地草稿，保障断网不丢稿（409 CHAPTER_LOCKED 定稿拦截则清除本地草稿防止误覆写定稿）
+          if (status === 409 || code === 'CHAPTER_LOCKED') {
+            clearLocalDraftOnLock(targetProjectId, targetChapterId, 'locked');
+            if (
+              activeChapterRef.current?.id === targetChapterId &&
+              projectIdRef.current === targetProjectId
+            ) {
               emitLocalEvent('chapter_lock_blocked', { source: 'rest_patch', action: 'edit' });
               setChapterStatus('locked');
               setSaveStatus('locked');
+              setPendingLocalDraft(null);
               showToast('本章已定稿锁定，为保护定稿已阻止修改', { type: 'warning' });
-            } else {
+            }
+          } else {
+            writeLocalDraft(targetProjectId, targetChapterId, {
+              content: contentToSave,
+              updatedAt: new Date().toISOString(),
+              baseChapterUpdatedAt: ch.updatedAt,
+              savedFailed: true
+            });
+
+            if (
+              activeChapterRef.current?.id === targetChapterId &&
+              projectIdRef.current === targetProjectId
+            ) {
               setSaveStatus('error');
               showToast(getReadableErrorMessage(error, { context: 'editor' }), { type: 'error' });
             }
@@ -840,6 +861,7 @@ export function ChapterEditorClient() {
       updateChapterInWorkspace(updated);
       if (nextStatus === 'locked') {
         clearPendingTimers();
+        clearLocalDraftOnLock(context.projectId, activeChapter.id, nextStatus);
         setSaveStatus('locked');
         setPendingLocalDraft(null);
       } else {
