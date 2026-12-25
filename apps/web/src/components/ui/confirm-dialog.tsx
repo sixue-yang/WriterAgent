@@ -18,6 +18,7 @@ export type ConfirmOptions = {
   confirmLabel?: string;
   cancelLabel?: string;
   danger?: boolean;
+  defaultFocus?: 'cancel' | 'confirm';
 };
 
 type ConfirmFn = (options: ConfirmOptions) => Promise<boolean>;
@@ -33,12 +34,26 @@ type PendingState = {
   resolve: (value: boolean) => void;
 };
 
+/** 判定确认弹窗的默认聚焦目标：高危操作（danger: true）默认焦点强制落在「取消」按钮上。 */
+export function resolveConfirmDefaultFocus(options: ConfirmOptions): 'cancel' | 'confirm' {
+  if (options.danger) return 'cancel';
+  if (options.defaultFocus) return options.defaultFocus;
+  return 'confirm';
+}
+
 /** 暖白纸感应用内确认弹窗。 */
 export function ConfirmProvider({ children }: { children: ReactNode }) {
   const [pending, setPending] = useState<PendingState | null>(null);
+  const cancelButtonRef = useRef<HTMLButtonElement | null>(null);
   const confirmButtonRef = useRef<HTMLButtonElement | null>(null);
+  const previousActiveElementRef = useRef<HTMLElement | null>(null);
 
   const confirm = useCallback<ConfirmFn>((options) => {
+    if (typeof document !== 'undefined' && document.activeElement instanceof HTMLElement) {
+      previousActiveElementRef.current = document.activeElement;
+    } else {
+      previousActiveElementRef.current = null;
+    }
     return new Promise<boolean>((resolve) => {
       setPending({ options, resolve });
     });
@@ -49,6 +64,17 @@ export function ConfirmProvider({ children }: { children: ReactNode }) {
       current?.resolve(value);
       return null;
     });
+    const prevEl = previousActiveElementRef.current;
+    previousActiveElementRef.current = null;
+    if (prevEl && typeof prevEl.focus === 'function') {
+      requestAnimationFrame(() => {
+        try {
+          if (document.contains(prevEl)) prevEl.focus();
+        } catch {
+          // 忽略不可聚焦元素异常
+        }
+      });
+    }
   }, []);
 
   const handleConfirm = useCallback(() => settle(true), [settle]);
@@ -56,11 +82,29 @@ export function ConfirmProvider({ children }: { children: ReactNode }) {
 
   useEffect(() => {
     if (!pending) return;
-    confirmButtonRef.current?.focus();
+    const focusTarget = resolveConfirmDefaultFocus(pending.options);
+    if (focusTarget === 'cancel') {
+      cancelButtonRef.current?.focus();
+    } else {
+      confirmButtonRef.current?.focus();
+    }
+
     function onKeyDown(event: KeyboardEvent) {
       if (event.key === 'Escape') {
         event.preventDefault();
         handleCancel();
+        return;
+      }
+      if (event.key === 'Tab') {
+        const cancelEl = cancelButtonRef.current;
+        const confirmEl = confirmButtonRef.current;
+        if (!cancelEl || !confirmEl) return;
+        event.preventDefault();
+        if (document.activeElement === cancelEl) {
+          confirmEl.focus();
+        } else {
+          cancelEl.focus();
+        }
       }
     }
     window.addEventListener('keydown', onKeyDown);
@@ -69,6 +113,7 @@ export function ConfirmProvider({ children }: { children: ReactNode }) {
 
   const value = useMemo<ConfirmContextValue>(() => ({ confirm }), [confirm]);
   const options = pending?.options;
+  const focusOnCancel = options ? resolveConfirmDefaultFocus(options) === 'cancel' : false;
 
   return (
     <ConfirmContext.Provider value={value}>
@@ -79,38 +124,47 @@ export function ConfirmProvider({ children }: { children: ReactNode }) {
           role="dialog"
           aria-modal="true"
           aria-labelledby="confirm-dialog-title"
+          aria-describedby={options.body ? 'confirm-dialog-body' : undefined}
         >
           <div
-            className="absolute inset-0 bg-[#1C1917]/30 backdrop-blur-[2px]"
+            className="absolute inset-0 bg-ink/30 backdrop-blur-[2px]"
             onClick={handleCancel}
           />
-          <div className="relative w-[min(92vw,420px)] overflow-hidden rounded-2xl border border-[#E8E3D9] bg-white shadow-[0_20px_50px_rgba(28,25,23,0.14)]">
+          <div className="relative w-[min(92vw,420px)] overflow-hidden rounded-2xl border border-border bg-card shadow-[0_20px_50px_rgba(28,25,23,0.16)]">
             <div className="flex items-start gap-3 p-5">
               {options.danger && (
-                <span className="mt-0.5 grid size-8 shrink-0 place-items-center rounded-full bg-[#FDF2F4] text-[#C0394D]">
+                <span className="mt-0.5 grid size-8 shrink-0 place-items-center rounded-full bg-danger-soft text-danger">
                   <AlertTriangle size={16} />
                 </span>
               )}
               <div className="min-w-0 flex-1">
                 <h2
                   id="confirm-dialog-title"
-                  className="text-[15px] font-semibold leading-6 text-[#1C1917]"
+                  className="truncate text-[16px] font-semibold leading-6 text-ink"
                 >
                   {options.title}
                 </h2>
                 {options.body && (
-                  <p className="mt-1.5 whitespace-pre-wrap text-[13px] leading-5 text-[#57534E]">
+                  <p
+                    id="confirm-dialog-body"
+                    className="mt-1.5 whitespace-pre-wrap text-[13px] leading-5 text-ink-secondary"
+                  >
                     {options.body}
                   </p>
                 )}
               </div>
             </div>
 
-            <div className="flex justify-end gap-2 border-t border-[#E8E3D9] bg-[#FBF9F5] px-5 py-3">
+            <div className="flex justify-end gap-2 border-t border-border bg-paper px-5 py-3">
               <button
+                ref={cancelButtonRef}
                 type="button"
                 onClick={handleCancel}
-                className="rounded-xl border border-[#E8E3D9] bg-white px-3.5 py-1.5 text-[13px] font-medium text-[#57534E] transition hover:bg-[#F4F1EA] hover:text-[#1C1917]"
+                className={[
+                  'rounded-xl border border-border-strong bg-card px-3.5 py-1.5 text-[13px] font-medium text-ink-secondary transition hover:bg-parchment hover:text-ink',
+                  'focus-visible:outline-2 focus-visible:outline-accent/60 focus-visible:outline-offset-2',
+                  focusOnCancel ? 'focus:ring-2 focus:ring-accent/40 focus:ring-offset-1' : ''
+                ].join(' ')}
               >
                 {options.cancelLabel ?? '取消'}
               </button>
@@ -119,10 +173,10 @@ export function ConfirmProvider({ children }: { children: ReactNode }) {
                 type="button"
                 onClick={handleConfirm}
                 className={[
-                  'rounded-xl px-3.5 py-1.5 text-[13px] font-medium text-white transition',
+                  'rounded-xl px-3.5 py-1.5 text-[13px] font-medium text-white transition focus-visible:outline-2 focus-visible:outline-accent/60 focus-visible:outline-offset-2',
                   options.danger
-                    ? 'bg-[#C0394D] hover:bg-[#A82E40]'
-                    : 'bg-[#1C1917] hover:bg-[#292524]'
+                    ? 'bg-danger hover:bg-danger-hover'
+                    : 'bg-ink hover:bg-[#292524]'
                 ].join(' ')}
               >
                 {options.confirmLabel ?? '确定'}

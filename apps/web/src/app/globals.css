@@ -3,24 +3,93 @@
 @tailwind utilities;
 
 :root {
+  --font-body: "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", Inter, system-ui, -apple-system, sans-serif;
+  --font-mono: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace;
+
+  /* Light 主主题（Warm Paper，v1.1 生效） */
   --paper: #FBF9F5;
   --parchment: #F4F1EA;
   --card: #FFFFFF;
   --sunken: #F7F5F0;
+  --track: #EFECE5;
+
   --ink: #1C1917;
   --ink-secondary: #57534E;
-  --ink-muted: #8C857B;
+  --ink-muted: #6E6860;
+  --ink-placeholder: #78716C;
+
   --border: #E8E3D9;
   --border-strong: #DDD6C9;
+
   --accent: #C25934;
+  --accent-hover: #AA4928;
   --accent-soft: #FAF0EA;
   --accent-border: #EED2C3;
+
   --success: #2F7D57;
   --success-soft: #ECF7F1;
+  --success-border: #CBEAD9;
+
   --warn: #B45309;
-  --warn-soft: #FEF8EC;
+  --warn-ink: #92400E;
+  --warn-soft: #FEFBF3;
+  --warn-border: #EED9A8;
+
   --danger: #C0394D;
+  --danger-hover: #A82E40;
+  --danger-ink: #9F1239;
   --danger-soft: #FDF2F4;
+  --danger-border: #F3CFD5;
+
+  --locked: #6D28D9;
+  --locked-soft: #F5F3FF;
+  --locked-border: #DDD6FE;
+
+  /* 语义别名（与 tailwind.config.ts 精确对应） */
+  --bg: var(--paper);
+  --fg: var(--ink);
+  --surface: var(--card);
+}
+
+/* Dark 预留主题（Warm Ink，v1.3 启用） */
+.dark {
+  --paper: #171513;
+  --parchment: #1F1C19;
+  --card: #24201C;
+  --sunken: #2B2622;
+  --track: #2F2A25;
+
+  --ink: #F5F2EC;
+  --ink-secondary: #C7C0B6;
+  --ink-muted: #9E968B;
+  --ink-placeholder: #857D73;
+
+  --border: #36302A;
+  --border-strong: #474038;
+
+  --accent: #E07A54;
+  --accent-hover: #EB8C69;
+  --accent-soft: #3A241B;
+  --accent-border: #63392A;
+
+  --success: #4ADE80;
+  --success-soft: #162E23;
+  --success-border: #244F3B;
+
+  --warn: #F59E0B;
+  --warn-ink: #FCD34D;
+  --warn-soft: #332614;
+  --warn-border: #5C431E;
+
+  --danger: #F43F5E;
+  --danger-hover: #E11D48;
+  --danger-ink: #FDA4AF;
+  --danger-soft: #38181F;
+  --danger-border: #632633;
+
+  --locked: #A78BFA;
+  --locked-soft: #261E3B;
+  --locked-border: #473670;
 }
 
 @layer base {
@@ -34,12 +103,16 @@
     color-scheme: light;
   }
 
+  html.dark {
+    color-scheme: dark;
+  }
+
   body {
     margin: 0;
     min-height: 100vh;
     background-color: var(--paper);
     color: var(--ink);
-    font-family: "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", Inter, system-ui, -apple-system, sans-serif;
+    font-family: var(--font-body);
     -webkit-font-smoothing: antialiased;
     -moz-osx-font-smoothing: grayscale;
     line-height: 1.6;
@@ -62,7 +135,7 @@
   }
 
   :focus-visible {
-    outline: 2px solid rgba(194, 89, 52, 0.45);
+    outline: 2px solid rgba(194, 89, 52, 0.55);
     outline-offset: 2px;
   }
 }
@@ -94,7 +167,7 @@
 /* TipTap 纸感正文排版 */
 .ProseMirror {
   outline: none;
-  color: #1C1917;
+  color: var(--ink);
   font-size: 16px;
   line-height: 1.95;
   letter-spacing: 0.01em;
@@ -111,7 +184,7 @@
 .ProseMirror p.is-editor-empty:first-child::before {
   content: attr(data-placeholder);
   float: left;
-  color: #A8A29E;
+  color: var(--ink-placeholder);
   pointer-events: none;
   height: 0;
 }
@@ -119,16 +192,16 @@
 .ProseMirror h1,
 .ProseMirror h2,
 .ProseMirror h3 {
-  color: #1C1917;
+  color: var(--ink);
   font-weight: 650;
   line-height: 1.4;
   margin: 1.4em 0 0.6em;
 }
 
 .ProseMirror blockquote {
-  border-left: 3px solid #EED2C3;
+  border-left: 3px solid var(--accent-border);
   padding-left: 1em;
-  color: #57534E;
+  color: var(--ink-secondary);
   margin: 1em 0;
 }
 
