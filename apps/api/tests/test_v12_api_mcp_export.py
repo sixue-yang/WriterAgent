@@ -1162,3 +1162,16 @@ def test_rev_major2_mcp_save_chapter_revision_guard_hash_and_atomicity(monkeypat
         assert ws.get_chapter(pid, cid).content == orig_body
 
     asyncio.run(_run_mcp_checks())
+
+
+def test_qa_p2_02_patch_workspace_context_nonexistent_project_returns_404():
+    """QA P2-02: PATCH /api/workspace/context with nonexistent project_id returns 404 RESOURCE_NOT_FOUND instead of 500 IntegrityError."""
+    client = TestClient(app)
+    r = client.patch(
+        "/api/workspace/context",
+        params={"project_id": "nonexistent-project-qa-p2-02"},
+        json={"activePanel": "editor"},
+    )
+    assert r.status_code == 404, r.text
+    body = r.json()
+    assert body["code"] == "RESOURCE_NOT_FOUND"

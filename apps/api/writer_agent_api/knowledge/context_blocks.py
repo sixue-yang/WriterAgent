@@ -592,10 +592,12 @@ def build_context_blocks(
             )
         )
 
-    # ── P4: lore_recall (<= 600 tokens, Top-5, B-01 dual-path direct + FTS5, AC-04) ──
+    # ── P4: lore_recall (<= 600 tokens, Top-5, B-01 dual-path direct + FTS5, AC-04, P2-04 body-tail fallback) ──
     lore_query = effective_scene_query.strip()
     if not lore_query and target_chapter is not None:
-        lore_query = str(target_chapter.title or "")
+        title_part = str(target_chapter.title or "").strip()
+        tail_part = str(getattr(target_chapter, "content", "") or "").strip()[-400:]
+        lore_query = "\n".join(part for part in (title_part, tail_part) if part)
 
     recalled_lore: list[dict[str, Any]] = []
     if lore_query:

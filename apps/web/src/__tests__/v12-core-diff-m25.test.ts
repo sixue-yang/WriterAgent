@@ -1018,4 +1018,51 @@ describe('WT-3 v1.2: WT-4 预暴露契约与 UI/DESIGN 源码合规核验', () =
     assert.ok(preview.includes('第一段精修版。'));
     assert.ok(preview.includes('第四段原文。'));
   });
+
+  it('QA P1-01 & P2-01 回归：0-Token「定位正文」改用 ProseMirror Decoration.node 托管脉冲高亮并自动关闭抽屉', () => {
+    // 1) 验证 findNonEmptyParagraphRange 严格按 1-based 非空段落序号对齐（跳过空段落节点）
+    const fakeNodes = [
+      { node: { textContent: '第一段正文', nodeSize: 10 }, offset: 0 },
+      { node: { textContent: '   ', nodeSize: 2 }, offset: 10 },
+      { node: { textContent: '第二段正文', nodeSize: 12 }, offset: 12 },
+      { node: { textContent: '', nodeSize: 2 }, offset: 24 },
+      { node: { textContent: '第三段正文', nodeSize: 14 }, offset: 26 }
+    ];
+    const fakeDoc = {
+      forEach: (cb: (node: { textContent?: string; nodeSize: number }, offset: number) => void) => {
+        for (const item of fakeNodes) cb(item.node, item.offset);
+      }
+    };
+    assert.deepEqual(editorMod.findNonEmptyParagraphRange(fakeDoc, 1), { from: 0, to: 10 });
+    assert.deepEqual(editorMod.findNonEmptyParagraphRange(fakeDoc, 2), { from: 12, to: 24 });
+    assert.deepEqual(editorMod.findNonEmptyParagraphRange(fakeDoc, 3), { from: 26, to: 40 });
+    assert.equal(editorMod.findNonEmptyParagraphRange(fakeDoc, 4), null);
+    assert.equal(editorMod.findNonEmptyParagraphRange(fakeDoc, 0), null);
+
+    // 2) 验证 ParagraphHighlightExtension 与 HIGHLIGHT_PLUGIN_KEY 导出且时长保持 2500ms
+    assert.equal(editorMod.PARAGRAPH_HIGHLIGHT_DURATION_MS, 2500);
+    assert.ok(editorMod.HIGHLIGHT_PLUGIN_KEY);
+    assert.ok(editorMod.ParagraphHighlightExtension);
+
+    // 3) 源码契约：严禁裸 classList.add('wa-para-highlight')，必须由 Decoration.node + setMeta 驱动且关闭抽屉
+    const editorSrc = fs.readFileSync(
+      path.join(SRC_ROOT, 'components', 'editor', 'ChapterEditorClient.tsx'),
+      'utf8'
+    );
+    assert.equal(
+      editorSrc.includes("classList.add('wa-para-highlight')"),
+      false,
+      '严禁直接对受管 .ProseMirror p 调用 classList.add 导致 DOMObserver 1ms 抹除'
+    );
+    assert.ok(editorSrc.includes('Decoration.node(range.from, range.to'));
+    assert.ok(editorSrc.includes("class: 'wa-para-highlight'"));
+    assert.ok(editorSrc.includes('setMeta(HIGHLIGHT_PLUGIN_KEY'));
+    assert.ok(editorSrc.includes('ParagraphHighlightExtension'));
+    const jumpFnStart = editorSrc.indexOf('const scrollToAndHighlightParagraph = useCallback');
+    const jumpFnSlice = editorSrc.slice(jumpFnStart, jumpFnStart + 1800);
+    assert.ok(
+      jumpFnSlice.includes('setIsToolsDrawerOpen(false)'),
+      '点击「定位正文」必须关闭体检抽屉避免 backdrop-blur 遮挡目标段落（P2-01）'
+    );
+  });
 });

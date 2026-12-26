@@ -148,7 +148,7 @@ export function getSuspectedResolveControls(
   const disabledReason = canConfirmOrAdvance
     ? undefined
     : foreshadowCount > 0
-      ? '请先在左侧下拉选择要同步的目标伏笔台账'
+      ? '请先在下拉框中选择要同步的目标伏笔台账'
       : '当前尚无伏笔台账，可点击「转为新伏笔台账」建档或忽略';
   return {
     needsTargetSelector,
@@ -633,9 +633,9 @@ export function ForeshadowBoard({ projectId, selectedId, onSelect }: Props) {
                   return (
                     <div
                       key={ev.id}
-                      className="flex flex-col gap-2.5 px-4 py-3 sm:flex-row sm:items-center sm:justify-between"
+                      className="flex flex-col gap-2.5 px-4 py-3"
                     >
-                      <div className="min-w-0 flex-1 space-y-1">
+                      <div className="min-w-0 space-y-1">
                         <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
                           <span
                             className={[
@@ -648,13 +648,13 @@ export function ForeshadowBoard({ projectId, selectedId, onSelect }: Props) {
                             {suspectedResolve ? '疑似回收' : '新线索'}
                           </span>
                           {matchedForeshadow && (
-                            <span className="rounded bg-parchment px-1.5 py-0.5 font-mono text-ink-secondary">
+                            <span className="max-w-full truncate rounded bg-parchment px-1.5 py-0.5 font-mono text-ink-secondary">
                               {matchedForeshadow.code || '·'} {matchedForeshadow.title}
                             </span>
                           )}
                           <span className="text-ink-muted">{chLabel}</span>
                         </div>
-                        <p className="break-words text-xs leading-5 text-ink">{ev.description}</p>
+                        <p className="min-w-0 break-words text-xs leading-5 text-ink">{ev.description}</p>
                       </div>
 
                       {suspectedResolve ? (() => {
@@ -664,7 +664,7 @@ export function ForeshadowBoard({ projectId, selectedId, onSelect }: Props) {
                           foreshadows.length
                         );
                         return (
-                          <div className="flex shrink-0 flex-wrap items-center justify-end gap-1.5">
+                          <div className="flex min-w-0 flex-wrap items-center gap-1.5">
                             {resolveCtrl.needsTargetSelector && (
                               <select
                                 value={linkTargetByEvent[ev.id] ?? ''}
@@ -675,7 +675,7 @@ export function ForeshadowBoard({ projectId, selectedId, onSelect }: Props) {
                                   }))
                                 }
                                 aria-label="选择要同步的目标伏笔"
-                                className="max-w-[160px] rounded-lg border border-border-strong bg-paper px-2 py-1 text-[11px] text-ink outline-none focus:border-accent/60"
+                                className="min-w-0 w-full max-w-full rounded-lg border border-border-strong bg-paper px-2 py-1 text-[11px] text-ink outline-none focus:border-accent/60"
                               >
                                 <option value="">选择目标伏笔…</option>
                                 {foreshadows.map((f) => (
@@ -693,7 +693,7 @@ export function ForeshadowBoard({ projectId, selectedId, onSelect }: Props) {
                                 resolveCtrl.disabledReason ??
                                 '确认该伏笔已在本章彻底回收并关闭后续催收'
                               }
-                              className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-lg bg-ink px-2.5 py-1.5 text-[11px] font-medium text-white transition hover:bg-[#292524] disabled:cursor-not-allowed disabled:opacity-45"
+                              className="inline-flex items-center gap-1 whitespace-nowrap rounded-lg bg-ink px-2.5 py-1.5 text-[11px] font-medium text-white transition hover:bg-[#292524] disabled:cursor-not-allowed disabled:opacity-45"
                             >
                               {busy && <Loader2 size={11} className="animate-spin" />}
                               确认回收
@@ -706,7 +706,7 @@ export function ForeshadowBoard({ projectId, selectedId, onSelect }: Props) {
                                 resolveCtrl.disabledReason ??
                                 '仅追加推进轨迹并保持伏笔活跃，不关闭长线伏笔'
                               }
-                              className="shrink-0 whitespace-nowrap rounded-lg border border-accent-border bg-accent-soft px-2.5 py-1.5 text-[11px] font-medium text-accent transition hover:bg-[#F3DFD3] disabled:cursor-not-allowed disabled:opacity-45"
+                              className="whitespace-nowrap rounded-lg border border-accent-border bg-accent-soft px-2.5 py-1.5 text-[11px] font-medium text-accent transition hover:bg-[#F3DFD3] disabled:cursor-not-allowed disabled:opacity-45"
                             >
                               仅记为阶段推进
                             </button>
@@ -716,7 +716,7 @@ export function ForeshadowBoard({ projectId, selectedId, onSelect }: Props) {
                                 disabled={busy}
                                 onClick={() => void handleResolveEvent(ev, 'promote')}
                                 title="将该线索直接建档为一条新的伏笔台账"
-                                className="shrink-0 whitespace-nowrap rounded-lg border border-border-strong bg-card px-2.5 py-1.5 text-[11px] font-medium text-ink transition hover:bg-sunken disabled:cursor-not-allowed disabled:opacity-45"
+                                className="whitespace-nowrap rounded-lg border border-border-strong bg-card px-2.5 py-1.5 text-[11px] font-medium text-ink transition hover:bg-sunken disabled:cursor-not-allowed disabled:opacity-45"
                               >
                                 转为新伏笔台账
                               </button>
@@ -726,16 +726,16 @@ export function ForeshadowBoard({ projectId, selectedId, onSelect }: Props) {
                               disabled={busy}
                               onClick={() => void handleResolveEvent(ev, 'ignore')}
                               title="忽略该条正文线索，台账保持原状"
-                              className="shrink-0 whitespace-nowrap rounded-lg px-2 py-1.5 text-[11px] font-medium text-ink-muted transition hover:bg-track hover:text-ink disabled:cursor-not-allowed disabled:opacity-45"
+                              className="whitespace-nowrap rounded-lg px-2 py-1.5 text-[11px] font-medium text-ink-muted transition hover:bg-track hover:text-ink disabled:cursor-not-allowed disabled:opacity-45"
                             >
                               忽略
                             </button>
                           </div>
                         );
                       })() : (
-                        <div className="flex shrink-0 flex-wrap items-center justify-end gap-1.5">
+                        <div className="flex min-w-0 flex-wrap items-center gap-1.5">
                           {foreshadows.length > 0 && (
-                            <div className="flex items-center gap-1">
+                            <div className="flex min-w-0 w-full flex-wrap items-center gap-1.5">
                               <select
                                 value={linkTargetByEvent[ev.id] ?? ''}
                                 onChange={(e) =>
@@ -745,7 +745,7 @@ export function ForeshadowBoard({ projectId, selectedId, onSelect }: Props) {
                                   }))
                                 }
                                 aria-label="选择要关联的已有伏笔"
-                                className="max-w-[150px] rounded-lg border border-border-strong bg-paper px-2 py-1 text-[11px] text-ink outline-none focus:border-accent/60"
+                                className="min-w-0 w-full max-w-full rounded-lg border border-border-strong bg-paper px-2 py-1 text-[11px] text-ink outline-none focus:border-accent/60"
                               >
                                 <option value="">选择已有伏笔…</option>
                                 {foreshadows.map((f) => (
@@ -757,9 +757,9 @@ export function ForeshadowBoard({ projectId, selectedId, onSelect }: Props) {
                               <button
                                 type="button"
                                 disabled={busy || !linkTargetByEvent[ev.id]}
-                                title={!linkTargetByEvent[ev.id] ? '请先在左侧下拉选择已有伏笔' : '关联已有伏笔并同步状态'}
+                                title={!linkTargetByEvent[ev.id] ? '请先在下拉框中选择已有伏笔' : '关联已有伏笔并同步状态'}
                                 onClick={() => void handleResolveEvent(ev, 'link')}
-                                className="shrink-0 whitespace-nowrap rounded-lg border border-border-strong bg-card px-2.5 py-1 text-[11px] font-medium text-ink transition hover:bg-sunken disabled:cursor-not-allowed disabled:opacity-45"
+                                className="whitespace-nowrap rounded-lg border border-border-strong bg-card px-2.5 py-1 text-[11px] font-medium text-ink transition hover:bg-sunken disabled:cursor-not-allowed disabled:opacity-45"
                               >
                                 关联已有伏笔
                               </button>
@@ -769,7 +769,7 @@ export function ForeshadowBoard({ projectId, selectedId, onSelect }: Props) {
                             type="button"
                             disabled={busy}
                             onClick={() => void handleResolveEvent(ev, 'promote')}
-                            className="shrink-0 whitespace-nowrap rounded-lg border border-accent-border bg-accent-soft px-2.5 py-1 text-[11px] font-medium text-accent transition hover:bg-[#F3DFD3] disabled:cursor-not-allowed disabled:opacity-45"
+                            className="whitespace-nowrap rounded-lg border border-accent-border bg-accent-soft px-2.5 py-1 text-[11px] font-medium text-accent transition hover:bg-[#F3DFD3] disabled:cursor-not-allowed disabled:opacity-45"
                           >
                             转为新伏笔台账
                           </button>
@@ -777,7 +777,7 @@ export function ForeshadowBoard({ projectId, selectedId, onSelect }: Props) {
                             type="button"
                             disabled={busy}
                             onClick={() => void handleResolveEvent(ev, 'ignore')}
-                            className="shrink-0 whitespace-nowrap rounded-lg px-2 py-1 text-[11px] font-medium text-ink-muted transition hover:bg-track hover:text-ink disabled:cursor-not-allowed disabled:opacity-45"
+                            className="whitespace-nowrap rounded-lg px-2 py-1 text-[11px] font-medium text-ink-muted transition hover:bg-track hover:text-ink disabled:cursor-not-allowed disabled:opacity-45"
                           >
                             忽略
                           </button>

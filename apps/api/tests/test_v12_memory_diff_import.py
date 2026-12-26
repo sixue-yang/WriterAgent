@@ -1083,3 +1083,36 @@ def test_ac24_ac25_multi_conversation_and_100_chapter_lazy_workspace_budget(tmp_
     finally:
         ws.close_all()
         ms.close_all()
+
+
+def test_qa_p2_04_lore_recall_falls_back_to_chapter_body_tail_without_outline(tmp_path: Path):
+    """QA P2-04: When chapter has no outline and scene_query is empty, lore_recall samples last 400 chars of chapter body."""
+    ws, ms = _make_ws(tmp_path)
+    try:
+        pid = ws.create_project("无章纲词条兜底测试").project.id
+        ws.upsert_lore_entry(
+            pid,
+            "lore-thunder",
+            {
+                "category": "power_system",
+                "name": "九霄玄雷诀",
+                "aliases": ["雷诀"],
+                "summary": "以灵石引天雷淬体之秘法。",
+                "isCoreRule": False,
+            },
+        )
+        # 无章纲，标题不含关键词，但正文尾部 400 字内出现「雷诀」
+        padding = "夜雨漫过青石街，远处的灯火在雾里忽明忽暗。" * 40
+        ch = ws.create_chapter(
+            pid,
+            "第 1 章 寻常夜色",
+            chapter_order=1,
+            content=padding + "\n\n林栖深吸一口气，暗中催动雷诀迎敌。",
+        )
+        asm = build_context_blocks(pid, ws, chapter_id=ch.id, scene_query="")
+        lore_block = next((b for b in asm.blocks if b.id == "lore_recall"), None)
+        assert lore_block is not None, "无章纲且 scene_query 为空时应采样当前章正文尾部召回词条"
+        assert "九霄玄雷诀" in lore_block.text
+    finally:
+        ws.close_all()
+        ms.close_all()

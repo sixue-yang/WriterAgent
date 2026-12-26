@@ -3120,6 +3120,7 @@ class WorkspaceService:
 
     def get_context(self, project_id: str) -> WorkspaceContext:
         with self._lock:
+            self.ensure_project(project_id)
             row = self.conn.execute("SELECT * FROM workspace_contexts WHERE project_id = ?", (project_id,)).fetchone()
             if not row:
                 timestamp = now_iso()
@@ -3182,6 +3183,7 @@ class WorkspaceService:
 
     def update_context(self, project_id: str, **updates: Any) -> WorkspaceContext:
         with self._lock:
+            self.ensure_project(project_id)
             current = self.get_context(project_id)
             data = current.model_dump(by_alias=True)
             for key, value in updates.items():

@@ -1,6 +1,9 @@
 'use client';
 
 import { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
+import { Extension } from '@tiptap/core';
+import { Plugin, PluginKey } from '@tiptap/pm/state';
+import { Decoration, DecorationSet } from '@tiptap/pm/view';
 import { EditorContent, useEditor, type Editor } from '@tiptap/react';
 import StarterKit from '@tiptap/starter-kit';
 import Placeholder from '@tiptap/extension-placeholder';
@@ -82,6 +85,90 @@ const LOCAL_DRAFT_DEBOUNCE_MS = 500;
 const AUTOSAVE_DEBOUNCE_MS = 2000;
 const SELECTION_DEBOUNCE_MS = 300;
 const MAX_TITLE_LENGTH = 120;
+export const PARAGRAPH_HIGHLIGHT_DURATION_MS = 2500;
+
+export type ParagraphHighlightPluginState = {
+  paragraphIndex: number | null;
+  nonce: number;
+};
+
+export const HIGHLIGHT_PLUGIN_KEY = new PluginKey<ParagraphHighlightPluginState>(
+  'waParagraphHighlight'
+);
+
+/**
+ * 按与 `splitNonEmptyParagraphs` 同源的 1-based 非空自然段序号，
+ * 在 ProseMirror 文档中查找目标块级节点的 `(from, to)` 区间。
+ */
+export function findNonEmptyParagraphRange(
+  doc: {
+    forEach: (
+      cb: (node: { textContent?: string; nodeSize: number }, offset: number) => void
+    ) => void;
+  },
+  paragraphIndex: number
+): { from: number; to: number } | null {
+  if (!Number.isInteger(paragraphIndex) || paragraphIndex < 1) return null;
+  let nonEmptyCount = 0;
+  let matched: { from: number; to: number } | null = null;
+  doc.forEach((node, offset) => {
+    if (matched) return;
+    if ((node.textContent ?? '').trim().length > 0) {
+      nonEmptyCount += 1;
+      if (nonEmptyCount === paragraphIndex) {
+        matched = { from: offset, to: offset + node.nodeSize };
+      }
+    }
+  });
+  return matched;
+}
+
+/**
+ * P1-01：托管于 ProseMirror `Decoration.node` 的段落脉冲高亮扩展。
+ * 由事务 `tr.setMeta(HIGHLIGHT_PLUGIN_KEY, { paragraphIndex })` 驱动，
+ * 避免直接操作受管 `<p>` DOM 被 ProseMirror `DOMObserver` 立即抹除，且不影响文档脏态与撤销栈。
+ */
+export const ParagraphHighlightExtension = Extension.create({
+  name: 'waParagraphHighlight',
+  addProseMirrorPlugins() {
+    return [
+      new Plugin<ParagraphHighlightPluginState>({
+        key: HIGHLIGHT_PLUGIN_KEY,
+        state: {
+          init: () => ({ paragraphIndex: null, nonce: 0 }),
+          apply(tr, value) {
+            const meta = tr.getMeta(HIGHLIGHT_PLUGIN_KEY) as
+              | { paragraphIndex: number | null; nonce?: number }
+              | undefined;
+            if (meta !== undefined) {
+              return {
+                paragraphIndex: meta.paragraphIndex,
+                nonce: meta.nonce ?? value.nonce + 1
+              };
+            }
+            return value;
+          }
+        },
+        props: {
+          decorations(state) {
+            const pluginState = HIGHLIGHT_PLUGIN_KEY.getState(state);
+            if (!pluginState || pluginState.paragraphIndex === null) {
+              return DecorationSet.empty;
+            }
+            const range = findNonEmptyParagraphRange(state.doc, pluginState.paragraphIndex);
+            if (!range) return DecorationSet.empty;
+            return DecorationSet.create(state.doc, [
+              Decoration.node(range.from, range.to, {
+                class: 'wa-para-highlight',
+                'data-highlight-nonce': String(pluginState.nonce)
+              })
+            ]);
+          }
+        }
+      })
+    ];
+  }
+});
 
 const chapterStatusOptions: Array<{ value: ChapterStatus; label: string }> = [
   { value: 'draft', label: '草稿' },
@@ -385,7 +472,7 @@ export function ChapterEditorClient() {
   const [diffRevision, setDiffRevision] = useState<RevisionRecordSummary | null>(null);
   const editorContainerRef = useRef<HTMLDivElement | null>(null);
   const highlightTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const highlightedElRef = useRef<HTMLElement | null>(null);
+  const activeHighlightParaRef = useRef<number | null>(null);
 
   const [isBusy, setIsBusy] = useState(false);
   const [statusUpdating, setStatusUpdating] = useState(false);
@@ -508,7 +595,8 @@ export function ChapterEditorClient() {
       StarterKit,
       Placeholder.configure({
         placeholder: '在这里落笔写正文。选中任意段落，会自动浮现精修、诊断与去 AI 味操作条…'
-      })
+      }),
+      ParagraphHighlightExtension
     ],
     content: textToHtml(chapterContent),
     editable: !isLocked,
@@ -608,6 +696,16 @@ export function ChapterEditorClient() {
 
     if (!activeChapter) {
       clearPendingTimers();
+      if (highlightTimerRef.current) {
+        clearTimeout(highlightTimerRef.current);
+        highlightTimerRef.current = null;
+      }
+      if (activeHighlightParaRef.current !== null && !editor.isDestroyed) {
+        activeHighlightParaRef.current = null;
+        editor.view.dispatch(
+          editor.state.tr.setMeta(HIGHLIGHT_PLUGIN_KEY, { paragraphIndex: null })
+        );
+      }
       loadedChapterIdRef.current = null;
       lastSyncedContentRef.current = '';
       isHydratingEditorRef.current = true;
@@ -625,6 +723,16 @@ export function ChapterEditorClient() {
       if (selectionTimerRef.current) {
         clearTimeout(selectionTimerRef.current);
         selectionTimerRef.current = null;
+      }
+      if (highlightTimerRef.current) {
+        clearTimeout(highlightTimerRef.current);
+        highlightTimerRef.current = null;
+      }
+      if (activeHighlightParaRef.current !== null && !editor.isDestroyed) {
+        activeHighlightParaRef.current = null;
+        editor.view.dispatch(
+          editor.state.tr.setMeta(HIGHLIGHT_PLUGIN_KEY, { paragraphIndex: null })
+        );
       }
       lastDispatchedSelectionRef.current = '';
 
@@ -740,11 +848,11 @@ export function ChapterEditorClient() {
     return () => {
       clearPendingTimers();
       if (selectionTimerRef.current) clearTimeout(selectionTimerRef.current);
-      if (highlightTimerRef.current) clearTimeout(highlightTimerRef.current);
-      if (highlightedElRef.current) {
-        highlightedElRef.current.classList.remove('wa-para-highlight');
-        highlightedElRef.current = null;
+      if (highlightTimerRef.current) {
+        clearTimeout(highlightTimerRef.current);
+        highlightTimerRef.current = null;
       }
+      activeHighlightParaRef.current = null;
       registerLeaveGuard(null);
       setEditorDirty(false);
     };
@@ -1289,39 +1397,64 @@ export function ChapterEditorClient() {
   const sourceForAction = selectedText || (editor ? getEditorPlainText(editor) : chapterContent);
 
   /**
-   * UI-08 §2.1 / OPS C-28：点击 0-Token 体检热点「第 N 段」平滑滚至目标非空自然段并施加 2.5s 柔和脉冲高亮（不弹多余 Toast）。
+   * UI-08 §2.1 / OPS C-28 / P1-01 & P2-01：点击 0-Token 体检热点「第 N 段」关闭体检抽屉避免遮罩模糊，
+   * 平滑滚至目标非空自然段并通过 ProseMirror Decoration.node 托管施加 2.5s 暖陶土脉冲高亮（绝不被 DOMObserver 抹除）。
    */
-  const scrollToAndHighlightParagraph = useCallback((paragraphIndex: number) => {
-    const container = editorContainerRef.current;
-    if (!container || paragraphIndex < 1) return;
-    const paragraphs = Array.from(container.querySelectorAll<HTMLElement>('.ProseMirror p')).filter(
-      (el) => (el.textContent ?? '').trim().length > 0
-    );
-    const targetEl = paragraphs[paragraphIndex - 1];
-    if (!targetEl) return;
+  const scrollToAndHighlightParagraph = useCallback(
+    (paragraphIndex: number) => {
+      if (!editor || editor.isDestroyed || paragraphIndex < 1) return;
+      const range = findNonEmptyParagraphRange(editor.state.doc, paragraphIndex);
+      if (!range) return;
 
-    if (highlightTimerRef.current) {
-      clearTimeout(highlightTimerRef.current);
-      highlightTimerRef.current = null;
-    }
-    if (highlightedElRef.current) {
-      highlightedElRef.current.classList.remove('wa-para-highlight');
-      highlightedElRef.current = null;
-    }
+      // P2-01：同步关闭「去 AI 味体检」抽屉，避免 backdrop-blur 遮挡刚定位到的目标段落
+      setIsToolsDrawerOpen(false);
 
-    targetEl.scrollIntoView({ behavior: 'smooth', block: 'center' });
-    // 强制重排以确保重复点击同一段也能重新触发脉冲动画
-    void targetEl.offsetWidth;
-    targetEl.classList.add('wa-para-highlight');
-    highlightedElRef.current = targetEl;
-    highlightTimerRef.current = setTimeout(() => {
-      targetEl.classList.remove('wa-para-highlight');
-      if (highlightedElRef.current === targetEl) {
-        highlightedElRef.current = null;
+      if (highlightTimerRef.current) {
+        clearTimeout(highlightTimerRef.current);
+        highlightTimerRef.current = null;
       }
-      highlightTimerRef.current = null;
-    }, 2500);
-  }, []);
+
+      const domNode = editor.view.nodeDOM(range.from);
+      const targetEl =
+        domNode instanceof HTMLElement
+          ? domNode
+          : Array.from(
+              editorContainerRef.current?.querySelectorAll<HTMLElement>('.ProseMirror p') ?? []
+            ).filter((el) => (el.textContent ?? '').trim().length > 0)[paragraphIndex - 1] ?? null;
+
+      if (targetEl) {
+        targetEl.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      }
+
+      // 重复点击同一段时先清空 Decoration 再强制重排，确保脉冲关键帧重新播放
+      if (activeHighlightParaRef.current === paragraphIndex) {
+        editor.view.dispatch(
+          editor.state.tr.setMeta(HIGHLIGHT_PLUGIN_KEY, { paragraphIndex: null })
+        );
+        if (targetEl) {
+          void targetEl.offsetWidth;
+        }
+      }
+
+      activeHighlightParaRef.current = paragraphIndex;
+      editor.view.dispatch(
+        editor.state.tr.setMeta(HIGHLIGHT_PLUGIN_KEY, { paragraphIndex })
+      );
+
+      highlightTimerRef.current = setTimeout(() => {
+        highlightTimerRef.current = null;
+        if (activeHighlightParaRef.current === paragraphIndex) {
+          activeHighlightParaRef.current = null;
+        }
+        if (!editor.isDestroyed) {
+          editor.view.dispatch(
+            editor.state.tr.setMeta(HIGHLIGHT_PLUGIN_KEY, { paragraphIndex: null })
+          );
+        }
+      }, PARAGRAPH_HIGHLIGHT_DURATION_MS);
+    },
+    [editor]
+  );
 
   /** B-04：组装附带前后 1~2 段只读语境的 AI 搭档精修指令（统一要求产出 candidate 进红绿 Diff）。 */
   const sendPartnerPolishWithContext = useCallback(

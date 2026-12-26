@@ -703,4 +703,31 @@ describe('WT-4 v1.2: 老书 .txt 导入 P0 合并/剔除、DOCX/设定集导出�
     assert.ok(src.includes('disabled={busy || !resolveCtrl.canConfirmOrAdvance}'));
     assert.ok(src.includes('resolveCtrl.showPromote'));
   });
+
+  it('QA P1-02 回归：ForeshadowBoard 待确认线索横幅采用纵向堆叠、动作区允许自由折行且下拉选择器不撑爆窄栏', () => {
+    const src = fs.readFileSync(
+      path.join(SRC_ROOT, 'components', 'asset-hierarchy', 'ForeshadowBoard.tsx'),
+      'utf8'
+    );
+    const pendingStart = src.indexOf('{pendingEvents.map((ev) => {');
+    const pendingEnd = src.indexOf('{/* Loading 骨架态 / Empty 态 / 6 列看板 */}', pendingStart);
+    assert.ok(pendingStart > 0 && pendingEnd > pendingStart, '应找到 pendingEvents 渲染片段');
+    const pendingSlice = src.slice(pendingStart, pendingEnd);
+
+    assert.equal(
+      pendingSlice.includes('sm:flex-row'),
+      false,
+      '待确认线索卡片严禁在 sm 断点强制横向并排导致 1024px 窄看板文字压成 1 字竖排'
+    );
+    assert.equal(
+      pendingSlice.includes('flex shrink-0 flex-wrap'),
+      false,
+      '动作区容器严禁使用 shrink-0 导致右侧按钮被裁切出边界'
+    );
+    assert.ok(pendingSlice.includes('flex flex-col gap-2.5 px-4 py-3'));
+    assert.ok(pendingSlice.includes('flex min-w-0 flex-wrap items-center gap-1.5'));
+    assert.ok(
+      pendingSlice.includes('min-w-0 w-full max-w-full rounded-lg border border-border-strong bg-paper')
+    );
+  });
 });
