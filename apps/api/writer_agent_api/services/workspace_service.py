@@ -18,6 +18,7 @@ from ..schemas import (
     ChapterResponse,
     ConversationMessageResponse,
     ConversationSummaryResponse,
+    DomainError,
     ProjectResponse,
     RevisionRecordResponse,
     StoryAssetResponse,
@@ -32,33 +33,94 @@ logger = logging.getLogger(__name__)
 _UNSET: Any = object()
 
 
-class DomainError(Exception):
-    """Structured v1.2 business exception carrying HTTP status, RFC error code, and detail."""
-
+class WritingParamsInvalidError(DomainError):
     status_code: int = 400
-    code: str = "VALIDATION_ERROR"
+    code: str = "WRITING_PARAMS_INVALID"
 
-    def __init__(
-        self,
-        detail: str,
-        *,
-        code: str | None = None,
-        status_code: int | None = None,
-        extra: dict[str, Any] | None = None,
-    ) -> None:
+    def __init__(self, detail: str = "创作参数设置无效，请检查视角、平台节奏或章节定位选项。") -> None:
         super().__init__(detail)
-        self.detail = detail
-        if code is not None:
-            self.code = code
-        if status_code is not None:
-            self.status_code = status_code
-        self.extra: dict[str, Any] = dict(extra or {})
 
-    def to_payload(self) -> dict[str, Any]:
-        payload: dict[str, Any] = {"detail": self.detail, "code": self.code}
-        if self.extra:
-            payload.update(self.extra)
-        return payload
+
+DEFAULT_WRITING_PARAMS: dict[str, Any] = {
+    "targetWordsPerChapter": 3000,
+    "povMode": "third_limited",
+    "povCharacterName": "",
+    "platformPacing": "custom",
+    "goldenThreeChaptersGuard": True,
+    "customStyleNote": "",
+    "chapterPacingRole": "regular",
+}
+
+VALID_POV_MODES = frozenset({"first_person", "third_limited", "multi_pov"})
+VALID_PLATFORM_PACING = frozenset({"qidian_deep", "fanqie_fast", "jjwxc_emotion", "custom"})
+VALID_CHAPTER_PACING_ROLES = frozenset({"regular", "transition", "volume_finale", "book_finale"})
+
+_WRITING_PARAM_KEY_MAP = {
+    "target_words_per_chapter": "targetWordsPerChapter",
+    "pov_mode": "povMode",
+    "pov_character_name": "povCharacterName",
+    "platform_pacing": "platformPacing",
+    "golden_three_chapters_guard": "goldenThreeChaptersGuard",
+    "custom_style_note": "customStyleNote",
+    "chapter_pacing_role": "chapterPacingRole",
+    "chapter_tag": "chapterPacingRole",
+    "chapterTag": "chapterPacingRole",
+    "pacing_role": "chapterPacingRole",
+    "pacingRole": "chapterPacingRole",
+}
+
+
+def normalize_writing_params(data: dict[str, Any], *, partial: bool = False) -> dict[str, Any]:
+    """Validate and normalize writing params payload (raises WritingParamsInvalidError 400 / VALIDATION_ERROR 422)."""
+    out: dict[str, Any] = {} if partial else dict(DEFAULT_WRITING_PARAMS)
+    for raw_k, raw_v in (data or {}).items():
+        key = _WRITING_PARAM_KEY_MAP.get(raw_k, raw_k)
+        if key not in DEFAULT_WRITING_PARAMS:
+            continue
+        if raw_v is None:
+            if partial:
+                out[key] = None
+            continue
+        if key == "targetWordsPerChapter":
+            try:
+                val = int(raw_v)
+            except (TypeError, ValueError) as exc:
+                raise DomainError("单章目标字数需为 500～15000 之间的整数。", code="VALIDATION_ERROR", status_code=422) from exc
+            if val < 500 or val > 15000:
+                raise DomainError("单章目标字数需在 500～15000 字之间。", code="VALIDATION_ERROR", status_code=422)
+            out[key] = val
+        elif key == "povMode":
+            s = str(raw_v).strip()
+            if s not in VALID_POV_MODES:
+                raise WritingParamsInvalidError(f"叙事视角无效：{s}，仅支持 first_person/third_limited/multi_pov。")
+            out[key] = s
+        elif key == "platformPacing":
+            s = str(raw_v).strip()
+            if s not in VALID_PLATFORM_PACING:
+                raise WritingParamsInvalidError(f"平台节奏无效：{s}，仅支持 qidian_deep/fanqie_fast/jjwxc_emotion/custom。")
+            out[key] = s
+        elif key == "chapterPacingRole":
+            s = str(raw_v).strip()
+            if s not in VALID_CHAPTER_PACING_ROLES:
+                raise WritingParamsInvalidError(f"章节定位无效：{s}，仅支持 regular/transition/volume_finale/book_finale。")
+            out[key] = s
+        elif key == "goldenThreeChaptersGuard":
+            out[key] = bool(raw_v)
+        elif key == "povCharacterName":
+            s = str(raw_v).strip()
+            if len(s) > 40:
+                raise DomainError("主视角角色名不能超过 40 字。", code="VALIDATION_ERROR", status_code=422)
+            out[key] = s
+        elif key == "customStyleNote":
+            s = str(raw_v).strip()
+            if len(s) > 200:
+                raise DomainError("补充行文备注不能超过 200 字。", code="VALIDATION_ERROR", status_code=422)
+            out[key] = s
+    return out
+
+
+def _count_non_ws_chars(text: str | None) -> int:
+    return len(re.sub(r"\s+", "", text or ""))
 
 
 class RelationshipSelfLoopError(DomainError):
@@ -755,6 +817,7 @@ class WorkspaceService:
         self._migrate_v3()
         self._migrate_v4()
         self._migrate_v5()
+        self._migrate_v6()
 
     def _migrate_v2(self) -> None:
         """里程碑 5-2 幂等迁移：给 story_assets / chapters 加列（层级化）。
@@ -1056,6 +1119,103 @@ class WorkspaceService:
                 self._rebuild_lore_fts_locked()
             self.conn.commit()
 
+    def _migrate_v6(self) -> None:
+        """v1.3 幂等迁移（RFC §2.1）：
+        - projects 扩列 writing_params_json
+        - chapter_outlines 扩列 writing_params_override_json
+        - revisions 扩列 polish_intensity / provenance_json
+        - 新建 chapter_editor_reviews / writing_stats_daily / local_metric_events 三表与索引
+        """
+        def _has_column(table: str, column: str) -> bool:
+            cols = self.conn.execute(f"PRAGMA table_info({table})").fetchall()
+            return any(c["name"] == column for c in cols)
+
+        with self._lock:
+            if not _has_column("projects", "writing_params_json"):
+                self.conn.execute(
+                    "ALTER TABLE projects ADD COLUMN writing_params_json TEXT NOT NULL DEFAULT '{}'"
+                )
+            if not _has_column("chapter_outlines", "writing_params_override_json"):
+                self.conn.execute(
+                    "ALTER TABLE chapter_outlines ADD COLUMN writing_params_override_json TEXT NOT NULL DEFAULT '{}'"
+                )
+            if not _has_column("revisions", "polish_intensity"):
+                self.conn.execute(
+                    "ALTER TABLE revisions ADD COLUMN polish_intensity TEXT NOT NULL DEFAULT 'medium'"
+                )
+            if not _has_column("revisions", "provenance_json"):
+                self.conn.execute(
+                    "ALTER TABLE revisions ADD COLUMN provenance_json TEXT NOT NULL DEFAULT '{}'"
+                )
+            self.conn.executescript(
+                """
+                CREATE TABLE IF NOT EXISTS chapter_editor_reviews (
+                    id TEXT PRIMARY KEY,
+                    project_id TEXT NOT NULL,
+                    chapter_id TEXT NOT NULL,
+                    chapter_content_hash TEXT NOT NULL DEFAULT '',
+                    overall_score INTEGER NOT NULL DEFAULT 0,
+                    dimensions_json TEXT NOT NULL DEFAULT '{}',
+                    summary TEXT NOT NULL DEFAULT '',
+                    annotations_json TEXT NOT NULL DEFAULT '[]',
+                    source TEXT NOT NULL DEFAULT 'llm',
+                    created_at TEXT NOT NULL,
+                    FOREIGN KEY(project_id) REFERENCES projects(id) ON DELETE CASCADE,
+                    FOREIGN KEY(chapter_id) REFERENCES chapters(id) ON DELETE CASCADE
+                );
+                CREATE INDEX IF NOT EXISTS idx_editor_reviews_proj_ch_created
+                    ON chapter_editor_reviews(project_id, chapter_id, created_at DESC);
+
+                CREATE TABLE IF NOT EXISTS writing_stats_daily (
+                    date_key TEXT NOT NULL,
+                    project_id TEXT NOT NULL,
+                    words_added INTEGER NOT NULL DEFAULT 0,
+                    words_deleted INTEGER NOT NULL DEFAULT 0,
+                    net_words INTEGER NOT NULL DEFAULT 0,
+                    saves_count INTEGER NOT NULL DEFAULT 0,
+                    updated_at TEXT NOT NULL,
+                    PRIMARY KEY(date_key, project_id)
+                );
+                CREATE INDEX IF NOT EXISTS idx_writing_stats_date
+                    ON writing_stats_daily(date_key DESC);
+
+                CREATE TABLE IF NOT EXISTS local_metric_events (
+                    id TEXT PRIMARY KEY,
+                    event_type TEXT NOT NULL,
+                    project_id TEXT NOT NULL DEFAULT '',
+                    category TEXT NOT NULL DEFAULT '',
+                    numeric_value REAL NOT NULL DEFAULT 0,
+                    meta_json TEXT NOT NULL DEFAULT '{}',
+                    created_at TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_local_metrics_type_created
+                    ON local_metric_events(event_type, created_at DESC);
+                """
+            )
+            self.conn.commit()
+
+    def _record_writing_stats_locked(self, project_id: str, old_content: str, new_content: str) -> None:
+        delta = _count_non_ws_chars(new_content) - _count_non_ws_chars(old_content)
+        if delta == 0:
+            return
+        added = delta if delta > 0 else 0
+        deleted = -delta if delta < 0 else 0
+        date_key = datetime.now().strftime("%Y-%m-%d")
+        ts = now_iso()
+        self.conn.execute(
+            """
+            INSERT INTO writing_stats_daily (date_key, project_id, words_added, words_deleted, net_words, saves_count, updated_at)
+            VALUES (?, ?, ?, ?, ?, 1, ?)
+            ON CONFLICT(date_key, project_id) DO UPDATE SET
+                words_added = words_added + excluded.words_added,
+                words_deleted = words_deleted + excluded.words_deleted,
+                net_words = net_words + excluded.net_words,
+                saves_count = saves_count + 1,
+                updated_at = excluded.updated_at
+            """,
+            (date_key, project_id, added, deleted, delta, ts),
+        )
+
     def _rebuild_lore_fts_locked(self) -> None:
         self.conn.execute("DELETE FROM lore_entries_fts")
         rows = self.conn.execute("SELECT * FROM lore_entries").fetchall()
@@ -1251,6 +1411,7 @@ class WorkspaceService:
                 messages=messages,
                 hasMoreMessages=has_more_messages,
                 messagesBeforeCursor=messages_before_cursor,
+                conversations=self.list_conversations(project_id),
                 agentRuns=self.list_agent_runs(project_id),
                 revisions=recent_revisions,
             )
@@ -1279,6 +1440,10 @@ class WorkspaceService:
                         storyCore=row["story_core"],
                         intakeStatus=row["intake_status"] if "intake_status" in keys else "not_started",
                         currentPhase=row["current_phase"] if "current_phase" in keys else None,
+                        writingParams={
+                            **DEFAULT_WRITING_PARAMS,
+                            **(loads(row["writing_params_json"], {}) if "writing_params_json" in keys else {}),
+                        },
                         updatedAt=updated_at or "",
                         updatedLabel=format_updated_label(updated_at),
                     )
@@ -1364,7 +1529,17 @@ class WorkspaceService:
             raise KeyError(f"Volume not found in project: {cleaned}")
         return cleaned
 
-    def create_chapter(self, project_id: str, title: str, chapter_order: int | None = None, content: str = "", status: str = "draft", volume_id: str | None = None) -> ChapterResponse:
+    def create_chapter(
+        self,
+        project_id: str,
+        title: str,
+        chapter_order: int | None = None,
+        content: str = "",
+        status: str = "draft",
+        volume_id: str | None = None,
+        *,
+        record_stats: bool = True,
+    ) -> ChapterResponse:
         status = normalize_enum_value("status", status, VALID_CHAPTER_STATUSES)
         with self._lock:
             self.ensure_project(project_id)
@@ -1380,6 +1555,8 @@ class WorkspaceService:
                     (chapter_id, project_id, title.strip() or f"第 {chapter_order} 章", chapter_order, content, status, validated_volume_id, timestamp, timestamp),
                 )
                 self.conn.execute("UPDATE projects SET updated_at = ? WHERE id = ?", (timestamp, project_id))
+                if record_stats and content:
+                    self._record_writing_stats_locked(project_id, "", content)
             self.update_context(project_id, chapterId=chapter_id, activePanel="editor")
             return self.get_chapter(project_id, chapter_id)
 
@@ -1495,9 +1672,132 @@ class WorkspaceService:
             story_core=row["story_core"],
             intake_status=row["intake_status"] if "intake_status" in keys else "not_started",
             current_phase=row["current_phase"] if "current_phase" in keys else None,
+            writing_params={
+                **DEFAULT_WRITING_PARAMS,
+                **(loads(row["writing_params_json"], {}) if "writing_params_json" in keys else {}),
+            },
             updated_at=updated_at or "",
             updated_label=format_updated_label(updated_at),
         )
+
+    # ─── v1.3 网文创作参数（书级 + 章级覆写） ──────────────────────
+
+    def _read_project_writing_params_locked(self, project_id: str) -> dict[str, Any]:
+        row = self.conn.execute(
+            "SELECT writing_params_json FROM projects WHERE id = ?",
+            (project_id,),
+        ).fetchone()
+        if not row:
+            raise KeyError(f"Project not found: {project_id}")
+        raw = loads(row["writing_params_json"], {})
+        if not isinstance(raw, dict):
+            raw = {}
+        return {**DEFAULT_WRITING_PARAMS, **raw}
+
+    def _read_chapter_writing_override_locked(self, project_id: str, chapter_id: str) -> dict[str, Any] | None:
+        row = self.conn.execute(
+            "SELECT writing_params_override_json FROM chapter_outlines WHERE project_id = ? AND chapter_id = ?",
+            (project_id, chapter_id),
+        ).fetchone()
+        if not row:
+            return None
+        raw = loads(row["writing_params_override_json"], {})
+        if not isinstance(raw, dict) or not raw:
+            return None
+        return raw
+
+    def get_writing_params(self, project_id: str, chapter_id: str | None = None) -> dict[str, Any]:
+        with self._lock:
+            self.ensure_project(project_id)
+            book_params = self._read_project_writing_params_locked(project_id)
+            chapter_override: dict[str, Any] | None = None
+            if chapter_id:
+                self.get_chapter(project_id, chapter_id)
+                chapter_override = self._read_chapter_writing_override_locked(project_id, chapter_id)
+            effective = dict(book_params)
+            if chapter_override:
+                for k, v in chapter_override.items():
+                    if v is not None and k in DEFAULT_WRITING_PARAMS:
+                        effective[k] = v
+            return {
+                "bookParams": book_params,
+                "chapterOverride": chapter_override,
+                "effectiveParams": effective,
+            }
+
+    def update_book_writing_params(self, project_id: str, payload: dict[str, Any]) -> dict[str, Any]:
+        with self._lock:
+            self.ensure_project(project_id)
+            current = self._read_project_writing_params_locked(project_id)
+            patch = normalize_writing_params(payload, partial=True)
+            for k, v in patch.items():
+                if v is None:
+                    current[k] = DEFAULT_WRITING_PARAMS[k]
+                else:
+                    current[k] = v
+            timestamp = now_iso()
+            with self.conn:
+                self.conn.execute(
+                    "UPDATE projects SET writing_params_json = ?, updated_at = ? WHERE id = ?",
+                    (dumps(current), timestamp, project_id),
+                )
+            return {
+                "bookParams": current,
+                "effectiveParams": dict(current),
+            }
+
+    def update_chapter_writing_params(
+        self,
+        project_id: str,
+        chapter_id: str,
+        payload: dict[str, Any] | None,
+        *,
+        clear_override: bool = False,
+    ) -> dict[str, Any]:
+        with self._lock:
+            self.ensure_project(project_id)
+            self.get_chapter(project_id, chapter_id)
+            book_params = self._read_project_writing_params_locked(project_id)
+            timestamp = now_iso()
+            if clear_override or payload is None:
+                next_override: dict[str, Any] = {}
+            else:
+                existing = self._read_chapter_writing_override_locked(project_id, chapter_id) or {}
+                patch = normalize_writing_params(payload, partial=True)
+                next_override = dict(existing)
+                for k, v in patch.items():
+                    if v is None:
+                        next_override.pop(k, None)
+                    else:
+                        next_override[k] = v
+            with self.conn:
+                row = self.conn.execute(
+                    "SELECT chapter_id FROM chapter_outlines WHERE project_id = ? AND chapter_id = ?",
+                    (project_id, chapter_id),
+                ).fetchone()
+                if row:
+                    self.conn.execute(
+                        "UPDATE chapter_outlines SET writing_params_override_json = ?, updated_at = ? WHERE project_id = ? AND chapter_id = ?",
+                        (dumps(next_override), timestamp, project_id, chapter_id),
+                    )
+                elif next_override:
+                    self.conn.execute(
+                        """
+                        INSERT INTO chapter_outlines (
+                            chapter_id, project_id, writing_params_override_json, created_at, updated_at
+                        ) VALUES (?, ?, ?, ?, ?)
+                        """,
+                        (chapter_id, project_id, dumps(next_override), timestamp, timestamp),
+                    )
+            effective = dict(book_params)
+            for k, v in next_override.items():
+                if v is not None and k in DEFAULT_WRITING_PARAMS:
+                    effective[k] = v
+            return {
+                "bookParams": book_params,
+                "chapterOverride": next_override or None,
+                "effectiveParams": effective,
+            }
 
     # ─── 显式阶段真相源（架构重构 2026-07-07）──────────────────
 
@@ -1763,6 +2063,8 @@ class WorkspaceService:
         title: str | None = None,
         chapter_order: int | None = None,
         volume_id: Any = _UNSET,
+        *,
+        record_stats: bool = True,
     ) -> ChapterResponse:
         if status is not None:
             status = normalize_enum_value("status", status, VALID_CHAPTER_STATUSES)
@@ -1803,6 +2105,8 @@ class WorkspaceService:
                     (next_content, next_status, next_title, next_order, next_volume_id, timestamp, project_id, chapter_id),
                 )
                 self.conn.execute("UPDATE projects SET updated_at = ? WHERE id = ?", (timestamp, project_id))
+                if record_stats and content is not None:
+                    self._record_writing_stats_locked(project_id, current.content or "", next_content)
             return self.get_chapter(project_id, chapter_id)
 
     def reorder_chapters(self, project_id: str, ordered_chapter_ids: list[str]) -> list[ChapterResponse]:
@@ -1865,6 +2169,9 @@ class WorkspaceService:
                 self.conn.execute("DELETE FROM project_drafts WHERE project_id = ?", (project_id,))
                 self.conn.execute("DELETE FROM phase_history WHERE project_id = ?", (project_id,))
                 self.conn.execute("DELETE FROM retrieval_runs WHERE project_id = ?", (project_id,))
+                self.conn.execute("DELETE FROM chapter_editor_reviews WHERE project_id = ?", (project_id,))
+                self.conn.execute("DELETE FROM writing_stats_daily WHERE project_id = ?", (project_id,))
+                self.conn.execute("DELETE FROM local_metric_events WHERE project_id = ?", (project_id,))
                 self.conn.execute("DELETE FROM revisions WHERE project_id = ?", (project_id,))
                 self.conn.execute("DELETE FROM diagnoses WHERE project_id = ?", (project_id,))
                 self.conn.execute("DELETE FROM agent_runs WHERE project_id = ?", (project_id,))
@@ -1916,6 +2223,7 @@ class WorkspaceService:
             need_reset_context = bool(context_row and context_row["chapter_id"] == chapter_id)
             with self.conn:
                 self.conn.execute("DELETE FROM retrieval_runs WHERE project_id = ? AND chapter_id = ?", (project_id, chapter_id))
+                self.conn.execute("DELETE FROM chapter_editor_reviews WHERE project_id = ? AND chapter_id = ?", (project_id, chapter_id))
                 self.conn.execute("DELETE FROM revisions WHERE project_id = ? AND chapter_id = ?", (project_id, chapter_id))
                 self.conn.execute("DELETE FROM diagnoses WHERE project_id = ? AND chapter_id = ?", (project_id, chapter_id))
                 self.conn.execute("DELETE FROM chapter_summaries WHERE project_id = ? AND chapter_id = ?", (project_id, chapter_id))
@@ -3068,7 +3376,12 @@ class WorkspaceService:
                     "SELECT * FROM chapter_outlines WHERE chapter_id = ?",
                     (chapter_id,),
                 ).fetchone()
-        return self._hier_decode("chapter_outlines", self._row_dict(row)) if row else None
+        if not row:
+            return None
+        decoded = self._hier_decode("chapter_outlines", self._row_dict(row))
+        override_raw = loads(row["writing_params_override_json"], {}) if "writing_params_override_json" in row.keys() else {}
+        decoded["writingParamsOverride"] = override_raw if isinstance(override_raw, dict) else {}
+        return decoded
 
     def upsert_chapter_outline(self, project_id: str, chapter_id: str, payload: dict) -> dict:
         with self._lock:
@@ -3552,9 +3865,12 @@ class WorkspaceService:
         applied_content_hash: str = "",
         source_engine: str = "fusion",
         anchor_meta: dict[str, Any] | None = None,
+        polish_intensity: str = "medium",
+        provenance: dict[str, Any] | None = None,
     ) -> RevisionRecordResponse:
         safe_status = status if status in VALID_REVISION_STATUSES else "pending"
         safe_scope = scope if scope in VALID_REVISION_SCOPES else "chapter"
+        safe_intensity = polish_intensity if polish_intensity in ("light", "medium", "deep") else "medium"
         computed_base_hash = base_content_hash or _text_sha256(source_text)
         with self._lock:
             revision_id = f"rev-{uuid.uuid4().hex[:12]}"
@@ -3568,9 +3884,10 @@ class WorkspaceService:
                         diagnosis_payload, retrieval_payload,
                         status, scope, before_snapshot, base_content_hash,
                         applied_content_hash, source_engine, anchor_meta,
+                        polish_intensity, provenance_json,
                         created_at, updated_at
                     )
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         revision_id,
@@ -3591,9 +3908,43 @@ class WorkspaceService:
                         applied_content_hash,
                         source_engine or "fusion",
                         dumps(anchor_meta or {}),
+                        safe_intensity,
+                        dumps(provenance or {}),
                         timestamp,
                         timestamp,
                     ),
+                )
+            return self.get_revision(revision_id, project_id=project_id)
+
+    def update_revision_content(
+        self,
+        project_id: str,
+        revision_id: str,
+        *,
+        revised_text: str,
+        provenance: dict[str, Any] | None = None,
+        risk_warnings: list[str] | None = None,
+        change_summary: list[str] | None = None,
+    ) -> RevisionRecordResponse:
+        with self._lock:
+            self.get_revision(revision_id, project_id=project_id)
+            timestamp = now_iso()
+            sets = ["revised_text = ?", "updated_at = ?"]
+            params: list[Any] = [revised_text, timestamp]
+            if provenance is not None:
+                sets.append("provenance_json = ?")
+                params.append(dumps(provenance))
+            if risk_warnings is not None:
+                sets.append("risk_warnings = ?")
+                params.append(dumps(risk_warnings))
+            if change_summary is not None:
+                sets.append("change_summary = ?")
+                params.append(dumps(change_summary))
+            params.extend([revision_id, project_id])
+            with self.conn:
+                self.conn.execute(
+                    f"UPDATE revisions SET {', '.join(sets)} WHERE id = ? AND project_id = ?",
+                    params,
                 )
             return self.get_revision(revision_id, project_id=project_id)
 
@@ -3717,6 +4068,11 @@ class WorkspaceService:
         anchor_raw = loads(row["anchor_meta"], {}) if "anchor_meta" in keys else {}
         if not isinstance(anchor_raw, dict):
             anchor_raw = {}
+        raw_intensity = row["polish_intensity"] if "polish_intensity" in keys and row["polish_intensity"] else "medium"
+        safe_intensity = raw_intensity if raw_intensity in ("light", "medium", "deep") else "medium"
+        prov_raw = loads(row["provenance_json"], {}) if "provenance_json" in keys else {}
+        if not isinstance(prov_raw, dict):
+            prov_raw = {}
         return RevisionRecordResponse(
             id=row["id"],
             runId=row["run_id"],
@@ -3734,6 +4090,8 @@ class WorkspaceService:
             appliedContentHash=row["applied_content_hash"] if "applied_content_hash" in keys and row["applied_content_hash"] else "",
             sourceEngine=row["source_engine"] if "source_engine" in keys and row["source_engine"] else "fusion",
             anchorMeta=anchor_raw,
+            polishIntensity=safe_intensity,
+            provenance=prov_raw,
             createdAt=row["created_at"],
             updatedAt=row["updated_at"] if "updated_at" in keys and row["updated_at"] else row["created_at"],
         )
@@ -4320,3 +4678,115 @@ class WorkspaceService:
             if not any(_similar(pdesc, r.get("description", "")) for r in resolved):
                 unresolved.append(p)
         return unresolved
+
+    # ─── v1.3 主编审稿持久化 CRUD（M3-3） ────────────────────────
+
+    def save_editor_review(
+        self,
+        *,
+        project_id: str,
+        chapter_id: str,
+        chapter_content_hash: str,
+        overall_score: int,
+        dimensions: dict[str, Any],
+        summary: str,
+        annotations: list[dict[str, Any]],
+        source: str = "llm",
+    ) -> dict[str, Any]:
+        review_id = f"erev-{uuid.uuid4().hex[:12]}"
+        timestamp = now_iso()
+        with self._lock:
+            self.get_chapter(project_id, chapter_id)
+            with self.conn:
+                self.conn.execute(
+                    """
+                    INSERT INTO chapter_editor_reviews (
+                        id, project_id, chapter_id, chapter_content_hash,
+                        overall_score, dimensions_json, summary, annotations_json,
+                        source, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        review_id,
+                        project_id,
+                        chapter_id,
+                        chapter_content_hash,
+                        max(0, min(100, int(overall_score))),
+                        dumps(dimensions),
+                        summary,
+                        dumps(annotations),
+                        source or "llm",
+                        timestamp,
+                    ),
+                )
+        return self.get_editor_review(project_id, review_id, chapter_id=chapter_id)
+
+    def _editor_review_from_row(self, row: sqlite3.Row) -> dict[str, Any]:
+        dims = loads(row["dimensions_json"], {})
+        if not isinstance(dims, dict):
+            dims = {}
+        anns = loads(row["annotations_json"], [])
+        if not isinstance(anns, list):
+            anns = []
+        chapter_tag = "regular"
+        meta = dims.get("_meta")
+        if isinstance(meta, dict) and meta.get("chapterTag"):
+            chapter_tag = str(meta["chapterTag"])
+            dims = {k: v for k, v in dims.items() if k != "_meta"}
+        return {
+            "id": row["id"],
+            "projectId": row["project_id"],
+            "chapterId": row["chapter_id"],
+            "chapterContentHash": row["chapter_content_hash"] or "",
+            "chapterTag": chapter_tag,
+            "reviewMode": "full_llm",
+            "overallScore": int(row["overall_score"] or 0),
+            "dimensions": dims,
+            "summary": row["summary"] or "",
+            "annotations": anns,
+            "source": row["source"] or "llm",
+            "createdAt": row["created_at"] or "",
+        }
+
+    def get_editor_review(
+        self,
+        project_id: str,
+        review_id: str,
+        *,
+        chapter_id: str | None = None,
+    ) -> dict[str, Any]:
+        with self._lock:
+            if chapter_id is not None:
+                row = self.conn.execute(
+                    "SELECT * FROM chapter_editor_reviews WHERE id = ? AND project_id = ? AND chapter_id = ?",
+                    (review_id, project_id, chapter_id),
+                ).fetchone()
+            else:
+                row = self.conn.execute(
+                    "SELECT * FROM chapter_editor_reviews WHERE id = ? AND project_id = ?",
+                    (review_id, project_id),
+                ).fetchone()
+        if not row:
+            raise KeyError(f"Editor review not found: {review_id}")
+        return self._editor_review_from_row(row)
+
+    def list_editor_reviews(
+        self,
+        project_id: str,
+        chapter_id: str,
+        *,
+        limit: int = 5,
+    ) -> list[dict[str, Any]]:
+        safe_limit = max(1, min(50, int(limit or 5)))
+        with self._lock:
+            self.get_chapter(project_id, chapter_id)
+            rows = self.conn.execute(
+                """
+                SELECT * FROM chapter_editor_reviews
+                WHERE project_id = ? AND chapter_id = ?
+                ORDER BY created_at DESC, rowid DESC
+                LIMIT ?
+                """,
+                (project_id, chapter_id, safe_limit),
+            ).fetchall()
+        return [self._editor_review_from_row(r) for r in rows]

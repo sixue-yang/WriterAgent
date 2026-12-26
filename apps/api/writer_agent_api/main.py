@@ -4,18 +4,23 @@ import asyncio
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, Request
+from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from mcp.server.transport_security import TransportSecuritySettings
 
 from .deps import (
     diff_service,
+    editor_review_service,
     export_service,
+    feature_flags_service,
     gate_service,
     knowledge_store,
     material_service,
     memory_sync_service,
     runtime_dir,
+    source_extract_service,
+    stats_service,
     style_service,
     workspace_service,
 )
@@ -25,13 +30,16 @@ from .routers import (
     chat,
     conversations,
     diagnose,
+    editor_review,
     export,
+    feature_flags,
     health,
     import_txt,
     llm_settings,
     materials,
     revise,
     revisions,
+    stats,
     styles,
     workspace,
 )
@@ -49,6 +57,10 @@ mcp_server = build_mcp_server(
     diff_fn=diff_service,
     export_fn=export_service,
     runtime_dir_fn=runtime_dir,
+    editor_review_fn=editor_review_service,
+    source_extract_fn=source_extract_service,
+    feature_flags_fn=feature_flags_service,
+    stats_fn=stats_service,
 )
 
 _mcp_http_app = mcp_server.streamable_http_app(
@@ -74,7 +86,7 @@ async def lifespan(_app: FastAPI):
         await sync_svc.shutdown()
 
 
-app = FastAPI(title="WriterAgent API", version="1.2.0", lifespan=lifespan)
+app = FastAPI(title="WriterAgent API", version="1.3.0", lifespan=lifespan)
 
 app.add_middleware(
     CORSMiddleware,
@@ -95,6 +107,17 @@ async def _handle_domain_error(_request: Request, exc: DomainError) -> JSONRespo
     return JSONResponse(
         status_code=exc.status_code,
         content=exc.to_payload(),
+    )
+
+
+@app.exception_handler(RequestValidationError)
+async def _handle_request_validation_error(_request: Request, _exc: RequestValidationError) -> JSONResponse:
+    return JSONResponse(
+        status_code=422,
+        content={
+            "detail": "请求参数校验未通过，请检查输入格式与数值范围后重试。",
+            "code": "VALIDATION_ERROR",
+        },
     )
 
 
@@ -140,10 +163,13 @@ async def _handle_export_error(_request: Request, exc: ExportError) -> JSONRespo
 
 app.include_router(health.router)
 app.include_router(llm_settings.router)
+app.include_router(feature_flags.router)
+app.include_router(stats.router)
 app.include_router(chat.router)
 app.include_router(conversations.router)
 app.include_router(workspace.router)
 app.include_router(revisions.router)
+app.include_router(editor_review.router)
 app.include_router(export.router)
 app.include_router(import_txt.router)
 app.include_router(materials.router)

@@ -102,25 +102,51 @@ class ChapterSummarizer:
         recent = self._recent_summaries_text(project_id)
         return self._summarize_via_llm(chapter_title, chapter_text, recent)
 
+    @staticmethod
+    def _parse_summary_payload(raw_text: str) -> dict | None:
+        data = extract_json(raw_text)
+        if isinstance(data, dict) and str(data.get("summary") or "").strip():
+            return {
+                "summary": str(data["summary"]).strip(),
+                "keyEvents": list(data.get("keyEvents") or []),
+                "charactersPresent": list(data.get("charactersPresent") or []),
+                "foreshadowingProgress": list(data.get("foreshadowingProgress") or []),
+                "characterStateChanges": list(data.get("characterStateChanges") or []),
+            }
+        return None
+
     def _summarize_via_llm(self, title: str, text: str, recent: str) -> dict | None:
-        """调用 LLM 生成摘要。stub/异常/解析失败时返回 None，LlmError 向上透传。"""
+        """调用 LLM 生成摘要；若首轮 JSON 解析失败自动执行 1 次严格 JSON 纠偏重试。"""
         if self._llm is None or not getattr(self._llm, "is_real", False):
             return None
+        base_messages = summarize_chapter_messages(title, text, recent)
         try:
-            resp = self._llm.chat(
-                summarize_chapter_messages(title, text, recent),
-                temperature=0.3,
+            resp = self._llm.chat(base_messages, temperature=0.3)
+            parsed = self._parse_summary_payload(resp.text or "")
+            if parsed is not None:
+                return parsed
+            logger.warning(
+                "Chapter summary LLM output invalid JSON for title=%s; retrying once with strict JSON correction",
+                title,
             )
-            data = extract_json(resp.text)
-            if isinstance(data, dict) and str(data.get("summary") or "").strip():
-                return {
-                    "summary": str(data["summary"]).strip(),
-                    "keyEvents": list(data.get("keyEvents") or []),
-                    "charactersPresent": list(data.get("charactersPresent") or []),
-                    "foreshadowingProgress": list(data.get("foreshadowingProgress") or []),
-                    "characterStateChanges": list(data.get("characterStateChanges") or []),
-                }
-            logger.warning("Chapter summary LLM output missing valid summary JSON for title=%s", title)
+            retry_messages = [
+                *base_messages,
+                {"role": "assistant", "content": (resp.text or "")[:1200]},
+                {
+                    "role": "user",
+                    "content": (
+                        "你上一轮输出不是合法 JSON 或缺少非空 summary 字段。"
+                        "请立即仅输出一个严格合法的纯 JSON 对象，禁止使用 Markdown 代码块（```）"
+                        "及任何前后解释文字，必须包含非空 summary、keyEvents、charactersPresent、"
+                        "foreshadowingProgress 与 characterStateChanges 字段。"
+                    ),
+                },
+            ]
+            retry_resp = self._llm.chat(retry_messages, temperature=0.1)
+            retry_parsed = self._parse_summary_payload(retry_resp.text or "")
+            if retry_parsed is not None:
+                return retry_parsed
+            logger.warning("Chapter summary LLM retry still missing valid summary JSON for title=%s", title)
         except LlmError:
             raise
         except Exception:

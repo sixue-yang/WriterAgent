@@ -235,6 +235,48 @@ def build_context_blocks(
             )
         )
 
+    # ── P1: writing_params (<= 180 tokens, required, B-04 / Q3 / S-01) ────
+    try:
+        wp_payload = workspace.get_writing_params(project_id, chapter_id)
+        eff = wp_payload.get("effectiveParams") or {}
+        pov_mode = str(eff.get("povMode") or "third_limited")
+        pov_char = str(eff.get("povCharacterName") or "").strip()
+        pacing = str(eff.get("platformPacing") or "custom")
+        target_words = int(eff.get("targetWordsPerChapter") or 3000)
+        golden_three = bool(eff.get("goldenThreeChaptersGuard", True))
+        pacing_role = str(eff.get("chapterPacingRole") or "regular")
+        custom_note = str(eff.get("customStyleNote") or "").strip()
+
+        wp_lines = [f"网文参数：目标约{target_words}字｜视角={pov_mode}" + (f"({pov_char})" if pov_char else "") + f"｜节奏={pacing}"]
+        if pov_mode == "third_limited":
+            wp_lines.append("视角铁律：①禁切非POV角色不可见场景 ②禁直写非POV角色未言明心理 ③意图仅靠动作表情语气外化")
+        if pacing == "qidian_deep":
+            wp_lines.append("起点锚点：逻辑自洽与草蛇灰线优先，重世界观细节与伏笔铺陈，禁廉价装逼打脸")
+        elif pacing == "fanqie_fast":
+            wp_lines.append("番茄锚点：开局300字亮冲突，每800字有小爽点或反转，短段高对白，章尾强钩子")
+        elif pacing == "jjwxc_emotion":
+            wp_lines.append("晋江锚点：重情感拉扯、微表情与潜台词张力，情绪递进自然")
+        if golden_three and (target_order is None or target_order <= 3):
+            wp_lines.append("黄金三章：强冲突开篇、人设亮明、章尾必留强追读钩子")
+        if pacing_role != "regular":
+            wp_lines.append(f"本章定位：{pacing_role}")
+        if custom_note:
+            wp_lines.append(f"备注：{custom_note[:60]}")
+
+        wp_text = _truncate_to_tokens("\n".join(wp_lines), 180)
+        blocks.append(
+            ContextBlock(
+                id="writing_params",
+                group="params",
+                priority=1,
+                required=True,
+                text=wp_text,
+                est_tokens=_est_tokens(wp_text),
+            )
+        )
+    except Exception:
+        pass
+
     # ── P1: chapter_outline (required when present, IDOR-safe) ─────────────
     outline: dict[str, Any] | None = None
     effective_scene_query = (scene_query or "").strip()
@@ -778,9 +820,9 @@ def build_context_blocks(
     # Optional phase execution reference (low priority P5 so it never crowds out P0-P4)
     if current_phase:
         try:
-            phase_ref = load_phase_refs(current_phase, max_chars=450)
+            phase_ref = load_phase_refs(current_phase, max_chars=600)
             if phase_ref:
-                pr_text = _truncate_to_tokens(phase_ref, 300)
+                pr_text = _truncate_to_tokens(phase_ref, 450)
                 blocks.append(
                     ContextBlock(
                         id="phase_execution",

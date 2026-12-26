@@ -6,29 +6,109 @@ import sqlite3
 import threading
 import uuid
 from collections import Counter, defaultdict
+from collections.abc import Iterable
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from ..schemas import MaterialHit, MaterialLibraryResponse, MaterialSearchRequest, MaterialSearchResponse
+from ..schemas import (
+    DomainError,
+    MaterialHit,
+    MaterialLibraryResponse,
+    MaterialSearchRequest,
+    MaterialSearchResponse,
+)
 from .sqlite_utils import ThreadLocalSQLiteMixin
 
 
+# ─── v1.3 6 大标准文笔分类 ↔ 存量 16 细分类型完整双向映射（RFC §3.2 B-02） ───
+
+STANDARD_MATERIAL_CATEGORIES: tuple[str, ...] = (
+    "环境渲染",
+    "动作打斗",
+    "神态心理",
+    "对话潜台词",
+    "情绪张力与反转",
+    "金句比喻",
+)
+
+STANDARD_TO_LEGACY_CATEGORIES: dict[str, tuple[str, ...]] = {
+    "环境渲染": ("环境描写", "环境烘托", "感官描写"),
+    "动作打斗": ("动作描写", "状态描写"),
+    "神态心理": ("心理描写", "人物描写", "情感表达"),
+    "对话潜台词": ("对话标签", "对话技巧"),
+    "情绪张力与反转": ("转折铺垫", "高潮描写", "开篇引入", "结尾收束"),
+    "金句比喻": ("修辞技巧", "侧面烘托"),
+}
+
+LEGACY_TO_STANDARD_CATEGORY: dict[str, str] = {
+    legacy: standard
+    for standard, legacy_list in STANDARD_TO_LEGACY_CATEGORIES.items()
+    for legacy in legacy_list
+}
+
+VALID_MATERIAL_CATEGORIES: frozenset[str] = frozenset(
+    set(STANDARD_MATERIAL_CATEGORIES) | set(LEGACY_TO_STANDARD_CATEGORY.keys())
+)
+
+
+class MaterialInvalidCategoryError(DomainError):
+    """Raised when a submitted material category is not in the 6 standard or 16 legacy allowlist."""
+
+    status_code: int = 400
+    code: str = "MATERIAL_INVALID_CATEGORY"
+
+    def __init__(self, detail: str = "素材分类无效，请从六大标准文笔分类中选择。") -> None:
+        super().__init__(detail)
+
+
+def expand_material_categories(categories: Iterable[str]) -> set[str]:
+    """Expand categories bidirectionally across v1.3 6-class and legacy 16-class taxonomy (0 missed recall)."""
+    expanded: set[str] = set()
+    for raw in categories or []:
+        cat = str(raw or "").strip()
+        if not cat:
+            continue
+        expanded.add(cat)
+        if cat in STANDARD_TO_LEGACY_CATEGORIES:
+            expanded.update(STANDARD_TO_LEGACY_CATEGORIES[cat])
+        elif cat in LEGACY_TO_STANDARD_CATEGORY:
+            std = LEGACY_TO_STANDARD_CATEGORY[cat]
+            expanded.add(std)
+            expanded.update(STANDARD_TO_LEGACY_CATEGORIES[std])
+    return expanded
+
+
+def validate_material_category(category: str) -> str:
+    """Validate category against 6 standard + 16 legacy allowlist (raises MaterialInvalidCategoryError)."""
+    cat = str(category or "").strip()
+    if cat in VALID_MATERIAL_CATEGORIES:
+        return cat
+    raise MaterialInvalidCategoryError()
+
+
 PROBLEM_TO_CATEGORIES: dict[str, list[str]] = {
-    "AI味重": ["动作描写", "心理描写", "人物描写", "修辞技巧"],
-    "情绪直白": ["情感表达", "心理描写", "人物描写"],
-    "动作单薄": ["动作描写", "状态描写", "人物描写"],
-    "对话干": ["对话标签", "对话技巧", "人物描写"],
-    "节奏平": ["转折铺垫", "高潮描写", "结尾收束"],
-    "转折生硬": ["转折铺垫", "环境烘托", "心理描写"],
-    "场景空": ["环境描写", "环境烘托", "感官描写"],
-    "爽点不足": ["高潮描写", "侧面烘托", "心理描写"],
-    "开头平": ["开篇引入", "环境烘托", "转折铺垫"],
-    "结尾弱": ["结尾收束", "转折铺垫", "心理描写"],
-    "信息解释生硬": ["对话技巧", "心理描写", "转折铺垫"],
+    "AI味重": ["动作描写", "心理描写", "人物描写", "修辞技巧", "动作打斗", "神态心理", "金句比喻"],
+    "情绪直白": ["情感表达", "心理描写", "人物描写", "神态心理"],
+    "动作单薄": ["动作描写", "状态描写", "人物描写", "动作打斗"],
+    "对话干": ["对话标签", "对话技巧", "人物描写", "对话潜台词"],
+    "节奏平": ["转折铺垫", "高潮描写", "结尾收束", "情绪张力与反转"],
+    "转折生硬": ["转折铺垫", "环境烘托", "心理描写", "情绪张力与反转"],
+    "场景空": ["环境描写", "环境烘托", "感官描写", "环境渲染"],
+    "爽点不足": ["高潮描写", "侧面烘托", "心理描写", "情绪张力与反转", "金句比喻"],
+    "开头平": ["开篇引入", "环境烘托", "转折铺垫", "情绪张力与反转", "环境渲染"],
+    "结尾弱": ["结尾收束", "转折铺垫", "心理描写", "情绪张力与反转"],
+    "信息解释生硬": ["对话技巧", "心理描写", "转折铺垫", "对话潜台词"],
 }
 
 CATEGORY_HINTS: dict[str, str] = {
+    "环境渲染": "用光线、声音、气味、温度与物件锚点侧面烘托气氛，避免空泛氛围形容词。",
+    "动作打斗": "用短促动词与连续身体反应替代抽象说明，拉升画面感与节奏速度。",
+    "神态心理": "用微表情、停顿、呼吸与反问外化内心波动，杜绝直白情绪标签。",
+    "对话潜台词": "给对白配上动作停顿、话锋试探与言外之意，避免百科式问答。",
+    "情绪张力与反转": "先压低预期或制造信息差，再以反差结果与余波放大爽点或悬念。",
+    "金句比喻": "用具体原创意象与精准对比提升辨识度，拒绝陈旧套话比喻。",
+    "感官描写": "调动听觉、触觉、嗅觉与温度细节，让场景落地可感。",
     "动作描写": "用短促动作替代抽象说明，让人物反应更有画面。",
     "心理描写": "用推理、迟疑、反问或微表情承载心理变化。",
     "人物描写": "用神态、姿态和旁观者反应凸显人物状态。",
@@ -46,6 +126,15 @@ CATEGORY_HINTS: dict[str, str] = {
 }
 
 TOKEN_PATTERN = re.compile(r"[\u4e00-\u9fffA-Za-z0-9]+")
+
+
+def normalize_avoid_ai_words(value: Any) -> str:
+    """Normalize LLM/JSON avoidAiWords (str or list/tuple) into clean '、'-joined text."""
+    if value is None:
+        return ""
+    if isinstance(value, (list, tuple)):
+        return "、".join(s for item in value if (s := str(item or "").strip()))
+    return str(value).strip()
 
 
 def _normalize_text(text: str) -> str:
@@ -158,6 +247,36 @@ class MaterialLibraryService(ThreadLocalSQLiteMixin):
                     CREATE INDEX IF NOT EXISTS idx_pml_library ON project_material_libraries(library_id);
                     """
                 )
+        self._migrate_v2()
+
+    def _migrate_v2(self) -> None:
+        """v1.3 幂等迁移（RFC §2.2）：扩列 source_mode / source_work / source_type / pain_points / is_starred。"""
+        def _has_column(table: str, column: str) -> bool:
+            cols = self.conn.execute(f"PRAGMA table_info({table})").fetchall()
+            return any(c["name"] == column for c in cols)
+
+        with self._lock:
+            with self.conn:
+                if not _has_column("material_libraries", "source_mode"):
+                    self.conn.execute(
+                        "ALTER TABLE material_libraries ADD COLUMN source_mode TEXT NOT NULL DEFAULT 'import'"
+                    )
+                if not _has_column("material_libraries", "source_work"):
+                    self.conn.execute(
+                        "ALTER TABLE material_libraries ADD COLUMN source_work TEXT NOT NULL DEFAULT ''"
+                    )
+                if not _has_column("materials", "source_type"):
+                    self.conn.execute(
+                        "ALTER TABLE materials ADD COLUMN source_type TEXT NOT NULL DEFAULT 'import'"
+                    )
+                if not _has_column("materials", "pain_points"):
+                    self.conn.execute(
+                        "ALTER TABLE materials ADD COLUMN pain_points TEXT NOT NULL DEFAULT '[]'"
+                    )
+                if not _has_column("materials", "is_starred"):
+                    self.conn.execute(
+                        "ALTER TABLE materials ADD COLUMN is_starred INTEGER NOT NULL DEFAULT 0"
+                    )
 
     def import_file_path(self, file_path: str, project_id: str = "demo-project") -> MaterialLibraryResponse:
         path = Path(file_path)
@@ -231,7 +350,7 @@ class MaterialLibraryService(ThreadLocalSQLiteMixin):
                                 category,
                                 str(item.get("subcategory") or ""),
                                 str(item.get("usage") or ""),
-                                str(item.get("avoidAIWords") or ""),
+                                normalize_avoid_ai_words(item.get("avoidAIWords") or item.get("avoidAiWords") or item.get("avoid_ai_words")),
                                 json.dumps(examples, ensure_ascii=False),
                                 normalized,
                                 _quality_score(item, duplicate_count),
@@ -269,28 +388,22 @@ class MaterialLibraryService(ThreadLocalSQLiteMixin):
         row = self.conn.execute("SELECT * FROM material_libraries WHERE id = ?", (library_id,)).fetchone()
         if row is None:
             raise KeyError(f"素材库不存在: {library_id}")
-        return MaterialLibraryResponse(
-            id=row["id"],
-            name=row["name"],
-            description=row["description"],
-            itemCount=row["item_count"],
-            typeCounts=json.loads(row["type_counts"]),
-            categoryCounts=json.loads(row["category_counts"]),
-        )
+        return self._row_to_library(row)
 
     def list_libraries(self) -> list[MaterialLibraryResponse]:
         rows = self.conn.execute("SELECT * FROM material_libraries ORDER BY created_at DESC").fetchall()
-        return [
-            MaterialLibraryResponse(
-                id=row["id"],
-                name=row["name"],
-                description=row["description"],
-                itemCount=row["item_count"],
-                typeCounts=json.loads(row["type_counts"]),
-                categoryCounts=json.loads(row["category_counts"]),
-            )
-            for row in rows
-        ]
+        return [self._row_to_library(row) for row in rows]
+
+    def get_library_names(self, library_ids: Iterable[str]) -> dict[str, str]:
+        ids = [str(lid).strip() for lid in (library_ids or []) if str(lid).strip()]
+        if not ids:
+            return {}
+        placeholders = ",".join("?" for _ in ids)
+        rows = self.conn.execute(
+            f"SELECT id, name FROM material_libraries WHERE id IN ({placeholders})",
+            ids,
+        ).fetchall()
+        return {str(r["id"]): str(r["name"]) for r in rows}
 
     def delete_library(self, library_id: str) -> None:
         """删除素材库及其全部素材。
@@ -331,9 +444,11 @@ class MaterialLibraryService(ThreadLocalSQLiteMixin):
         return self.conn.execute(sql, params).fetchall()
 
     def search(self, request: MaterialSearchRequest) -> MaterialSearchResponse:
-        categories = set(request.need_categories)
+        raw_categories = set(request.need_categories)
         for problem in request.problems:
-            categories.update(PROBLEM_TO_CATEGORIES.get(problem, []))
+            raw_categories.update(PROBLEM_TO_CATEGORIES.get(problem, []))
+        # B-02: 6大标准类 ↔ 存量16细分类型双向展开，保证新旧双库混合召回 0 漏查
+        categories = expand_material_categories(raw_categories)
         need_types = set(request.need_types or ["word", "sentence", "paragraph-template"])
         query_tokens = set(_tokens(" ".join([request.query, " ".join(request.problems), " ".join(categories)])))
 
@@ -368,6 +483,9 @@ class MaterialLibraryService(ThreadLocalSQLiteMixin):
         if row["type"] in need_types:
             score += 10
         score += overlap * 5
+        keys = row.keys()
+        if "is_starred" in keys and int(row["is_starred"] or 0):
+            score += 8
         if row["copy_risk"] == "high":
             score -= 8
         if row["duplicate_count"] > 20:
@@ -377,6 +495,14 @@ class MaterialLibraryService(ThreadLocalSQLiteMixin):
         return score
 
     def _row_to_hit(self, row: sqlite3.Row, score: float) -> MaterialHit:
+        keys = row.keys()
+        pain_points_raw = row["pain_points"] if "pain_points" in keys and row["pain_points"] else "[]"
+        try:
+            pain_points = json.loads(pain_points_raw)
+            if not isinstance(pain_points, list):
+                pain_points = []
+        except Exception:
+            pain_points = []
         return MaterialHit(
             id=row["id"],
             libraryId=row["library_id"],
@@ -388,6 +514,9 @@ class MaterialLibraryService(ThreadLocalSQLiteMixin):
             examples=json.loads(row["examples"]),
             score=round(score, 3),
             copyRisk=row["copy_risk"],
+            sourceType=row["source_type"] if "source_type" in keys and row["source_type"] else "import",
+            painPoints=[str(p) for p in pain_points if str(p).strip()],
+            isStarred=bool(int(row["is_starred"] or 0)) if "is_starred" in keys else False,
         )
 
     def _build_fusion_hints(self, hits: list[MaterialHit], categories: set[str]) -> list[str]:
@@ -567,14 +696,144 @@ class MaterialLibraryService(ThreadLocalSQLiteMixin):
                 return int(cur.rowcount or 0)
 
     def list_material_samples(self, library_id: str, limit: int = 50) -> list[MaterialHit]:
-        """列出指定库的前 N 条素材（用于前端浏览区）。"""
+        """列出指定库的前 N 条素材（用于前端浏览区，星标置顶优先）。"""
         rows = self.conn.execute(
-            "SELECT * FROM materials WHERE library_id = ? ORDER BY quality_score DESC, created_at ASC LIMIT ?",
+            "SELECT * FROM materials WHERE library_id = ? ORDER BY is_starred DESC, quality_score DESC, created_at ASC LIMIT ?",
             (library_id, max(1, min(limit, 200))),
         ).fetchall()
         return [self._row_to_hit(row, float(row["quality_score"])) for row in rows]
 
+    def set_material_starred(self, item_id: str, starred: bool) -> dict[str, Any]:
+        """P1 单条文笔素材星标置顶（检索加权 +8）。素材不存在抛 KeyError。"""
+        with self._lock:
+            row = self.conn.execute("SELECT id FROM materials WHERE id = ?", (item_id,)).fetchone()
+            if row is None:
+                raise KeyError(f"素材条目不存在: {item_id}")
+            with self.conn:
+                self.conn.execute(
+                    "UPDATE materials SET is_starred = ? WHERE id = ?",
+                    (1 if starred else 0, item_id),
+                )
+        return {"id": item_id, "isStarred": bool(starred)}
+
+    def create_extracted_library(
+        self,
+        *,
+        name: str,
+        items: list[dict[str, Any]],
+        project_id: str | None = None,
+        source_mode: str = "rule_extract",
+        source_work: str = "",
+        description: str = "",
+        link_to_project: bool = True,
+    ) -> MaterialLibraryResponse:
+        """写入原文双提炼产出的结构化文笔素材库（校验 6 大标准类及兼容白名单）。"""
+        validated_items: list[dict[str, Any]] = []
+        for raw in items:
+            text = str(raw.get("text") or "").strip()
+            if not text:
+                continue
+            category = validate_material_category(str(raw.get("category") or ""))
+            validated_items.append({**raw, "text": text, "category": category})
+
+        library_id = f"lib-ext-{uuid.uuid4().hex[:10]}"
+        clean_name = (name or "").strip() or (source_work.strip() or "标杆原文素材库")
+        clean_mode = source_mode if source_mode in ("import", "rule_extract", "llm_extract") else "rule_extract"
+        desc = (description or "").strip() or f"由标杆原文提炼的结构化文笔素材库（{clean_mode}）"
+
+        type_counts: Counter[str] = Counter()
+        category_counts: Counter[str] = Counter()
+        inserted = 0
+        with self._lock:
+            with self.conn:
+                self.conn.execute(
+                    """
+                    INSERT INTO material_libraries (
+                        id, project_id, name, description, source_file_name,
+                        item_count, type_counts, category_counts, source_mode, source_work
+                    ) VALUES (?, ?, ?, ?, ?, 0, '{}', '{}', ?, ?)
+                    """,
+                    (
+                        library_id,
+                        project_id or "",
+                        clean_name,
+                        desc,
+                        source_work.strip(),
+                        clean_mode,
+                        source_work.strip(),
+                    ),
+                )
+                for idx, item in enumerate(validated_items):
+                    text = item["text"]
+                    category = item["category"]
+                    material_type = str(item.get("type") or "sentence").strip() or "sentence"
+                    normalized = _normalize_text(text)
+                    if not normalized:
+                        continue
+                    usage = str(item.get("usage") or "").strip()
+                    avoid_ai = normalize_avoid_ai_words(
+                        item.get("avoidAiWords") if item.get("avoidAiWords") is not None else item.get("avoid_ai_words")
+                    )
+                    pain_points = item.get("painPoints") or item.get("pain_points") or []
+                    if not isinstance(pain_points, list):
+                        pain_points = []
+                    q_score = int(item.get("qualityScore") or item.get("quality_score") or _quality_score(item))
+                    c_risk = str(item.get("copyRisk") or item.get("copy_risk") or _copy_risk(material_type, text))
+                    if c_risk not in ("low", "medium", "high", "unknown"):
+                        c_risk = "medium"
+                    mat_id = f"{library_id}:{material_type}:{idx}"
+                    try:
+                        self.conn.execute(
+                            """
+                            INSERT INTO materials (
+                                id, library_id, external_id, type, text, category, subcategory, usage,
+                                avoid_ai_words, examples, normalized_text, quality_score, copy_risk,
+                                duplicate_count, source_type, pain_points, is_starred
+                            ) VALUES (?, ?, '', ?, ?, ?, '', ?, ?, '[]', ?, ?, ?, 1, ?, ?, 0)
+                            """,
+                            (
+                                mat_id,
+                                library_id,
+                                material_type,
+                                text,
+                                category,
+                                usage,
+                                avoid_ai,
+                                normalized,
+                                max(0, min(100, q_score)),
+                                c_risk,
+                                clean_mode,
+                                json.dumps([str(p) for p in pain_points if str(p).strip()], ensure_ascii=False),
+                            ),
+                        )
+                    except sqlite3.IntegrityError:
+                        continue
+                    inserted += 1
+                    type_counts[material_type] += 1
+                    category_counts[category] += 1
+
+                self.conn.execute(
+                    """
+                    UPDATE material_libraries
+                    SET item_count = ?, type_counts = ?, category_counts = ?
+                    WHERE id = ?
+                    """,
+                    (
+                        inserted,
+                        json.dumps(dict(type_counts), ensure_ascii=False),
+                        json.dumps(dict(category_counts), ensure_ascii=False),
+                        library_id,
+                    ),
+                )
+                if project_id and link_to_project:
+                    self.conn.execute(
+                        "INSERT OR IGNORE INTO project_material_libraries (project_id, library_id, purpose, created_at) VALUES (?, ?, ?, ?)",
+                        (project_id, library_id, "fusion", datetime.now(timezone.utc).isoformat()),
+                    )
+        return self.get_library(library_id)
+
     def _row_to_library(self, row: sqlite3.Row) -> MaterialLibraryResponse:
+        keys = row.keys()
         return MaterialLibraryResponse(
             id=row["id"],
             name=row["name"],
@@ -582,4 +841,6 @@ class MaterialLibraryService(ThreadLocalSQLiteMixin):
             itemCount=row["item_count"],
             typeCounts=json.loads(row["type_counts"]),
             categoryCounts=json.loads(row["category_counts"]),
+            sourceMode=row["source_mode"] if "source_mode" in keys and row["source_mode"] else "import",
+            sourceWork=row["source_work"] if "source_work" in keys and row["source_work"] else "",
         )

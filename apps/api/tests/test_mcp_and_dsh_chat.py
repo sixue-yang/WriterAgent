@@ -254,7 +254,7 @@ def test_fastapi_mcp_http_and_dsh_chat_stub():
         )
         assert tools.status_code == 200
         names = {t["name"] for t in tools.json()["result"]["tools"]}
-        assert len(names) == 29
+        assert len(names) == 33
         assert {
             "create_project",
             "get_project_overview",

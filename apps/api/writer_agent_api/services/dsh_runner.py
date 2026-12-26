@@ -92,12 +92,17 @@ FRIENDLY_TOOL_TITLES: dict[str, str] = {
     "get_style_guide": "读取本书风格锚点与范例",
     "scan_text_deai": "0-Token 风格与 AI 味体检",
     "export_project": "导出书稿或设定集",
+    "get_writing_params": "读取网文创作参数",
+    "update_writing_params": "更新网文创作参数",
+    "review_chapter_as_editor": "执行主编四维审稿",
+    "extract_materials_from_text": "从标杆原文双提炼素材与风格",
     "skill": "按需加载阶段技能",
 }
 
 MUTATING_TOOLS: dict[str, str] = {
     "create_project": "project_meta",
     "update_project_meta": "project_meta",
+    "update_writing_params": "project_meta",
     "upsert_story_spec": "story_asset",
     "upsert_character": "character",
     "upsert_relationship": "relationship",
@@ -110,11 +115,13 @@ MUTATING_TOOLS: dict[str, str] = {
     "save_chapter_revision": "revision",
     "patch_chapter_segment": "revision",
     "sync_chapter_memory": "character_state",
+    "extract_materials_from_text": "material_library",
 }
 
 TOOL_DOMAINS: dict[str, list[str]] = {
     "create_project": ["project"],
     "update_project_meta": ["project"],
+    "update_writing_params": ["project"],
     "upsert_story_spec": ["story_assets"],
     "upsert_character": ["characters"],
     "upsert_relationship": ["relationships"],
@@ -127,6 +134,7 @@ TOOL_DOMAINS: dict[str, list[str]] = {
     "save_chapter_revision": ["revisions"],
     "patch_chapter_segment": ["revisions"],
     "sync_chapter_memory": ["character_states", "foreshadows"],
+    "extract_materials_from_text": ["materials", "styles"],
 }
 
 
@@ -511,6 +519,17 @@ def _summarize_tool_result(
     if "deAiScore" in parsed:
         style_part = f" · 贴合 {parsed['styleMatchScore']}" if parsed.get("styleMatchScore") is not None else ""
         return f"去AI分 {parsed['deAiScore']}{style_part} · 热点段 {len(parsed.get('hotspotParagraphs') or [])}", parsed
+    if "effectiveParams" in parsed and isinstance(parsed["effectiveParams"], dict):
+        ep = parsed["effectiveParams"]
+        return f"参数已同步（目标 {ep.get('targetWordsPerChapter', 3000)} 字 · {ep.get('povMode', '')} · {ep.get('platformPacing', '')}）", parsed
+    if "reviewMode" in parsed:
+        rev_obj = parsed.get("review") if isinstance(parsed.get("review"), dict) else None
+        if rev_obj is not None:
+            return f"主编审稿 {rev_obj.get('overallScore', 0)} 分（{len(rev_obj.get('annotations') or [])} 条批注）", parsed
+        return "已完成 0-Token 快速审稿快览", parsed
+    if "materialLibrary" in parsed or "styleProfile" in parsed:
+        cnt = int(parsed.get("extractedCount") or 0)
+        return f"标杆双提炼完成（入库 {cnt} 条素材）", parsed
     if "guide" in parsed:
         return f"已读取《{parsed['guide']}》", parsed
     if "availableGuides" in parsed and isinstance(parsed["availableGuides"], list):
@@ -664,6 +683,7 @@ class DshRunner:
         workspace: WorkspaceService,
         runtime_root: Path,
         llm_settings: Any | None = None,
+        feature_flags: Any | None = None,
     ) -> None:
         self._ws = workspace
         self._dsh_root = runtime_root.resolve() / "dsh"
@@ -671,6 +691,7 @@ class DshRunner:
         self._provider = os.environ.get("WRITER_DSH_PROVIDER", "deepseek-official")
         self._model = os.environ.get("WRITER_DSH_MODEL", "deepseek-chat")
         self._llm_settings = llm_settings
+        self._feature_flags = feature_flags
         self._turn_locks: dict[tuple[str, str], asyncio.Lock] = {}
         self._turn_locks_guard = threading.Lock()
 
@@ -1049,6 +1070,55 @@ class DshRunner:
         rendered = yaml.safe_dump(docs, allow_unicode=True, sort_keys=False)
         target.write_text(rendered, encoding="utf-8")
 
+    def _format_writing_params_block(self, project_id: str, chapter_id: str | None) -> str:
+        """Format compact P1 writing_params block (<= 180 tokens) aligned with context_blocks.py (M3-2)."""
+        from ..knowledge.context_blocks import _truncate_to_tokens
+
+        try:
+            wp_payload = self._ws.get_writing_params(project_id, chapter_id)
+        except Exception:
+            return ""
+        eff = wp_payload.get("effectiveParams") or {}
+        if not isinstance(eff, dict):
+            return ""
+
+        target_order: int | None = None
+        if chapter_id:
+            try:
+                ch = self._ws.get_chapter(project_id, chapter_id)
+                target_order = getattr(ch, "chapter_order", None)
+            except Exception:
+                target_order = None
+
+        pov_mode = str(eff.get("povMode") or "third_limited")
+        pov_char = str(eff.get("povCharacterName") or "").strip()
+        pacing = str(eff.get("platformPacing") or "custom")
+        target_words = int(eff.get("targetWordsPerChapter") or 3000)
+        golden_three = bool(eff.get("goldenThreeChaptersGuard", True))
+        pacing_role = str(eff.get("chapterPacingRole") or "regular")
+        custom_note = str(eff.get("customStyleNote") or "").strip()
+
+        wp_lines = [
+            f"网文参数：目标约{target_words}字｜视角={pov_mode}"
+            + (f"({pov_char})" if pov_char else "")
+            + f"｜节奏={pacing}"
+        ]
+        if pov_mode == "third_limited":
+            wp_lines.append("视角铁律：①禁切非POV角色不可见场景 ②禁直写非POV角色未言明心理 ③意图仅靠动作表情语气外化")
+        if pacing == "qidian_deep":
+            wp_lines.append("起点锚点：逻辑自洽与草蛇灰线优先，重世界观细节与伏笔铺陈，禁廉价装逼打脸")
+        elif pacing == "fanqie_fast":
+            wp_lines.append("番茄锚点：开局300字亮冲突，每800字有小爽点或反转，短段高对白，章尾强钩子")
+        elif pacing == "jjwxc_emotion":
+            wp_lines.append("晋江锚点：重情感拉扯、微表情与潜台词张力，情绪递进自然")
+        if golden_three and (target_order is None or target_order <= 3):
+            wp_lines.append("黄金三章：强冲突开篇、人设亮明、章尾必留强追读钩子")
+        if pacing_role != "regular":
+            wp_lines.append(f"本章定位：{pacing_role}")
+        if custom_note:
+            wp_lines.append(f"备注：{custom_note[:60]}")
+        return _truncate_to_tokens("\n".join(wp_lines), 180)
+
     def _build_prompt(
         self,
         project_id: str,
@@ -1139,6 +1209,12 @@ class DshRunner:
         selected = (getattr(context, "selected_text", None) or "").strip()
         if selected:
             lines.append(f"- 作者划词选区（{len(selected)} 字）:\n\"\"\"\n{selected[:1200]}\n\"\"\"")
+
+        wp_block = self._format_writing_params_block(project_id, chapter_id)
+        if wp_block:
+            lines.append("")
+            lines.append("[网文创作参数与视角节奏约束（P1 必守）]")
+            lines.append(wp_block)
 
         lines.append("")
         lines.append("[作者本轮指令]")

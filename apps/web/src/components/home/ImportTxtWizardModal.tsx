@@ -389,7 +389,7 @@ export function ImportTxtWizardModal({ open, onClose }: Props) {
 
   return (
     <div
-      className="fixed inset-0 z-[300] flex items-center justify-center bg-ink/35 p-4 backdrop-blur-[2px]"
+      className="fixed inset-0 z-[300] flex items-center justify-center bg-black/40 p-4 backdrop-blur-[2px] dark:bg-black/65"
       role="dialog"
       aria-modal="true"
       aria-labelledby="import-txt-modal-title"
@@ -603,7 +603,7 @@ export function ImportTxtWizardModal({ open, onClose }: Props) {
                         : `取消勾选 ${shortNoticeCount} 条疑似目录、感言或不足 50 字短章`
                     }
                     onClick={() => setItems((prev) => uncheckShortOrNoticeChapters(prev))}
-                    className="whitespace-nowrap rounded-lg border border-accent-border bg-accent-soft px-2.5 py-1 text-[11px] font-medium text-accent transition hover:bg-[#F3DFD3] disabled:cursor-not-allowed disabled:opacity-45"
+                    className="whitespace-nowrap rounded-lg border border-accent-border bg-accent-soft px-2.5 py-1 text-[11px] font-medium text-accent transition hover:bg-accent-soft/80 disabled:cursor-not-allowed disabled:opacity-45"
                   >
                     取消勾选疑似目录/感言短章
                   </button>
@@ -773,7 +773,7 @@ export function ImportTxtWizardModal({ open, onClose }: Props) {
                 重新选文件
               </button>
             ) : (
-              <span className="text-[11px] text-ink-muted">仅在本机 SQLite 事务入库，零云端上传</span>
+              <span className="text-[11px] text-ink-muted">仅在本机安全事务入库，零云端上传</span>
             )}
 
             <div className="flex items-center gap-2">
@@ -791,7 +791,7 @@ export function ImportTxtWizardModal({ open, onClose }: Props) {
                   onClick={() => void handleCommit()}
                   disabled={Boolean(commitDisabledReason)}
                   title={commitDisabledReason ?? `导入 ${includedItems.length} 章并立即进入工作台`}
-                  className="inline-flex items-center gap-1.5 whitespace-nowrap rounded-xl bg-ink px-4 py-1.5 text-xs font-medium text-white transition hover:bg-[#292524] disabled:cursor-not-allowed disabled:opacity-45"
+                  className="inline-flex items-center gap-1.5 whitespace-nowrap rounded-xl bg-btn-primary px-4 py-1.5 text-xs font-medium text-btn-primary-fg transition hover:bg-btn-primary-hover disabled:cursor-not-allowed disabled:opacity-45"
                 >
                   {committing ? <Loader2 size={13} className="animate-spin" /> : <Upload size={13} />}
                   <span>

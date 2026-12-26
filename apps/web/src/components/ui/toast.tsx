@@ -158,7 +158,7 @@ export function ToastProvider({ children }: { children: ReactNode }) {
               key={item.id}
               role="status"
               className={[
-                'pointer-events-auto relative flex items-start gap-2.5 overflow-hidden rounded-xl border border-border bg-card p-3 pl-4 shadow-[0_8px_24px_rgba(28,25,23,0.08)] transition-all duration-200 ease-out',
+                'pointer-events-auto relative flex items-start gap-2.5 overflow-hidden rounded-xl border border-border bg-card p-3 pl-4 shadow-[0_8px_24px_rgba(28,25,23,0.08)] transition-all duration-200 ease-out dark:shadow-[0_12px_28px_rgba(0,0,0,0.45)]',
                 entered ? 'translate-x-0 opacity-100' : 'translate-x-3 opacity-0'
               ].join(' ')}
             >

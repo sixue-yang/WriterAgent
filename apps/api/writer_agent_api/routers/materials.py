@@ -9,8 +9,9 @@ from pathlib import Path
 from fastapi import APIRouter, File, Form, Query, UploadFile
 from fastapi.responses import JSONResponse
 
-from ..deps import material_service, runtime_dir
+from ..deps import material_service, runtime_dir, source_extract_service, workspace_service
 from ..services.export_service import sanitize_export_filename
+from ..services.source_extract_service import SourceTextTooShortError
 from ..schemas import (
     MaterialImportPathRequest,
     MaterialImportTextRequest,
@@ -18,6 +19,11 @@ from ..schemas import (
     MaterialSampleResponse,
     MaterialSearchRequest,
     MaterialSearchResponse,
+    MaterialStarRequest,
+    MaterialStarResponse,
+    SourceExtractCommitRequest,
+    SourceExtractCommitResponse,
+    SourceExtractPreviewResponse,
 )
 
 logger = logging.getLogger(__name__)
@@ -274,9 +280,112 @@ def list_library_samples(
             examples=s.examples,
             score=s.score,
             copyRisk=s.copy_risk,
+            sourceType=s.source_type,
+            painPoints=s.pain_points,
+            isStarred=s.is_starred,
         )
         for s in samples
     ]
+
+
+@router.post(
+    "/extract-from-source/preview",
+    response_model=SourceExtractPreviewResponse,
+    response_model_by_alias=True,
+)
+async def preview_extract_from_source(
+    file: UploadFile | None = File(default=None),
+    textContent: str | None = Form(default=None),
+    text_content: str | None = Form(default=None),
+    mode: str = Form(default="rule"),
+    extractStyle: bool | None = Form(default=None),
+    extract_style: bool = Form(default=True),
+    extractMaterials: bool | None = Form(default=None),
+    extract_materials: bool = Form(default=True),
+    name: str | None = Form(default=None),
+    sourceWork: str | None = Form(default=None),
+    source_work: str | None = Form(default=None),
+    projectId: str | None = Form(default=None),
+    project_id: str | None = Form(default=None),
+) -> SourceExtractPreviewResponse:
+    """M3-1 Step 1：上传 .txt/.md/.docx（流式 ≤10MB）或粘贴样章（≥150 字），双提炼风格包与 6 类文笔素材预览。"""
+    eff_text = textContent if textContent is not None else text_content
+    eff_extract_style = extractStyle if extractStyle is not None else extract_style
+    eff_extract_materials = extractMaterials if extractMaterials is not None else extract_materials
+    eff_source_work = sourceWork if sourceWork is not None else source_work
+    eff_project_id = (projectId if projectId is not None else project_id) or None
+
+    if file is not None and (file.filename or "").strip():
+        try:
+            tmp_path, _size = await save_upload_streaming(
+                file,
+                allowed_exts=(".txt", ".md", ".docx"),
+                invalid_type_detail="仅支持上传 .txt、.md 或 .docx 格式的参考原文。",
+            )
+        except UploadValidationError as exc:
+            if exc.code == "UPLOAD_EMPTY_FILE":
+                raise SourceTextTooShortError() from exc
+            return exc.to_response()  # type: ignore[return-value]
+
+        try:
+            raw_bytes = tmp_path.read_bytes()
+        finally:
+            tmp_path.unlink(missing_ok=True)
+
+        return source_extract_service().preview(
+            file_bytes=raw_bytes,
+            filename=file.filename or "source.txt",
+            mode=mode,
+            extract_style=eff_extract_style,
+            extract_materials=eff_extract_materials,
+            name=name,
+            source_work=eff_source_work,
+            project_id=eff_project_id,
+        )
+
+    return source_extract_service().preview(
+        text_content=eff_text,
+        mode=mode,
+        extract_style=eff_extract_style,
+        extract_materials=eff_extract_materials,
+        name=name,
+        source_work=eff_source_work,
+        project_id=eff_project_id,
+    )
+
+
+@router.post(
+    "/extract-from-source/commit",
+    response_model=SourceExtractCommitResponse,
+    response_model_by_alias=True,
+)
+def commit_extract_from_source(
+    request: SourceExtractCommitRequest,
+) -> SourceExtractCommitResponse:
+    """M3-1 Step 2：确认筛选结果入库风格包与素材库，可选自动绑定并激活至当前书稿。"""
+    if request.project_id:
+        try:
+            workspace_service().ensure_project(request.project_id)
+        except KeyError:
+            return _coded_error(404, "RESOURCE_NOT_FOUND", "目标项目不存在或无权访问。")  # type: ignore[return-value]
+    return source_extract_service().commit(request)
+
+
+@router.patch(
+    "/items/{item_id}/star",
+    response_model=MaterialStarResponse,
+    response_model_by_alias=True,
+)
+def toggle_material_item_star(
+    item_id: str,
+    request: MaterialStarRequest,
+) -> MaterialStarResponse:
+    """P1 单条文笔素材星标置顶（检索加权 +8）。"""
+    try:
+        res = material_service().set_material_starred(item_id, request.starred)
+    except KeyError as exc:
+        return _coded_error(404, "RESOURCE_NOT_FOUND", str(exc))  # type: ignore[return-value]
+    return MaterialStarResponse.model_validate(res)
 
 
 @router.post("/search", response_model=MaterialSearchResponse, response_model_by_alias=True)

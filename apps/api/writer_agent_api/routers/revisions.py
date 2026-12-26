@@ -7,7 +7,7 @@ import logging
 from fastapi import APIRouter, Body, Query
 from fastapi.responses import JSONResponse
 
-from ..deps import diff_service, memory_sync_service, workspace_service
+from ..deps import diff_service, memory_sync_service, workflow_service, workspace_service
 from ..schemas import (
     PatchChapterSegmentRequest,
     PatchChapterSegmentResponse,
@@ -16,6 +16,8 @@ from ..schemas import (
     RevisionDiffResponse,
     RevisionListPageResponse,
     RevisionRollbackRequest,
+    RewritePlagiarismRequest,
+    RewritePlagiarismResponse,
 )
 
 logger = logging.getLogger(__name__)
@@ -100,12 +102,39 @@ def list_revisions_page(
     response_model_by_alias=True,
 )
 def get_revision_diff(project_id: str, revision_id: str) -> RevisionDiffResponse:
-    """获取指定修订稿的段落级结构化红绿 Diff、冲突检测与字数突降标记。"""
+    """获取指定修订稿的段落级结构化红绿 Diff、冲突检测、溯源卡与每 Hunk 防洗稿分级。"""
     try:
         return diff_service().get_revision_diff(project_id, revision_id)
     except KeyError:
         logger.warning(
             "security_guard_triggered guard=idor http_status=404 route=revision_diff project_id=%s",
+            project_id,
+        )
+        return _not_found()  # type: ignore[return-value]
+
+
+@router.post(
+    "/projects/{project_id}/revisions/{revision_id}/rewrite-plagiarism",
+    response_model=RewritePlagiarismResponse,
+    response_model_by_alias=True,
+)
+def rewrite_revision_plagiarism(
+    project_id: str,
+    revision_id: str,
+    request: RewritePlagiarismRequest = Body(default_factory=RewritePlagiarismRequest),
+) -> RewritePlagiarismResponse:
+    """B-01 / G-06：针对 pending 修订稿的高危重合（或指定）Hunk 执行一键避重重写并复检。"""
+    try:
+        rev, diff = workflow_service().rewrite_plagiarism_hunks(
+            project_id,
+            revision_id,
+            hunk_ids=request.hunk_ids,
+            diff_service=diff_service(),
+        )
+        return RewritePlagiarismResponse(revision=rev, diff=diff)
+    except KeyError:
+        logger.warning(
+            "security_guard_triggered guard=idor http_status=404 route=rewrite_plagiarism project_id=%s",
             project_id,
         )
         return _not_found()  # type: ignore[return-value]

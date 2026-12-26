@@ -30,6 +30,7 @@ import { useWorkspaceStore } from '@/stores/workspace-store';
 import { useToast } from '@/components/ui/toast';
 import { useConfirm, useConfirmDanger } from '@/components/ui/confirm-dialog';
 import { Field, inputCls } from './CharacterEditDrawer';
+import { formatChapterDisplayTitle } from '@/components/chapter-tree/ChapterTreeByVolume';
 import type {
   ChapterSummary,
   Foreshadow,
@@ -568,7 +569,7 @@ export function ForeshadowBoard({ projectId, selectedId, onSelect }: Props) {
           <button
             type="button"
             onClick={() => void openCreateDrawer()}
-            className="inline-flex items-center gap-1.5 whitespace-nowrap rounded-xl bg-ink px-3.5 py-1.5 text-xs font-medium text-white transition hover:bg-[#292524]"
+            className="inline-flex items-center gap-1.5 whitespace-nowrap rounded-xl bg-btn-primary px-3.5 py-1.5 text-xs font-medium text-btn-primary-fg transition hover:bg-btn-primary-hover"
           >
             <Plus size={13} />
             新建伏笔
@@ -610,7 +611,7 @@ export function ForeshadowBoard({ projectId, selectedId, onSelect }: Props) {
                   {suspectedResolveCount > 0 ? `（含 ${suspectedResolveCount} 条疑似回收）` : ''}
                 </span>
               </span>
-              <span className="inline-flex items-center gap-1 text-[11px] font-medium text-ink-secondary">
+              <span className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap text-[11px] font-medium text-ink-secondary">
                 {pendingExpanded ? '收起' : '展开'}
                 {pendingExpanded ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
               </span>
@@ -693,7 +694,7 @@ export function ForeshadowBoard({ projectId, selectedId, onSelect }: Props) {
                                 resolveCtrl.disabledReason ??
                                 '确认该伏笔已在本章彻底回收并关闭后续催收'
                               }
-                              className="inline-flex items-center gap-1 whitespace-nowrap rounded-lg bg-ink px-2.5 py-1.5 text-[11px] font-medium text-white transition hover:bg-[#292524] disabled:cursor-not-allowed disabled:opacity-45"
+                              className="inline-flex items-center gap-1 whitespace-nowrap rounded-lg bg-btn-primary px-2.5 py-1.5 text-[11px] font-medium text-btn-primary-fg transition hover:bg-btn-primary-hover disabled:cursor-not-allowed disabled:opacity-45"
                             >
                               {busy && <Loader2 size={11} className="animate-spin" />}
                               确认回收
@@ -706,7 +707,7 @@ export function ForeshadowBoard({ projectId, selectedId, onSelect }: Props) {
                                 resolveCtrl.disabledReason ??
                                 '仅追加推进轨迹并保持伏笔活跃，不关闭长线伏笔'
                               }
-                              className="whitespace-nowrap rounded-lg border border-accent-border bg-accent-soft px-2.5 py-1.5 text-[11px] font-medium text-accent transition hover:bg-[#F3DFD3] disabled:cursor-not-allowed disabled:opacity-45"
+                              className="whitespace-nowrap rounded-lg border border-accent-border bg-accent-soft px-2.5 py-1.5 text-[11px] font-medium text-accent transition hover:bg-accent-soft/80 disabled:cursor-not-allowed disabled:opacity-45"
                             >
                               仅记为阶段推进
                             </button>
@@ -769,7 +770,7 @@ export function ForeshadowBoard({ projectId, selectedId, onSelect }: Props) {
                             type="button"
                             disabled={busy}
                             onClick={() => void handleResolveEvent(ev, 'promote')}
-                            className="whitespace-nowrap rounded-lg border border-accent-border bg-accent-soft px-2.5 py-1 text-[11px] font-medium text-accent transition hover:bg-[#F3DFD3] disabled:cursor-not-allowed disabled:opacity-45"
+                            className="whitespace-nowrap rounded-lg border border-accent-border bg-accent-soft px-2.5 py-1 text-[11px] font-medium text-accent transition hover:bg-accent-soft/80 disabled:cursor-not-allowed disabled:opacity-45"
                           >
                             转为新伏笔台账
                           </button>
@@ -815,7 +816,7 @@ export function ForeshadowBoard({ projectId, selectedId, onSelect }: Props) {
               <button
                 type="button"
                 onClick={() => void openCreateDrawer()}
-                className="mt-4 inline-flex items-center gap-1.5 rounded-xl bg-ink px-4 py-2 text-xs font-medium text-white transition hover:bg-[#292524]"
+                className="mt-4 inline-flex items-center gap-1.5 rounded-xl bg-btn-primary px-4 py-2 text-xs font-medium text-btn-primary-fg transition hover:bg-btn-primary-hover"
               >
                 <Plus size={13} />
                 新建第一条伏笔
@@ -902,7 +903,7 @@ export function ForeshadowBoard({ projectId, selectedId, onSelect }: Props) {
       {/* 伏笔详情编辑抽屉（z-[200]，接入全局 Esc 栈 DRAWER 优先级） */}
       {drawerOpen && (
         <div
-          className="fixed inset-0 z-[200] flex justify-end bg-ink/25 backdrop-blur-[1px]"
+          className="fixed inset-0 z-[200] flex justify-end bg-black/35 backdrop-blur-[1px] dark:bg-black/60"
           role="dialog"
           aria-modal="true"
           aria-labelledby="foreshadow-drawer-title"
@@ -948,8 +949,10 @@ export function ForeshadowBoard({ projectId, selectedId, onSelect }: Props) {
                         : '保存伏笔修改'
                   }
                   className={[
-                    'inline-flex items-center gap-1 rounded-xl px-3 py-1.5 text-xs font-medium text-white transition disabled:cursor-not-allowed disabled:opacity-45',
-                    dirty || !draft.id ? 'bg-accent hover:bg-accent-hover' : 'bg-ink hover:bg-[#292524]'
+                    'inline-flex items-center gap-1 rounded-xl px-3 py-1.5 text-xs font-medium transition disabled:cursor-not-allowed disabled:opacity-45',
+                    dirty || !draft.id
+                      ? 'bg-accent text-white hover:bg-accent-hover'
+                      : 'bg-btn-primary text-btn-primary-fg hover:bg-btn-primary-hover'
                   ].join(' ')}
                 >
                   {saving ? <Loader2 size={12} className="animate-spin" /> : dirty || !draft.id ? <Save size={12} /> : <Check size={12} />}
@@ -1061,7 +1064,7 @@ export function ForeshadowBoard({ projectId, selectedId, onSelect }: Props) {
                     <option value="">暂未指定</option>
                     {chapters.map((ch) => (
                       <option key={ch.id} value={ch.id}>
-                        第{ch.chapterOrder}章 {ch.title}
+                        第{ch.chapterOrder}章 {formatChapterDisplayTitle(ch.title)}
                       </option>
                     ))}
                   </select>
@@ -1075,7 +1078,7 @@ export function ForeshadowBoard({ projectId, selectedId, onSelect }: Props) {
                     <option value="">暂未指定</option>
                     {chapters.map((ch) => (
                       <option key={ch.id} value={ch.id}>
-                        第{ch.chapterOrder}章 {ch.title}
+                        第{ch.chapterOrder}章 {formatChapterDisplayTitle(ch.title)}
                       </option>
                     ))}
                   </select>
@@ -1089,7 +1092,7 @@ export function ForeshadowBoard({ projectId, selectedId, onSelect }: Props) {
                     <option value="">尚未回收</option>
                     {chapters.map((ch) => (
                       <option key={ch.id} value={ch.id}>
-                        第{ch.chapterOrder}章 {ch.title}
+                        第{ch.chapterOrder}章 {formatChapterDisplayTitle(ch.title)}
                       </option>
                     ))}
                   </select>
@@ -1142,7 +1145,7 @@ export function ForeshadowBoard({ projectId, selectedId, onSelect }: Props) {
                                   type="button"
                                   disabled={busy}
                                   onClick={() => void handleResolveEvent(ev, 'confirm_resolve', draft.id!)}
-                                  className="rounded-lg bg-ink px-2.5 py-1 text-[11px] font-medium text-white transition hover:bg-[#292524] disabled:opacity-45"
+                                  className="rounded-lg bg-btn-primary px-2.5 py-1 text-[11px] font-medium text-btn-primary-fg transition hover:bg-btn-primary-hover disabled:opacity-45"
                                 >
                                   确认回收
                                 </button>
@@ -1150,7 +1153,7 @@ export function ForeshadowBoard({ projectId, selectedId, onSelect }: Props) {
                                   type="button"
                                   disabled={busy}
                                   onClick={() => void handleResolveEvent(ev, 'mark_advancing', draft.id!)}
-                                  className="rounded-lg border border-accent-border bg-accent-soft px-2.5 py-1 text-[11px] font-medium text-accent transition hover:bg-[#F3DFD3] disabled:opacity-45"
+                                  className="rounded-lg border border-accent-border bg-accent-soft px-2.5 py-1 text-[11px] font-medium text-accent transition hover:bg-accent-soft/80 disabled:opacity-45"
                                 >
                                   仅记为阶段推进
                                 </button>

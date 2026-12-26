@@ -2,10 +2,12 @@ import { create } from 'zustand';
 import {
   fetchChatMessages,
   getChapterDetail,
+  getFeatureFlags,
   getProjects,
   getReadableErrorMessage,
   getWorkspace,
   listConversations,
+  updateFeatureFlags,
   updateWorkspaceContext
 } from '@/lib/api/writer-agent-api';
 import type {
@@ -13,11 +15,29 @@ import type {
   AssetSelection,
   ChapterSummary,
   ConversationSummary,
+  FeatureFlags,
+  FeatureFlagsUpdatePayload,
   MaterialLibrarySummary,
+  NarrowDrawerState,
+  PolishIntensity,
+  SettingsFocusSection,
   WorkbenchTab,
   WorkspaceContext,
   WorkspaceSnapshot
 } from '@/types/workspace';
+
+export const POLISH_INTENSITY_STORAGE_KEY = 'writeragent.polishIntensity';
+
+function readStoredPolishIntensity(): PolishIntensity {
+  if (typeof window === 'undefined') return 'medium';
+  try {
+    const raw = window.localStorage.getItem(POLISH_INTENSITY_STORAGE_KEY);
+    if (raw === 'light' || raw === 'medium' || raw === 'deep') return raw;
+  } catch {
+    // 忽略存储读取异常
+  }
+  return 'medium';
+}
 
 export type StudioLayout = 'split' | 'chat' | 'canvas';
 
@@ -71,6 +91,8 @@ type WorkspaceStore = {
 
   /** v1.2 多会话管理契约（RFC §5.3，供 WT-4 ContextChatPanel 消费） */
   conversations: ConversationSummary[];
+  conversationsProjectId?: string | null;
+  targetProjectId?: string | null;
   refreshConversations: (projectId: string) => Promise<void>;
   switchConversation: (projectId: string, conversationId: string) => Promise<void>;
 
@@ -92,6 +114,19 @@ type WorkspaceStore = {
   clearQueuedPrompt: () => void;
   canvasFocus: (CanvasFocusTarget & { seq: number }) | null;
   navigateCanvas: (target: CanvasFocusTarget) => void;
+
+  /** v1.3 WT-3 / WT-4 共享契约（RFC §5.3）：润色力度、Feature Flags 热同步、窄屏抽屉与设置区定位 */
+  polishIntensity: PolishIntensity;
+  setPolishIntensity: (intensity: PolishIntensity) => void;
+  featureFlags: FeatureFlags | null;
+  featureFlagsLoading: boolean;
+  loadFeatureFlags: (force?: boolean) => Promise<FeatureFlags | null>;
+  saveFeatureFlags: (patch: FeatureFlagsUpdatePayload) => Promise<FeatureFlags>;
+  narrowDrawer: NarrowDrawerState;
+  setNarrowDrawer: (drawer: NarrowDrawerState) => void;
+  settingsFocusSection: SettingsFocusSection | null;
+  navigateToSettingsSection: (section: SettingsFocusSection) => void;
+  clearSettingsFocusSection: () => void;
 
   hydrateWorkspace: (projectId?: string) => Promise<void>;
   applyWorkspace: (workspace: WorkspaceSnapshot) => void;
@@ -193,7 +228,8 @@ const ASSET_DOMAINS = new Set([
   'foreshadows',
   'timeline',
   'lore',
-  'character_states'
+  'character_states',
+  'writing_params'
 ]);
 
 export const useWorkspaceStore = create<WorkspaceStore>((set, get) => {
@@ -210,6 +246,8 @@ export const useWorkspaceStore = create<WorkspaceStore>((set, get) => {
       chapterLoadingId: null,
       chapterLoadError: null,
       conversations: [],
+      conversationsProjectId: null,
+      targetProjectId: projectId || null,
       context: {
         ...state.context,
         projectId,
@@ -444,13 +482,18 @@ export const useWorkspaceStore = create<WorkspaceStore>((set, get) => {
     },
 
     conversations: [],
+    conversationsProjectId: null,
+    targetProjectId: null,
     refreshConversations: async (projectId) => {
       if (!projectId) return;
       const seq = ++conversationsSeq;
       try {
         const list = await listConversations(projectId);
-        if (seq !== conversationsSeq || get().context.projectId !== projectId) return;
-        set({ conversations: list });
+        const st = get();
+        const liveTarget =
+          st.targetProjectId || st.workspace?.project.id || st.context.projectId;
+        if (seq !== conversationsSeq || (liveTarget && liveTarget !== projectId)) return;
+        set({ conversations: list, conversationsProjectId: projectId });
       } catch {
         // 保持旧列表，由调用方按需展示错误
       }
@@ -510,7 +553,67 @@ export const useWorkspaceStore = create<WorkspaceStore>((set, get) => {
       set({ studioLayout });
     },
     autoFollowCanvas: true,
-    setAutoFollowCanvas: (autoFollowCanvas) => set({ autoFollowCanvas }),
+    setAutoFollowCanvas: (autoFollowCanvas) =>
+      set((s) => ({
+        autoFollowCanvas,
+        featureFlags: s.featureFlags
+          ? { ...s.featureFlags, autoFollowCanvas }
+          : s.featureFlags
+      })),
+    polishIntensity: readStoredPolishIntensity(),
+    setPolishIntensity: (polishIntensity) => {
+      if (typeof window !== 'undefined') {
+        try {
+          window.localStorage.setItem(POLISH_INTENSITY_STORAGE_KEY, polishIntensity);
+        } catch {
+          // 忽略浏览器存储异常
+        }
+      }
+      set({ polishIntensity });
+    },
+    featureFlags: null,
+    featureFlagsLoading: false,
+    loadFeatureFlags: async (force = false) => {
+      const current = get();
+      if (!force && current.featureFlags) {
+        return current.featureFlags;
+      }
+      set({ featureFlagsLoading: true });
+      try {
+        const flags = await getFeatureFlags();
+        set({
+          featureFlags: flags,
+          featureFlagsLoading: false,
+          autoFollowCanvas:
+            typeof flags.autoFollowCanvas === 'boolean'
+              ? flags.autoFollowCanvas
+              : get().autoFollowCanvas
+        });
+        return flags;
+      } catch {
+        set({ featureFlagsLoading: false });
+        return get().featureFlags;
+      }
+    },
+    saveFeatureFlags: async (patch) => {
+      const updated = await updateFeatureFlags(patch);
+      set({
+        featureFlags: updated,
+        autoFollowCanvas:
+          typeof updated.autoFollowCanvas === 'boolean'
+            ? updated.autoFollowCanvas
+            : get().autoFollowCanvas
+      });
+      return updated;
+    },
+    narrowDrawer: 'none',
+    setNarrowDrawer: (narrowDrawer) => set({ narrowDrawer }),
+    settingsFocusSection: null,
+    navigateToSettingsSection: (section) => {
+      set({ settingsFocusSection: section });
+      get().navigateCanvas({ panel: 'settings' });
+    },
+    clearSettingsFocusSection: () => set({ settingsFocusSection: null }),
     queuedPrompt: null,
     sendPromptToAgent: (text, autoSend = true) => {
       const trimmed = text.trim();
@@ -562,12 +665,17 @@ export const useWorkspaceStore = create<WorkspaceStore>((set, get) => {
 
     hydrateWorkspace: async (projectId = get().context.projectId) => {
       const seq = ++hydrateSeq;
-      set({ isWorkspaceLoading: true, workspaceError: undefined });
+      set({
+        isWorkspaceLoading: true,
+        workspaceError: undefined,
+        targetProjectId: projectId || null
+      });
       if (!projectId) {
         try {
           const projects = await getProjects();
           if (seq !== hydrateSeq) return;
           if (projects.length > 0) {
+            set({ targetProjectId: projects[0].id });
             const workspace = await getWorkspace(projects[0].id);
             if (seq !== hydrateSeq) return;
             get().applyWorkspace(workspace);
@@ -600,6 +708,7 @@ export const useWorkspaceStore = create<WorkspaceStore>((set, get) => {
           const fallbackProjectId =
             projects.find((project) => project.id !== projectId)?.id ?? projects[0]?.id;
           if (fallbackProjectId) {
+            set({ targetProjectId: fallbackProjectId });
             const workspace = await getWorkspace(fallbackProjectId);
             if (seq !== hydrateSeq) return;
             get().applyWorkspace(workspace);
@@ -662,6 +771,11 @@ export const useWorkspaceStore = create<WorkspaceStore>((set, get) => {
               ...(preferredChapterId ? { chapterId: preferredChapterId } : {})
             };
         const syncedActiveChapter = resolveActiveChapter(workspace, mergedContext.chapterId, baseCache);
+        const nextConversations = Array.isArray(workspace.conversations)
+          ? workspace.conversations
+          : sameProject || s.conversationsProjectId === workspace.project.id
+            ? s.conversations
+            : [];
         return {
           workspace: {
             ...workspace,
@@ -669,10 +783,12 @@ export const useWorkspaceStore = create<WorkspaceStore>((set, get) => {
             context: mergedContext
           },
           context: mergedContext,
+          targetProjectId: workspace.project.id,
           chapterContentCache: baseCache,
           chapterLoadError: sameProject ? s.chapterLoadError : null,
           chapterLoadingId: sameProject ? s.chapterLoadingId : null,
-          conversations: sameProject ? s.conversations : [],
+          conversations: nextConversations,
+          conversationsProjectId: workspace.project.id,
           materialLibraries: workspace.materialLibraries.map((library) =>
             toMaterialSummary(library, workspace.project.id)
           ),

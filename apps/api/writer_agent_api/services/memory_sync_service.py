@@ -19,7 +19,7 @@ import threading
 import time
 from contextlib import contextmanager
 from dataclasses import dataclass
-from typing import Literal
+from typing import Any, Literal
 
 from ..knowledge.store import apply_character_state_changes
 from ..llm import BaseLLMClient, LlmNotConfiguredError
@@ -76,11 +76,13 @@ class MemorySyncService:
         llm: BaseLLMClient | None = None,
         *,
         debounce_sec: float | None = None,
+        feature_flags: Any = None,
     ) -> None:
         self._ws = workspace
         self._summarizer = summarizer
         self._llm = llm
         self._explicit_debounce = debounce_sec
+        self._feature_flags = feature_flags
         self._guard = threading.RLock()
         self._loop: asyncio.AbstractEventLoop | None = None
         self._records: dict[tuple[str, str], MemorySyncRecord] = {}
@@ -158,6 +160,9 @@ class MemorySyncService:
             if project_id in self._suppressed_projects:
                 return self.get_status(project_id, chapter_id)
         if not (content or "").strip():
+            return self.get_status(project_id, chapter_id)
+
+        if self._feature_flags is not None and not self._feature_flags.is_enabled("autoMemorySync"):
             return self.get_status(project_id, chapter_id)
 
         debounce_sec = self._debounce_window()

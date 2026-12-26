@@ -16,6 +16,9 @@ import {
   RefreshCw,
   RotateCcw,
   Rows3,
+  ShieldAlert,
+  ShieldCheck,
+  Sparkles,
   X
 } from 'lucide-react';
 import {
@@ -25,16 +28,20 @@ import {
   getRevisionDiff,
   isApiError,
   rejectRevision,
+  rewriteRevisionPlagiarism,
   rollbackRevision
 } from '@/lib/api/writer-agent-api';
 import { ESCAPE_PRIORITY, useModalEscape } from '@/lib/modal-escape-stack';
+import { useWorkspaceStore } from '@/stores/workspace-store';
 import { useConfirm, useConfirmDanger } from '@/components/ui/confirm-dialog';
 import { useToast } from '@/components/ui/toast';
 import type {
   ChapterSummary,
   DiffWordToken,
+  PolishIntensity,
   RevisionDiffHunk,
   RevisionDiffResponse,
+  RevisionProvenance,
   RevisionRecordSummary,
   RevisionStatus
 } from '@/types/workspace';
@@ -500,9 +507,243 @@ export function resolveRevisionConflictDialog(branch: 'apply' | 'rollback'): {
 
 export function formatSourceEngineLabel(engine?: string): string {
   if (engine === 'dsh') return 'AI 搭档精修';
-  if (engine === 'fusion') return '素材融合';
+  if (engine === 'fusion') return '双引擎融合';
+  if (engine === 'editor_review') return '主编批注精修';
   if (engine === 'manual') return '手动修订';
   return 'AI 修订';
+}
+
+export function formatPolishIntensityLabel(intensity?: PolishIntensity): string {
+  if (intensity === 'light') return '轻度去 AI 味';
+  if (intensity === 'deep') return '深度贴风格';
+  return '中度增文笔';
+}
+
+/** M3-1 B-01：判定单个 Diff Hunk 是否命中防洗稿高危重合。 */
+export function isHighRiskPlagiarismHunk(hunk: RevisionDiffHunk): boolean {
+  return hunk.plagiarismLevel === 'high';
+}
+
+/**
+ * M3-1 B-01：初始化候选修订 Hunk 勾选集合——
+ * 凡 `plagiarismLevel === 'high'` 的高危 Hunk 必须默认取消勾选（未采纳），严禁静默勾选放行。
+ */
+export function computeInitialAcceptedHunkIds(
+  hunks: ReadonlyArray<RevisionDiffHunk>
+): Set<string> {
+  const accepted = new Set<string>();
+  for (const hunk of hunks) {
+    if (isHighRiskPlagiarismHunk(hunk)) continue;
+    if (hunk.defaultAccepted === false) continue;
+    accepted.add(hunk.id);
+  }
+  return accepted;
+}
+
+/**
+ * M3-1 B-01：点击【全部采纳】时自动跳过所有未经作者显式二次确认的高危重合 Hunk。
+ */
+export function selectSafeAcceptAllHunkIds(
+  hunks: ReadonlyArray<RevisionDiffHunk>,
+  explicitlyConfirmedHighRiskIds?: ReadonlySet<string>
+): { acceptedIds: Set<string>; skippedHighRiskCount: number } {
+  const acceptedIds = new Set<string>();
+  let skippedHighRiskCount = 0;
+  for (const hunk of hunks) {
+    if (isHighRiskPlagiarismHunk(hunk) && !explicitlyConfirmedHighRiskIds?.has(hunk.id)) {
+      skippedHighRiskCount += 1;
+      continue;
+    }
+    acceptedIds.add(hunk.id);
+  }
+  return { acceptedIds, skippedHighRiskCount };
+}
+
+/**
+ * M3-1 S-02：溯源卡默认折叠策略——
+ * 仅在命中 `medium` / `high` 防洗稿提醒时默认展开；`safe` 态或无洗稿报告时默认折叠为紧凑单行摘要。
+ */
+export function shouldDefaultExpandProvenance(provenance?: RevisionProvenance | null): boolean {
+  const level = provenance?.plagiarismGuard?.level;
+  return level === 'medium' || level === 'high';
+}
+
+/** M3-1 B-01：作者强行勾选高危重合 Hunk 时的危险二次确认弹窗契约（默认焦点强制落【取消】）。 */
+export function resolveHighRiskHunkConfirmDialog(): {
+  title: string;
+  body: string;
+  cancelLabel: string;
+  confirmLabel: string;
+  danger: true;
+} {
+  return {
+    title: '确认采纳存在高危重合的段落？',
+    body: '该段与参考原文存在高危连续重合，建议先使用「一键避重重写」。确认仍要采纳写入正文？',
+    cancelLabel: '取消',
+    confirmLabel: '仍要采纳',
+    danger: true
+  };
+}
+
+/**
+ * 可复用的「本次借鉴素材与风格依据」溯源卡（UI-16 §3.2 · OPS C-60 · S-02）。
+ * 同时用于 RevisionDiffPanel 顶部与 RevisionsClient 历史卡片。
+ */
+export function RevisionProvenanceCard({
+  provenance,
+  expanded,
+  onToggleExpand,
+  compact = false
+}: {
+  provenance: RevisionProvenance;
+  expanded: boolean;
+  onToggleExpand: () => void;
+  compact?: boolean;
+}) {
+  const beforeScore = provenance.beforeDeAiScore;
+  const afterScore = provenance.afterDeAiScore;
+  const delta =
+    typeof provenance.scoreDelta === 'number'
+      ? provenance.scoreDelta
+      : typeof beforeScore === 'number' && typeof afterScore === 'number'
+        ? afterScore - beforeScore
+        : null;
+  const guard = provenance.plagiarismGuard;
+  const usedMaterials = provenance.usedMaterials ?? [];
+  const resolvedCliches = provenance.resolvedCliches ?? [];
+  const styleProfile = provenance.styleProfile;
+
+  return (
+    <div className="overflow-hidden rounded-xl border border-border bg-paper">
+      <button
+        type="button"
+        onClick={onToggleExpand}
+        aria-expanded={expanded}
+        className="flex w-full flex-wrap items-center justify-between gap-2 px-3.5 py-2 text-left text-xs transition hover:bg-sunken"
+      >
+        <div className="flex min-w-0 flex-wrap items-center gap-2">
+          <Sparkles size={13} className="shrink-0 text-accent" />
+          <span className="font-semibold text-ink">本次借鉴素材与风格依据</span>
+          {typeof beforeScore === 'number' && typeof afterScore === 'number' && (
+            <span className="whitespace-nowrap rounded-full border border-success-border bg-success-soft px-2 py-0.5 text-[11px] font-medium tabular-nums text-success">
+              AI 味净度 {beforeScore} → {afterScore}
+              {delta !== null ? `（${delta >= 0 ? '+' : ''}${delta}）` : ''}
+            </span>
+          )}
+          {!expanded && usedMaterials.length > 0 && (
+            <span className="whitespace-nowrap text-[11px] text-ink-muted">
+              · 借鉴 {usedMaterials.length} 条素材
+            </span>
+          )}
+          {guard?.autoRewritten && guard.level === 'safe' && (
+            <span className="inline-flex items-center gap-1 whitespace-nowrap rounded-full border border-success-border bg-success-soft px-2 py-0.5 text-[11px] font-medium text-success">
+              <ShieldCheck size={11} />
+              已自动避开参考原文重合句
+            </span>
+          )}
+        </div>
+        <span className="inline-flex shrink-0 items-center gap-0.5 whitespace-nowrap text-[11px] font-medium text-accent">
+          {expanded ? '收起' : '展开'}
+          {expanded ? <ChevronUp size={12} /> : <ChevronDown size={12} />}
+        </span>
+      </button>
+
+      {expanded && (
+        <div
+          className={[
+            'max-h-[32vh] space-y-2 overflow-y-auto border-t border-border bg-card/70 px-3.5 py-2.5 text-xs leading-5',
+            compact ? 'text-[11.5px]' : ''
+          ].join(' ')}
+        >
+          <div className="flex flex-wrap items-center gap-1.5 text-ink-secondary">
+            <span className="font-medium text-ink">生效风格包：</span>
+            {styleProfile ? (
+              <>
+                <span className="font-medium text-accent">{styleProfile.name}</span>
+                {(styleProfile.keyRules?.length ?? 0) > 0 && (
+                  <span className="text-ink-muted">
+                    （{(styleProfile.keyRules ?? []).slice(0, 3).join(' · ')}）
+                  </span>
+                )}
+              </>
+            ) : (
+              <span className="text-ink-muted">
+                暂未绑定风格包，绑定后可进一步贴合目标文风
+              </span>
+            )}
+          </div>
+
+          {resolvedCliches.length > 0 && (
+            <div className="flex flex-wrap items-center gap-1.5">
+              <span className="font-medium text-ink">消除 AI 腔：</span>
+              {resolvedCliches.slice(0, 6).map((item, idx) => (
+                <span
+                  key={`${item}-${idx}`}
+                  className="rounded-full border border-border bg-paper px-2 py-0.5 text-[11px] text-ink-secondary"
+                >
+                  {item}
+                </span>
+              ))}
+            </div>
+          )}
+
+          <div>
+            <div className="font-medium text-ink">
+              借鉴技法（{usedMaterials.length} 条）
+            </div>
+            {usedMaterials.length > 0 ? (
+              <ul className="mt-1 space-y-1">
+                {usedMaterials.slice(0, compact ? 3 : 6).map((mat) => (
+                  <li
+                    key={mat.id}
+                    className="rounded-lg border border-border bg-paper px-2.5 py-1.5 text-[11.5px] leading-5 text-ink-secondary"
+                  >
+                    <span className="mr-1.5 rounded bg-accent-soft px-1.5 py-0.5 text-[10.5px] font-medium text-accent">
+                      {mat.category}
+                    </span>
+                    <span className="font-medium text-ink">{mat.usage || mat.libraryName}</span>
+                    {mat.snippetPreview && (
+                      <span className="ml-1.5 text-ink-muted">· “{mat.snippetPreview}”</span>
+                    )}
+                  </li>
+                ))}
+              </ul>
+            ) : (
+              <p className="mt-0.5 text-[11.5px] text-ink-muted">
+                暂未启用文笔素材库，提炼素材后画面感更强
+              </p>
+            )}
+          </div>
+
+          {provenance.missingEngineHint && (
+            <p className="text-[11.5px] text-ink-muted">{provenance.missingEngineHint}</p>
+          )}
+
+          {guard && (
+            <div className="flex flex-wrap items-center gap-1.5 pt-0.5 text-[11.5px]">
+              <span className="font-medium text-ink">防洗稿校验：</span>
+              {guard.disabled || guard.guardDisabled ? (
+                <span className="text-ink-muted">防洗稿护栏已关闭</span>
+              ) : guard.level === 'high' ? (
+                <span className="font-medium text-danger-ink">
+                  高危重合（最长连续 {guard.maxConsecutiveChars} 字，阈值 {guard.thresholdChars} 字）
+                </span>
+              ) : guard.level === 'medium' ? (
+                <span className="font-medium text-warn-ink">
+                  中度相似（最长连续 {guard.maxConsecutiveChars} 字）
+                </span>
+              ) : (
+                <span className="font-medium text-success">
+                  安全（最长重合 {guard.maxConsecutiveChars} 字
+                  {guard.autoRewritten ? ' · 自动避重：已触发 1 次' : ''}）
+                </span>
+              )}
+            </div>
+          )}
+        </div>
+      )}
+    </div>
+  );
 }
 
 export function formatRevisionStatusMeta(status?: RevisionStatus): {
@@ -564,11 +805,12 @@ export type RevisionDiffPanelProps = {
   onApplied?: (result: { revision: RevisionRecordSummary; chapter: ChapterSummary }) => void;
   onRejected?: (revision: RevisionRecordSummary) => void;
   onRolledBack?: (result: { revision: RevisionRecordSummary; chapter: ChapterSummary }) => void;
+  onRewritten?: (result: { revision: RevisionRecordSummary; diff: RevisionDiffResponse }) => void;
   onClose: () => void;
 };
 
 /**
- * 可视化红绿 Diff 审阅面板（UI-08 §2.2 · AC-11/AC-12/AC-13 · B-04 · OPS C-29~C-33/C-55）。
+ * 可视化红绿 Diff 审阅面板（UI-08 §2.2 / UI-16 §3.2 · AC-06/AC-07 · B-01/B-04/S-02 · OPS C-60~C-62）。
  * 编辑器抽屉与独立修订记录页共用此组件。
  */
 export function RevisionDiffPanel({
@@ -583,17 +825,23 @@ export function RevisionDiffPanel({
   onApplied,
   onRejected,
   onRolledBack,
+  onRewritten,
   onClose
 }: RevisionDiffPanelProps) {
   const titleId = useId();
   const { show: showToast } = useToast();
   const confirm = useConfirm();
   const confirmDanger = useConfirmDanger();
+  const requestOpenLlmSettings = useWorkspaceStore((s) => s.requestOpenLlmSettings);
+  const navigateToSettingsSection = useWorkspaceStore((s) => s.navigateToSettingsSection);
 
   const [loading, setLoading] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [diff, setDiff] = useState<RevisionDiffResponse | null>(null);
   const [acceptedIds, setAcceptedIds] = useState<Set<string>>(new Set());
+  const [confirmedHighRiskIds, setConfirmedHighRiskIds] = useState<Set<string>>(new Set());
+  const [provenanceExpanded, setProvenanceExpanded] = useState(false);
+  const [rewritingPlagiarism, setRewritingPlagiarism] = useState(false);
   const [expandedFolds, setExpandedFolds] = useState<Set<string>>(new Set());
   const [activeHunkIndex, setActiveHunkIndex] = useState(0);
   const [viewMode, setViewMode] = useState<'inline' | 'split'>('inline');
@@ -606,10 +854,10 @@ export function RevisionDiffPanel({
   const hunkElementRefs = useRef<Map<string, HTMLDivElement>>(new Map());
   const closeButtonRef = useRef<HTMLButtonElement | null>(null);
 
-  // 接入全局 LIFO Escape 栈（Drawer 优先级 200；提交中禁用关闭但仍拦截防穿透）
+  // 接入全局 LIFO Escape 栈（Drawer 优先级 200；提交/避重重写中禁用关闭但仍拦截防穿透）
   useModalEscape(open, onClose, {
     priority: ESCAPE_PRIORITY.DRAWER,
-    canClose: !submitting
+    canClose: !submitting && !rewritingPlagiarism
   });
 
   // 视口宽度监听：窄屏自动降级行内对比（OPS C-55）
@@ -629,21 +877,29 @@ export function RevisionDiffPanel({
     setLoading(true);
     setLoadError(null);
     setConflictDetected(false);
+    setConfirmedHighRiskIds(new Set());
     setExpandedFolds(new Set());
     setActiveHunkIndex(0);
     try {
       const serverDiff = await getRevisionDiff(projectId, revision.id);
       setDiff(serverDiff);
-      setAcceptedIds(new Set(serverDiff.hunks.map((h) => h.id)));
+      setAcceptedIds(computeInitialAcceptedHunkIds(serverDiff.hunks));
+      setProvenanceExpanded(shouldDefaultExpandProvenance(serverDiff.provenance ?? revision.provenance));
       setConflictDetected(Boolean(serverDiff.hasConflict));
     } catch (error) {
       // 若接口暂不可达或老修订无 diff 接口，自动平滑回退本地结构化 Diff
       const status = isApiError(error) ? error.status : 0;
       if (status === 404 || status === 405 || status === 501) {
         const localDiff = computeLocalRevisionDiff(revision, currentChapterContent);
-        setDiff(localDiff);
-        setAcceptedIds(new Set(localDiff.hunks.map((h) => h.id)));
-        setConflictDetected(Boolean(localDiff.hasConflict));
+        const enrichedLocal: RevisionDiffResponse = {
+          ...localDiff,
+          polishIntensity: revision.polishIntensity,
+          provenance: revision.provenance ?? null
+        };
+        setDiff(enrichedLocal);
+        setAcceptedIds(computeInitialAcceptedHunkIds(enrichedLocal.hunks));
+        setProvenanceExpanded(shouldDefaultExpandProvenance(enrichedLocal.provenance));
+        setConflictDetected(Boolean(enrichedLocal.hasConflict));
       } else {
         setLoadError(getReadableErrorMessage(error));
         setDiff(null);
@@ -862,6 +1118,119 @@ export function RevisionDiffPanel({
     }
   };
 
+  const effectiveProvenance = useMemo<RevisionProvenance | null>(
+    () => diff?.provenance ?? revision?.provenance ?? null,
+    [diff?.provenance, revision?.provenance]
+  );
+  const plagiarismGuard = effectiveProvenance?.plagiarismGuard ?? null;
+  const highRiskHunks = useMemo(
+    () => hunks.filter((h) => isHighRiskPlagiarismHunk(h)),
+    [hunks]
+  );
+  const hasHighRiskPlagiarism =
+    plagiarismGuard?.level === 'high' || highRiskHunks.length > 0;
+  const hasMediumPlagiarism =
+    !hasHighRiskPlagiarism && plagiarismGuard?.level === 'medium';
+
+  const handleRewritePlagiarism = useCallback(async () => {
+    if (!revision || !projectId || rewritingPlagiarism || submitting) return;
+    if (chapterLocked) {
+      emitLocalEvent('chapter_lock_blocked', { source: 'editor_ui', action: 'ai_write' });
+      showToast('本章已定稿锁定，请先解锁后再避重重写', { type: 'warning' });
+      return;
+    }
+    setRewritingPlagiarism(true);
+    try {
+      const targetHunkIds = highRiskHunks.map((h) => h.id);
+      const res = await rewriteRevisionPlagiarism(projectId, revision.id, {
+        hunkIds: targetHunkIds.length > 0 ? targetHunkIds : undefined
+      });
+      setDiff(res.diff);
+      setConfirmedHighRiskIds(new Set());
+      setAcceptedIds(computeInitialAcceptedHunkIds(res.diff.hunks));
+      const nextGuard = res.diff.provenance?.plagiarismGuard ?? res.revision.provenance?.plagiarismGuard;
+      setProvenanceExpanded(shouldDefaultExpandProvenance(res.diff.provenance ?? res.revision.provenance));
+      if (nextGuard) {
+        emitLocalEvent('plagiarism_guard_triggered', {
+          level: nextGuard.level,
+          max_consecutive_chars: nextGuard.maxConsecutiveChars,
+          auto_rewritten: true,
+          threshold_chars: nextGuard.thresholdChars
+        });
+      }
+      onRewritten?.(res);
+      if (nextGuard?.level === 'high') {
+        showToast('已尝试避重重写，仍有部分片段重合，请人工微调或拒绝该段', { type: 'warning' });
+      } else {
+        showToast('已自动避开参考原文重合句，完成原创重写', { type: 'success' });
+      }
+    } catch (error) {
+      const code = isApiError(error) ? error.code : undefined;
+      const readable = getReadableErrorMessage(error);
+      if (code === 'LLM_NOT_CONFIGURED') {
+        showToast(readable, {
+          type: 'error',
+          duration: 6500,
+          action: { label: '去配置 API', onClick: () => requestOpenLlmSettings() }
+        });
+      } else if (code === 'FEATURE_DISABLED') {
+        showToast(readable, {
+          type: 'warning',
+          duration: 6500,
+          action: {
+            label: '去功能开关',
+            onClick: () => {
+              onClose();
+              navigateToSettingsSection('feature-flags');
+            }
+          }
+        });
+      } else {
+        showToast(readable, { type: 'error' });
+      }
+    } finally {
+      setRewritingPlagiarism(false);
+    }
+  }, [
+    chapterLocked,
+    highRiskHunks,
+    navigateToSettingsSection,
+    onClose,
+    onRewritten,
+    projectId,
+    requestOpenLlmSettings,
+    revision,
+    rewritingPlagiarism,
+    showToast,
+    submitting
+  ]);
+
+  const handleAcceptAll = useCallback(() => {
+    const { acceptedIds: nextIds, skippedHighRiskCount } = selectSafeAcceptAllHunkIds(
+      hunks,
+      confirmedHighRiskIds
+    );
+    setAcceptedIds(nextIds);
+    if (skippedHighRiskCount > 0) {
+      showToast(
+        `已跳过 ${skippedHighRiskCount} 处高危重合改动，请先一键避重重写或单独确认`,
+        { type: 'warning', duration: 5000 }
+      );
+    }
+  }, [confirmedHighRiskIds, hunks, showToast]);
+
+  const handleAcceptSingleHunk = useCallback(
+    async (hunk: RevisionDiffHunk) => {
+      if (isHighRiskPlagiarismHunk(hunk) && !confirmedHighRiskIds.has(hunk.id)) {
+        const confirmed = await confirm(resolveHighRiskHunkConfirmDialog());
+        if (!confirmed) return;
+        setConfirmedHighRiskIds((prev) => new Set(prev).add(hunk.id));
+      }
+      setAcceptedIds((prev) => new Set(prev).add(hunk.id));
+    },
+    [confirm, confirmedHighRiskIds]
+  );
+
   const handleCopyRevised = async () => {
     if (!revision?.revisedText) return;
     try {
@@ -890,13 +1259,13 @@ export function RevisionDiffPanel({
         type="button"
         aria-label="关闭候选修订审阅"
         onClick={() => {
-          if (!submitting) onClose();
+          if (!submitting && !rewritingPlagiarism) onClose();
         }}
-        className="absolute inset-0 bg-ink/25 backdrop-blur-[2px]"
+        className="absolute inset-0 bg-black/30 backdrop-blur-[2px] dark:bg-black/60"
       />
 
       <aside
-        className={`relative flex h-full ${drawerWidthClass} flex-col border-l border-border bg-card shadow-[0_20px_50px_rgba(28,25,23,0.16)] transition-[width] duration-150 ease-out`}
+        className={`relative flex h-full ${drawerWidthClass} flex-col border-l border-border bg-card shadow-[0_20px_50px_rgba(28,25,23,0.16)] transition-[width] duration-150 ease-out dark:shadow-[0_24px_60px_rgba(0,0,0,0.55)]`}
       >
         {/* 顶栏标题与模式切换 */}
         <header className="border-b border-border px-5 py-3.5">
@@ -918,9 +1287,22 @@ export function RevisionDiffPanel({
               <h3 id={titleId} className="mt-0.5 text-[16px] font-semibold text-ink">
                 {isPending ? '候选修订审阅' : '修订对比详情'}
               </h3>
-              {/* S-04：字数变化徽标与来源 */}
+              {/* S-04：字数变化徽标、来源与润色力度 */}
               <div className="mt-1 flex flex-wrap items-center gap-1.5 text-[12px] text-ink-secondary">
                 <span>来源：{formatSourceEngineLabel(diff?.sourceEngine ?? revision.sourceEngine)}</span>
+                {(diff?.polishIntensity ?? revision.polishIntensity ?? effectiveProvenance?.polishIntensity) && (
+                  <>
+                    <span className="text-ink-muted">·</span>
+                    <span>
+                      力度：
+                      {formatPolishIntensityLabel(
+                        diff?.polishIntensity ??
+                          revision.polishIntensity ??
+                          effectiveProvenance?.polishIntensity
+                      )}
+                    </span>
+                  </>
+                )}
                 <span className="text-ink-muted">·</span>
                 <span className="font-medium text-ink">
                   原 {previewStats.origChars.toLocaleString()} 字 → 新{' '}
@@ -1019,15 +1401,20 @@ export function RevisionDiffPanel({
                 <div className="flex items-center gap-1.5">
                   <button
                     type="button"
-                    disabled={submitting}
-                    onClick={() => setAcceptedIds(new Set(hunks.map((h) => h.id)))}
+                    disabled={submitting || rewritingPlagiarism}
+                    onClick={handleAcceptAll}
+                    title={
+                      highRiskHunks.length > 0
+                        ? '自动排除高危重合改动，仅全选安全变更块'
+                        : '采纳全部改动'
+                    }
                     className="shrink-0 whitespace-nowrap rounded-lg border border-success-border bg-success-soft px-2.5 py-1 text-[11px] font-medium text-success transition hover:bg-success-soft/80 disabled:cursor-not-allowed disabled:opacity-45"
                   >
                     全部采纳
                   </button>
                   <button
                     type="button"
-                    disabled={submitting}
+                    disabled={submitting || rewritingPlagiarism}
                     onClick={() => setAcceptedIds(new Set())}
                     className="shrink-0 whitespace-nowrap rounded-lg border border-border bg-card px-2.5 py-1 text-[11px] font-medium text-ink-secondary transition hover:bg-sunken hover:text-ink disabled:cursor-not-allowed disabled:opacity-45"
                   >
@@ -1039,8 +1426,90 @@ export function RevisionDiffPanel({
           )}
         </header>
 
-        {/* 条件横幅区：A 字数骤降 / B 锁章保护 / C 并发冲突 */}
+        {/* 条件横幅区：M3-1 防洗稿告警 & 溯源卡 / A 字数骤降 / B 锁章保护 / C 并发冲突 */}
         <div className="space-y-2 px-5 pt-3">
+          {/* M3-1 B-01 / OPS C-61：高危防洗稿红色告警条 */}
+          {hasHighRiskPlagiarism && (
+            <div className="space-y-2 rounded-xl border border-danger-border bg-danger-soft px-3.5 py-2.5 text-xs leading-5 text-danger-ink">
+              <div className="flex flex-wrap items-start justify-between gap-2">
+                <div className="flex min-w-0 flex-1 items-start gap-2">
+                  <ShieldAlert size={15} className="mt-0.5 shrink-0 text-danger" />
+                  <div className="min-w-0 flex-1 space-y-1">
+                    <p className="font-semibold">
+                      学技法不抄原句：检测到修订稿与参考原文存在{' '}
+                      {plagiarismGuard?.maxConsecutiveChars ??
+                        Math.max(
+                          12,
+                          ...highRiskHunks.flatMap((h) =>
+                            (h.plagiarismMatches ?? []).map((m) => m.charLen)
+                          )
+                        )}{' '}
+                      字连续重合，已高亮标出，建议改写或拒绝。
+                    </p>
+                    <p className="text-[11.5px] opacity-90">
+                      高危变更块已默认取消勾选并排除在「全部采纳」外。
+                    </p>
+                  </div>
+                </div>
+                {isPending && (
+                  <button
+                    type="button"
+                    disabled={chapterLocked || rewritingPlagiarism || submitting}
+                    title={
+                      chapterLocked
+                        ? '本章已定稿锁定，请先解锁后再避重重写'
+                        : rewritingPlagiarism
+                          ? '正在避重重写并复检…'
+                          : '携带重合黑名单针对高危段落一键避重重写并复检'
+                    }
+                    onClick={() => void handleRewritePlagiarism()}
+                    className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-lg bg-danger px-2.5 py-1 text-[11px] font-medium text-white transition hover:bg-danger-hover disabled:cursor-not-allowed disabled:opacity-45"
+                  >
+                    {rewritingPlagiarism ? (
+                      <Loader2 size={11} className="animate-spin" />
+                    ) : (
+                      <RefreshCw size={11} />
+                    )}
+                    <span>{rewritingPlagiarism ? '避重重写中…' : '一键避重重写'}</span>
+                  </button>
+                )}
+              </div>
+
+              {(plagiarismGuard?.matches ?? []).length > 0 && (
+                <div className="space-y-1 border-t border-danger-border/60 pt-1.5 text-[11.5px]">
+                  {(plagiarismGuard?.matches ?? []).slice(0, 4).map((m, idx) => (
+                    <div key={`${m.sourceName}-${idx}`} className="flex flex-wrap items-center gap-1">
+                      <span className="opacity-85">重合片段：</span>
+                      <span className="rounded bg-[var(--diff-del-strong)] px-1 font-semibold">
+                        「{m.matchedText}」
+                      </span>
+                      <span className="opacity-80">（来源：{m.sourceName}）</span>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* M3-1 OPS C-62：中度相似温和提示 */}
+          {hasMediumPlagiarism && plagiarismGuard && (
+            <div className="flex items-start gap-2 rounded-xl border border-warn-border bg-warn-soft px-3.5 py-2.5 text-xs leading-5 text-warn-ink">
+              <AlertTriangle size={14} className="mt-0.5 shrink-0 text-warn" />
+              <span>
+                修订稿与参考原文有 {plagiarismGuard.maxConsecutiveChars} 字相似片段，建议人工微调措辞。
+              </span>
+            </div>
+          )}
+
+          {/* M3-1 S-02 / OPS C-60：可折叠借鉴溯源卡（safe 默认折叠单行，medium/high 自动展开） */}
+          {effectiveProvenance && (
+            <RevisionProvenanceCard
+              provenance={effectiveProvenance}
+              expanded={provenanceExpanded}
+              onToggleExpand={() => setProvenanceExpanded((v) => !v)}
+            />
+          )}
+
           {previewStats.dropTriggered && (
             <div className="flex items-start gap-2 rounded-xl border border-warn-border bg-warn-soft px-3.5 py-2.5 text-xs leading-5 text-warn-ink">
               <AlertTriangle size={14} className="mt-0.5 shrink-0 text-warn" />
@@ -1069,7 +1538,7 @@ export function RevisionDiffPanel({
                 <button
                   type="button"
                   onClick={() => void handleCopyRevised()}
-                  className="inline-flex items-center gap-1 whitespace-nowrap rounded-lg border border-warn-border bg-card px-2.5 py-1 text-[11px] font-medium text-warn-ink transition hover:bg-white"
+                  className="inline-flex items-center gap-1 whitespace-nowrap rounded-lg border border-warn-border bg-card px-2.5 py-1 text-[11px] font-medium text-warn-ink transition hover:bg-sunken"
                 >
                   <Copy size={11} />
                   查看对比复制
@@ -1114,7 +1583,7 @@ export function RevisionDiffPanel({
               <button
                 type="button"
                 onClick={() => void loadDiffData()}
-                className="mt-3 inline-flex items-center gap-1 rounded-lg border border-danger-border bg-card px-3 py-1.5 text-xs font-medium text-danger-ink transition hover:bg-white"
+                className="mt-3 inline-flex items-center gap-1 rounded-lg border border-danger-border bg-card px-3 py-1.5 text-xs font-medium text-danger-ink transition hover:bg-sunken"
               >
                 <RefreshCw size={12} />
                 重试加载
@@ -1203,6 +1672,7 @@ export function RevisionDiffPanel({
 
                 const { hunk, hunkOrder } = seg;
                 const accepted = acceptedIds.has(hunk.id);
+                const isHighRisk = isHighRiskPlagiarismHunk(hunk);
                 const isFocused = activeHunkIndex === hunkOrder;
                 const { oldTokens, newTokens } = computeWordDiffTokens(hunk.oldText, hunk.newText);
 
@@ -1216,22 +1686,36 @@ export function RevisionDiffPanel({
                     onClick={() => setActiveHunkIndex(hunkOrder)}
                     className={[
                       'overflow-hidden rounded-2xl border transition',
-                      accepted ? 'border-success-border bg-card' : 'border-border bg-card opacity-70',
+                      isHighRisk && !accepted
+                        ? 'border-danger-border bg-card'
+                        : accepted
+                          ? 'border-success-border bg-card'
+                          : 'border-border bg-card opacity-75',
                       isFocused ? 'ring-2 ring-accent/30' : ''
                     ].join(' ')}
                   >
                     <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border bg-paper px-3.5 py-2">
-                      <span className="text-[12px] font-semibold text-ink">
-                        变更块 #{hunkOrder + 1} · 第 {hunk.startParagraph} 段
-                      </span>
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="text-[12px] font-semibold text-ink">
+                          变更块 #{hunkOrder + 1} · 第 {hunk.startParagraph} 段
+                        </span>
+                        {isHighRisk && (
+                          <span className="inline-flex items-center gap-1 whitespace-nowrap rounded-full border border-danger-border bg-danger-soft px-2 py-0.5 text-[10.5px] font-semibold text-danger-ink">
+                            <ShieldAlert size={10} />
+                            {confirmedHighRiskIds.has(hunk.id)
+                              ? '高危重合 · 已手动确认'
+                              : '高危重合 · 已默认排除'}
+                          </span>
+                        )}
+                      </div>
                       {isPending && (
                         <div className="inline-flex items-center rounded-lg border border-border bg-track p-0.5 text-[11px]">
                           <button
                             type="button"
-                            disabled={submitting}
+                            disabled={submitting || rewritingPlagiarism}
                             onClick={(e) => {
                               e.stopPropagation();
-                              setAcceptedIds((prev) => new Set(prev).add(hunk.id));
+                              void handleAcceptSingleHunk(hunk);
                             }}
                             className={[
                               'inline-flex items-center gap-1 whitespace-nowrap rounded-md px-2.5 py-0.5 font-medium transition',
@@ -1245,7 +1729,7 @@ export function RevisionDiffPanel({
                           </button>
                           <button
                             type="button"
-                            disabled={submitting}
+                            disabled={submitting || rewritingPlagiarism}
                             onClick={(e) => {
                               e.stopPropagation();
                               setAcceptedIds((prev) => {
@@ -1266,6 +1750,22 @@ export function RevisionDiffPanel({
                         </div>
                       )}
                     </div>
+
+                    {isHighRisk && (hunk.plagiarismMatches ?? []).length > 0 && (
+                      <div className="border-b border-danger-border/60 bg-danger-soft/75 px-3.5 py-1.5 text-[11.5px] leading-5 text-danger-ink">
+                        {(hunk.plagiarismMatches ?? []).slice(0, 2).map((m, idx) => (
+                          <div key={`${m.sourceName}-${idx}`} className="flex flex-wrap items-center gap-1">
+                            <span className="font-medium">重合告警：</span>
+                            <span className="rounded bg-[var(--diff-del-strong)] px-1 font-semibold">
+                              「{m.matchedText}」
+                            </span>
+                            <span className="opacity-80">
+                              （{m.charLen} 字 · {m.sourceName}）
+                            </span>
+                          </div>
+                        ))}
+                      </div>
+                    )}
 
                     {effectiveViewMode === 'split' ? (
                       <div className="grid grid-cols-2 divide-x divide-border text-[13.5px] leading-7">
@@ -1383,7 +1883,7 @@ export function RevisionDiffPanel({
                 </button>
                 <button
                   type="button"
-                  disabled={submitting || chapterLocked || acceptedCount === 0}
+                  disabled={submitting || rewritingPlagiarism || chapterLocked || acceptedCount === 0}
                   title={
                     chapterLocked
                       ? '本章已定稿锁定，请先解锁后再应用修订'
@@ -1392,7 +1892,7 @@ export function RevisionDiffPanel({
                         : '将所选改动写入当前章节正文'
                   }
                   onClick={() => void handleApply()}
-                  className="inline-flex items-center gap-1.5 whitespace-nowrap rounded-xl bg-ink px-4 py-2 text-xs font-medium text-white transition hover:bg-[#292524] disabled:cursor-not-allowed disabled:opacity-45"
+                  className="inline-flex items-center gap-1.5 whitespace-nowrap rounded-xl bg-btn-primary px-4 py-2 text-xs font-medium text-btn-primary-fg transition hover:bg-btn-primary-hover disabled:cursor-not-allowed disabled:opacity-45"
                 >
                   {submitting && <Loader2 size={13} className="animate-spin" />}
                   应用所选改动到正文 ({acceptedCount})
@@ -1426,7 +1926,7 @@ export function RevisionDiffPanel({
                 <button
                   type="button"
                   onClick={onClose}
-                  className="whitespace-nowrap rounded-xl bg-ink px-4 py-2 text-xs font-medium text-white transition hover:bg-[#292524]"
+                  className="whitespace-nowrap rounded-xl bg-btn-primary px-4 py-2 text-xs font-medium text-btn-primary-fg transition hover:bg-btn-primary-hover"
                 >
                   关闭
                 </button>

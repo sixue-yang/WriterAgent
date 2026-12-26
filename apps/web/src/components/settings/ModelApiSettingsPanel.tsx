@@ -4,8 +4,11 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   Check,
+  ChevronDown,
+  ChevronUp,
   Eye,
   EyeOff,
+  HelpCircle,
   KeyRound,
   Loader2,
   RefreshCw,
@@ -98,6 +101,7 @@ export function ModelApiSettingsPanel({
   const [model, setModel] = useState('deepseek-chat');
   const [apiKeyInput, setApiKeyInput] = useState('');
   const [showKey, setShowKey] = useState(false);
+  const [keyGuideOpen, setKeyGuideOpen] = useState(false);
 
   const [remoteModels, setRemoteModels] = useState<LlmRemoteModel[]>([]);
   const [modelsSourceUrl, setModelsSourceUrl] = useState('');
@@ -427,9 +431,31 @@ export function ModelApiSettingsPanel({
           </div>
         )}
 
-        <p className="text-[11px] text-ink-muted">
-          仅保存于本机配置目录，不会上传至任何第三方或写入 Git。
-        </p>
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <p className="text-[11px] text-ink-muted">
+            仅保存于本机配置目录，不会上传至任何第三方或写入 Git。
+          </p>
+          <button
+            type="button"
+            onClick={() => setKeyGuideOpen((v) => !v)}
+            className="inline-flex items-center gap-1 text-[11px] font-medium text-accent transition hover:underline"
+          >
+            <HelpCircle size={12} />
+            如何获取 API Key？
+            {keyGuideOpen ? <ChevronUp size={11} /> : <ChevronDown size={11} />}
+          </button>
+        </div>
+
+        {keyGuideOpen && (
+          <div className="space-y-1 rounded-xl border border-border bg-parchment px-3.5 py-2.5 text-[11.5px] leading-5 text-ink-secondary">
+            <p>
+              1. 前往 DeepSeek、硅基流动或 OpenAI 开放平台注册并创建 API Key（也可使用本机 Ollama
+              免密运行）；
+            </p>
+            <p>2. 点击「立即配置 API」粘贴密钥并拉取模型；</p>
+            <p>3. 密钥仅保存在你的本机电脑中，不会上传至任何第三方服务器。</p>
+          </div>
+        )}
       </div>
 
       {/* 拉取模型与选择 */}
@@ -524,7 +550,7 @@ export function ModelApiSettingsPanel({
           onClick={() => void handleSave()}
           disabled={saving || !model.trim()}
           title={!model.trim() ? '请先选择或输入模型 ID' : '保存模型与 API 配置'}
-          className="inline-flex shrink-0 items-center gap-1.5 rounded-xl bg-ink px-4 py-2 text-xs font-medium text-white transition hover:bg-[#292524] disabled:cursor-not-allowed disabled:opacity-45"
+          className="inline-flex shrink-0 items-center gap-1.5 rounded-xl bg-btn-primary px-4 py-2 text-xs font-medium text-btn-primary-fg transition hover:bg-btn-primary-hover disabled:cursor-not-allowed disabled:opacity-45"
         >
           {saving ? <Loader2 size={13} className="animate-spin" /> : <Save size={13} />}
           保存并立即生效
@@ -552,7 +578,7 @@ export function ModelApiSettingsModal({
 
   return (
     <div
-      className="fixed inset-0 z-[300] flex items-center justify-center bg-ink/35 p-4 backdrop-blur-[2px]"
+      className="fixed inset-0 z-[300] flex items-center justify-center bg-black/40 p-4 backdrop-blur-[2px] dark:bg-black/65"
       role="dialog"
       aria-modal="true"
       aria-labelledby="llm-settings-modal-title"

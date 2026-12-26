@@ -306,7 +306,7 @@ export function ExportModal({
 
   return (
     <div
-      className="fixed inset-0 z-[300] flex items-center justify-center bg-ink/35 p-4 backdrop-blur-[2px]"
+      className="fixed inset-0 z-[300] flex items-center justify-center bg-black/40 p-4 backdrop-blur-[2px] dark:bg-black/65"
       role="dialog"
       aria-modal="true"
       aria-labelledby="export-modal-title"
@@ -460,7 +460,7 @@ export function ExportModal({
                         ].join(' ')}
                       >
                         <div className="flex w-full items-center justify-between gap-1.5">
-                          <span className="inline-flex items-center gap-1.5 text-[12.5px] font-semibold text-ink">
+                          <span className="inline-flex items-center gap-1.5 whitespace-nowrap text-[12.5px] font-semibold text-ink">
                             <Icon size={13} className={active ? 'text-accent' : 'text-ink-muted'} />
                             {item.label}
                           </span>
@@ -470,7 +470,7 @@ export function ExportModal({
                               active ? 'border-accent bg-accent' : 'border-border-strong bg-card'
                             ].join(' ')}
                           >
-                            {active && <span className="size-1.5 rounded-full bg-white" />}
+                            {active && <span className="size-1.5 rounded-full bg-card" />}
                           </span>
                         </div>
                         <span className="mt-1.5 text-[11px] leading-4 text-ink-muted">
@@ -544,7 +544,7 @@ export function ExportModal({
                             : 'border-border-strong bg-card'
                         ].join(' ')}
                       >
-                        {bibleFormat === 'md' && <span className="size-1.5 rounded-full bg-white" />}
+                        {bibleFormat === 'md' && <span className="size-1.5 rounded-full bg-card" />}
                       </span>
                     </div>
                     <span className="mt-1.5 text-[11px] leading-4 text-ink-muted">
@@ -585,7 +585,7 @@ export function ExportModal({
                         ].join(' ')}
                       >
                         {bibleFormat === 'json' && (
-                          <span className="size-1.5 rounded-full bg-white" />
+                          <span className="size-1.5 rounded-full bg-card" />
                         )}
                       </span>
                     </div>
@@ -650,7 +650,7 @@ export function ExportModal({
                 ? `下载正文 .${format} 文件`
                 : `下载设定集 .${bibleFormat} 文件`)
             }
-            className="inline-flex items-center gap-1.5 whitespace-nowrap rounded-xl bg-ink px-4 py-1.5 text-xs font-medium text-white transition hover:bg-[#292524] disabled:cursor-not-allowed disabled:opacity-45"
+            className="inline-flex items-center gap-1.5 whitespace-nowrap rounded-xl bg-btn-primary px-4 py-1.5 text-xs font-medium text-btn-primary-fg transition hover:bg-btn-primary-hover disabled:cursor-not-allowed disabled:opacity-45"
           >
             {downloading || (scope === 'book' && loadingMeta) ? (
               <Loader2 size={13} className="animate-spin" />

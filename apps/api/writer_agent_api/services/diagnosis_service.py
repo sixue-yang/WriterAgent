@@ -1,20 +1,25 @@
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import logging
 import re
 import uuid
 
 from ..llm import BaseLLMClient, LlmError, require_llm_configured
-from ..llm.prompts import diagnose_messages, extract_json
+from ..llm.prompts import diagnose_batch_messages, diagnose_messages, extract_json
 from ..schemas import DiagnoseRequest, DiagnoseResponse, ParagraphDiagnosis
-from .material_library_service import PROBLEM_TO_CATEGORIES
+from .material_library_service import PROBLEM_TO_CATEGORIES, expand_material_categories
 
 logger = logging.getLogger(__name__)
+
+DIAGNOSE_BATCH_SIZE = 16
+DIAGNOSE_MAX_WORKERS = 4
 
 
 ABSTRACT_WORDS = ["非常", "复杂", "压抑", "害怕", "震惊", "难过", "愤怒", "不好的预感", "气氛", "内心"]
 ACTION_WORDS = ["看", "走", "站", "伸", "退", "抓", "按", "抬", "低", "停", "碰"]
-DIALOGUE_MARKS = ["“", "”", "：", ":"]
+# S-04: 兼容双引号 “”、直角引号 「」『』 与破折号对话 ——
+DIALOGUE_MARKS = ["“", "”", "「", "」", "『", "』", "——", "：", ":"]
 ENV_WORDS = ["风", "雨", "雾", "光", "声", "门", "窗", "桌", "墙", "街", "夜", "灯"]
 
 
@@ -36,15 +41,143 @@ class DiagnosisService:
         require_llm_configured(self._llm)
         text = request.source_text.strip()
         paragraphs = [p.strip() for p in re.split(r"\n{2,}", text) if p.strip()] or [text]
-        results: list[ParagraphDiagnosis] = []
-        for index, paragraph in enumerate(paragraphs, start=1):
-            paragraph_id = (
+        indexed: list[tuple[str, str]] = [
+            (
                 request.paragraph_ids[index - 1]
                 if index - 1 < len(request.paragraph_ids)
-                else f"p{index}"
+                else f"p{index}",
+                paragraph,
             )
-            results.append(self._diagnose_paragraph(paragraph, request.user_goal, paragraph_id))
+            for index, paragraph in enumerate(paragraphs, start=1)
+        ]
+
+        use_real_llm = self._llm is not None and getattr(self._llm, "is_real", False)
+        if len(indexed) == 1 or not use_real_llm:
+            results = [
+                self._diagnose_paragraph(paragraph, request.user_goal, pid)
+                for pid, paragraph in indexed
+            ]
+            return DiagnoseResponse(diagnosisId=f"diag-{uuid.uuid4().hex[:12]}", paragraphs=results)
+
+        batches = [
+            indexed[start : start + DIAGNOSE_BATCH_SIZE]
+            for start in range(0, len(indexed), DIAGNOSE_BATCH_SIZE)
+        ]
+        if len(batches) == 1:
+            results = self._diagnose_batch(batches[0], request.user_goal)
+        else:
+            results = []
+            max_workers = min(DIAGNOSE_MAX_WORKERS, len(batches))
+            with ThreadPoolExecutor(max_workers=max_workers) as pool:
+                futures = [
+                    pool.submit(self._diagnose_batch, batch, request.user_goal)
+                    for batch in batches
+                ]
+                for fut in futures:
+                    results.extend(fut.result())
         return DiagnoseResponse(diagnosisId=f"diag-{uuid.uuid4().hex[:12]}", paragraphs=results)
+
+    def _diagnose_batch(
+        self, batch: list[tuple[str, str]], user_goal: str
+    ) -> list[ParagraphDiagnosis]:
+        """Batch-diagnose up to DIAGNOSE_BATCH_SIZE paragraphs in 1 LLM call with safe fallback."""
+        parsed_by_pid: dict[str, ParagraphDiagnosis] = {}
+        try:
+            resp = self._llm.chat(  # type: ignore[union-attr]
+                diagnose_batch_messages(batch, user_goal), temperature=0.2
+            )
+            data = extract_json(resp.text)
+            rows: list[dict] | None = None
+            if isinstance(data, list):
+                rows = [r for r in data if isinstance(r, dict)]
+            elif isinstance(data, dict):
+                for key in ("paragraphs", "items", "results", "diagnoses"):
+                    val = data.get(key)
+                    if isinstance(val, list):
+                        rows = [r for r in val if isinstance(r, dict)]
+                        break
+                # Compatibility: single-object mock/stub payload
+                if rows is None and ("problems" in data or "scene" in data):
+                    pid0, para0 = batch[0]
+                    parsed_by_pid[pid0] = self._build_diagnosis_from_dict(data, para0, pid0)
+
+            if rows:
+                batch_map = dict(batch)
+                for idx, row in enumerate(rows):
+                    raw_pid = str(
+                        row.get("paragraphId")
+                        or row.get("paragraph_id")
+                        or row.get("id")
+                        or ""
+                    ).strip()
+                    if raw_pid in batch_map:
+                        parsed_by_pid[raw_pid] = self._build_diagnosis_from_dict(
+                            row, batch_map[raw_pid], raw_pid
+                        )
+                    elif idx < len(batch):
+                        pid_i, para_i = batch[idx]
+                        if pid_i not in parsed_by_pid:
+                            parsed_by_pid[pid_i] = self._build_diagnosis_from_dict(
+                                row, para_i, pid_i
+                            )
+        except LlmError:
+            raise
+        except Exception:
+            logger.warning(
+                "Batch diagnosis LLM call failed for %d paragraphs; falling back safely",
+                len(batch),
+                exc_info=True,
+            )
+
+        missing = [(pid, para) for pid, para in batch if pid not in parsed_by_pid]
+        if missing:
+            # If the batch succeeded partially (<=4 missing), retry only the missing items with bounded concurrency;
+            # otherwise fall back directly to deterministic rules to avoid N slow retries on broken responses.
+            if parsed_by_pid and len(missing) <= DIAGNOSE_MAX_WORKERS:
+                with ThreadPoolExecutor(max_workers=min(DIAGNOSE_MAX_WORKERS, len(missing))) as pool:
+                    futs = [
+                        (pid, pool.submit(self._diagnose_paragraph, para, user_goal, pid))
+                        for pid, para in missing
+                    ]
+                    for pid, fut in futs:
+                        parsed_by_pid[pid] = fut.result()
+            else:
+                for pid, para in missing:
+                    parsed_by_pid[pid] = self._diagnose_via_rule(para, user_goal, pid)
+
+        return [parsed_by_pid[pid] for pid, _para in batch]
+
+    def _build_diagnosis_from_dict(
+        self, data: dict, paragraph: str, paragraph_id: str
+    ) -> ParagraphDiagnosis:
+        raw_problems = data.get("problems") or []
+        problems = [str(p) for p in raw_problems if isinstance(p, str)]
+        categories: list[str] = []
+        for p in problems:
+            for c in PROBLEM_TO_CATEGORIES.get(p, []):
+                if c not in categories:
+                    categories.append(c)
+        if not categories:
+            categories = ["动作描写", "心理描写"]
+        for c in sorted(expand_material_categories(categories)):
+            if c not in categories:
+                categories.append(c)
+        return ParagraphDiagnosis(
+            paragraphId=paragraph_id,
+            scene=self._str_or(data.get("scene"), self._scene(paragraph)),
+            function=self._str_or(data.get("function"), self._function(paragraph)),
+            emotion=self._str_or(data.get("emotion"), self._emotion(paragraph)),
+            pacing=self._str_or(data.get("pacing"), self._pacing(paragraph)),
+            problems=problems,
+            needCategories=categories,
+            needTypes=["word", "sentence", "paragraph-template"],
+            materialQuery=self._str_or(
+                data.get("materialQuery"), self._query(paragraph, problems, categories)
+            ),
+            rewriteGoal=self._str_or(
+                data.get("rewriteGoal"), self._rewrite_goal(problems)
+            ),
+        )
 
     def _diagnose_paragraph(
         self, paragraph: str, user_goal: str, paragraph_id: str
@@ -73,31 +206,7 @@ class DiagnosisService:
         data = extract_json(resp.text)
         if not isinstance(data, dict):
             return None
-        raw_problems = data.get("problems") or []
-        problems = [str(p) for p in raw_problems if isinstance(p, str)]
-        categories: list[str] = []
-        for p in problems:
-            for c in PROBLEM_TO_CATEGORIES.get(p, []):
-                if c not in categories:
-                    categories.append(c)
-        if not categories:
-            categories = ["动作描写", "心理描写"]
-        return ParagraphDiagnosis(
-            paragraphId=paragraph_id,
-            scene=self._str_or(data.get("scene"), self._scene(paragraph)),
-            function=self._str_or(data.get("function"), self._function(paragraph)),
-            emotion=self._str_or(data.get("emotion"), self._emotion(paragraph)),
-            pacing=self._str_or(data.get("pacing"), self._pacing(paragraph)),
-            problems=problems,
-            needCategories=categories,
-            needTypes=["word", "sentence", "paragraph-template"],
-            materialQuery=self._str_or(
-                data.get("materialQuery"), self._query(paragraph, problems, categories)
-            ),
-            rewriteGoal=self._str_or(
-                data.get("rewriteGoal"), self._rewrite_goal(problems)
-            ),
-        )
+        return self._build_diagnosis_from_dict(data, paragraph, paragraph_id)
 
     @staticmethod
     def _str_or(value, fallback: str) -> str:
@@ -115,6 +224,9 @@ class DiagnosisService:
                     categories.append(category)
         if not categories:
             categories = ["动作描写", "心理描写"]
+        for c in sorted(expand_material_categories(categories)):
+            if c not in categories:
+                categories.append(c)
         return ParagraphDiagnosis(
             paragraphId=paragraph_id,
             scene=self._scene(paragraph),

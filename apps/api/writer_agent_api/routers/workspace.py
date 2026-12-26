@@ -12,10 +12,12 @@ from fastapi.responses import JSONResponse, StreamingResponse
 from ..deps import (
     creation_service,
     delete_project_cascade,
+    demo_seed_service,
     gate_service,
     knowledge_store,
     llm_client,
     memory_sync_service,
+    stats_service,
     summarizer,
     verifier,
     workflow_service,
@@ -62,6 +64,7 @@ from ..schemas import (
     WorkspaceContext,
     WorkspaceContextUpdateRequest,
     WorkspaceResponse,
+    WritingParamsResponse,
 )
 
 logger = logging.getLogger(__name__)
@@ -131,6 +134,112 @@ def list_projects() -> list[ProjectResponse]:
 @router.post("/projects", response_model=WorkspaceResponse, response_model_by_alias=True)
 def create_project(request: ProjectCreateRequest) -> WorkspaceResponse:
     return workspace_service().create_project(request.name, request.genre, request.state, request.story_core)
+
+
+@router.post("/projects/seed-demo", response_model=WorkspaceResponse, response_model_by_alias=True)
+def seed_demo_project() -> WorkspaceResponse:
+    """M3-4：幂等创建独立可编辑体验示例书副本《雾港回声（体验版）》（零 LLM、record_stats=False 不虚增码字量）。"""
+    return demo_seed_service().seed_demo_project()
+
+
+@router.get(
+    "/projects/{project_id}/writing-params",
+    response_model=WritingParamsResponse,
+    response_model_by_alias=True,
+)
+def get_writing_params(
+    project_id: str,
+    chapterId: str | None = Query(default=None),
+    chapter_id: str | None = Query(default=None),
+) -> WritingParamsResponse:
+    """M3-2：读取全书默认与可选章节覆写合成后的网文创作参数（校验项目/章节 IDOR 归属）。"""
+    eff_cid = (chapterId if chapterId is not None else chapter_id) or None
+    try:
+        res = workspace_service().get_writing_params(project_id, eff_cid)
+    except KeyError:
+        return _not_found()  # type: ignore[return-value]
+    return WritingParamsResponse.model_validate(res)
+
+
+@router.put(
+    "/projects/{project_id}/writing-params",
+    response_model=WritingParamsResponse,
+    response_model_by_alias=True,
+)
+def update_book_writing_params(
+    project_id: str,
+    payload: dict[str, Any] = Body(...),
+) -> WritingParamsResponse:
+    """M3-2：更新书级默认网文创作参数（枚举非法返 400 WRITING_PARAMS_INVALID，越界返 422 VALIDATION_ERROR）。"""
+    try:
+        res = workspace_service().update_book_writing_params(project_id, payload)
+    except KeyError:
+        return _not_found()  # type: ignore[return-value]
+    eff = res.get("effectiveParams") or {}
+    try:
+        stats_service().record_event(
+            "writing_params_updated",
+            project_id=project_id,
+            numeric_value=float(eff.get("targetWordsPerChapter") or 3000),
+            meta={
+                "scope": "book",
+                "pov_mode": str(eff.get("povMode") or "third_limited"),
+                "platform_pacing": str(eff.get("platformPacing") or "custom"),
+                "target_words": int(eff.get("targetWordsPerChapter") or 3000),
+                "golden_three_guard": bool(eff.get("goldenThreeChaptersGuard", True)),
+            },
+        )
+    except Exception:
+        pass
+    return WritingParamsResponse(
+        bookParams=res["bookParams"],
+        chapterOverride=None,
+        effectiveParams=res["effectiveParams"],
+    )
+
+
+@router.put(
+    "/projects/{project_id}/chapters/{chapter_id}/writing-params",
+    response_model=WritingParamsResponse,
+    response_model_by_alias=True,
+)
+def update_chapter_writing_params(
+    project_id: str,
+    chapter_id: str,
+    payload: dict[str, Any] | None = Body(default=None),
+) -> WritingParamsResponse:
+    """M3-2 / G-04：更新单章网文参数覆写（支持 povCharacterName 与 chapterTag/chapterPacingRole/pacing_role，空体或 clearOverride=true 恢复继承全书）。"""
+    clear_flag = (
+        payload is None
+        or len(payload) == 0
+        or bool(payload.get("clearOverride") or payload.get("clear_override"))
+    )
+    try:
+        res = workspace_service().update_chapter_writing_params(
+            project_id,
+            chapter_id,
+            None if clear_flag else payload,
+            clear_override=clear_flag,
+        )
+    except KeyError:
+        return _not_found()  # type: ignore[return-value]
+    eff = res.get("effectiveParams") or {}
+    try:
+        stats_service().record_event(
+            "writing_params_updated",
+            project_id=project_id,
+            numeric_value=float(eff.get("targetWordsPerChapter") or 3000),
+            meta={
+                "scope": "chapter",
+                "pov_mode": str(eff.get("povMode") or "third_limited"),
+                "platform_pacing": str(eff.get("platformPacing") or "custom"),
+                "target_words": int(eff.get("targetWordsPerChapter") or 3000),
+                "golden_three_guard": bool(eff.get("goldenThreeChaptersGuard", True)),
+            },
+        )
+    except Exception:
+        pass
+    return WritingParamsResponse.model_validate(res)
 
 
 @router.patch("/projects/{project_id}", response_model=ProjectResponse, response_model_by_alias=True)
@@ -216,10 +325,16 @@ def generate_chapter_stream(
     require_llm_configured(llm_client())
     goal = payload.user_goal or ""
     after_id = payload.after_chapter_id
+    target_id = payload.target_chapter_id
 
     def event_gen():
         try:
-            for delta in creation.generate_chapter_stream(project_id, after_id, goal):
+            for delta in creation.generate_chapter_stream(
+                project_id,
+                after_id,
+                goal,
+                target_chapter_id=target_id,
+            ):
                 yield f"data: {json.dumps({'delta': delta}, ensure_ascii=False)}\n\n"
             yield f"data: {json.dumps({'done': True})}\n\n"
         except LlmError as e:

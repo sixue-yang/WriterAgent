@@ -16,6 +16,7 @@ import {
   Search,
   ShieldCheck,
   Sparkles,
+  Star,
   Trash2,
   Upload,
   X
@@ -39,6 +40,7 @@ import {
   listStyleProfiles,
   searchMaterials,
   toggleLibraryAssociation,
+  toggleMaterialStar,
   unbindProjectStyle,
   type MaterialLibraryResponse,
   type MaterialSample,
@@ -51,6 +53,7 @@ import { useWorkspaceStore } from '@/stores/workspace-store';
 import type { MaterialLibrarySummary } from '@/types/workspace';
 import { useToast } from '@/components/ui/toast';
 import { useConfirmDanger } from '@/components/ui/confirm-dialog';
+import { SourceDualExtractModal } from '@/components/materials/SourceDualExtractModal';
 
 export const MAX_UPLOAD_BYTES = 10 * 1024 * 1024;
 export const CORPUS_SECURITY_NOTICE =
@@ -180,6 +183,8 @@ export function MaterialImportClient() {
   const [browseLoading, setBrowseLoading] = useState(false);
   const [searchResult, setSearchResult] = useState<MaterialSearchResponse | null>(null);
   const [searchOpen, setSearchOpen] = useState(false);
+  const [dualExtractOpen, setDualExtractOpen] = useState(false);
+  const [starringId, setStarringId] = useState<string | null>(null);
 
   const activeProjectId = workspace?.project.id ?? context.projectId;
 
@@ -578,6 +583,27 @@ export function MaterialImportClient() {
     }
   }
 
+  async function handleToggleStarSample(sample: MaterialSample) {
+    if (starringId) return;
+    const nextStar = !sample.isStarred;
+    setStarringId(sample.id);
+    try {
+      const updated = await toggleMaterialStar(sample.id, nextStar);
+      setBrowseSamples((prev) =>
+        prev.map((item) =>
+          item.id === sample.id ? { ...item, isStarred: updated.isStarred } : item
+        )
+      );
+      show(updated.isStarred ? '已星标，润色时将优先借鉴该技法' : '已取消星标', {
+        type: 'success'
+      });
+    } catch (caught) {
+      show(getReadableErrorMessage(caught), { type: 'error' });
+    } finally {
+      setStarringId(null);
+    }
+  }
+
   async function handleProbeSearch(libraryId?: string) {
     const ids = libraryId ? [libraryId] : context.activeMaterialLibraryIds;
     if (!ids.length) {
@@ -640,43 +666,53 @@ export function MaterialImportClient() {
             </p>
           </div>
 
-          {boardView === 'styles' ? (
+          <div className="flex flex-wrap items-center gap-2">
             <button
               type="button"
-              onClick={() => setExtractOpen((v) => !v)}
-              className="inline-flex items-center gap-1.5 rounded-xl bg-ink px-3.5 py-2 text-xs font-medium text-white transition hover:bg-[#292524]"
+              onClick={() => setDualExtractOpen(true)}
+              className="inline-flex items-center gap-1.5 whitespace-nowrap rounded-xl bg-btn-primary px-3.5 py-2 text-xs font-medium text-btn-primary-fg transition hover:bg-btn-primary-hover"
             >
-              {extractOpen ? <ChevronUp size={13} /> : <Plus size={13} />}
-              {extractOpen ? '收起提取' : '提取作品风格'}
+              <Sparkles size={13} />
+              上传标杆原文提炼
             </button>
-          ) : (
-            <div className="flex items-center gap-2">
-              {availableMaterialLibraries.length > 0 && (
-                <button
-                  type="button"
-                  onClick={() => void handleProbeSearch()}
-                  disabled={isBusy || context.activeMaterialLibraryIds.length === 0}
-                  title={
-                    context.activeMaterialLibraryIds.length === 0
-                      ? '请先为本书启用至少一个语料库'
-                      : '使用典型场景测试当前启用语料库的召回效果'
-                  }
-                  className="inline-flex items-center gap-1.5 rounded-xl border border-border bg-card px-3 py-2 text-xs font-medium text-ink-secondary transition hover:bg-sunken hover:text-ink disabled:cursor-not-allowed disabled:opacity-45"
-                >
-                  <Search size={13} />
-                  试检索
-                </button>
-              )}
+            {boardView === 'styles' ? (
               <button
                 type="button"
-                onClick={() => setImportOpen((v) => !v)}
-                className="inline-flex items-center gap-1.5 rounded-xl bg-ink px-3.5 py-2 text-xs font-medium text-white transition hover:bg-[#292524]"
+                onClick={() => setExtractOpen((v) => !v)}
+                className="inline-flex items-center gap-1.5 whitespace-nowrap rounded-xl border border-border bg-card px-3 py-2 text-xs font-medium text-ink-secondary transition hover:bg-sunken hover:text-ink"
               >
-                {importOpen ? <ChevronUp size={13} /> : <Plus size={13} />}
-                {importOpen ? '收起导入' : '导入素材'}
+                {extractOpen ? <ChevronUp size={13} /> : <Plus size={13} />}
+                {extractOpen ? '收起提取' : '提取作品风格'}
               </button>
-            </div>
-          )}
+            ) : (
+              <>
+                {availableMaterialLibraries.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => void handleProbeSearch()}
+                    disabled={isBusy || context.activeMaterialLibraryIds.length === 0}
+                    title={
+                      context.activeMaterialLibraryIds.length === 0
+                        ? '请先为本书启用至少一个语料库'
+                        : '使用典型场景测试当前启用语料库的召回效果'
+                    }
+                    className="inline-flex items-center gap-1.5 whitespace-nowrap rounded-xl border border-border bg-card px-3 py-2 text-xs font-medium text-ink-secondary transition hover:bg-sunken hover:text-ink disabled:cursor-not-allowed disabled:opacity-45"
+                  >
+                    <Search size={13} />
+                    试检索
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => setImportOpen((v) => !v)}
+                  className="inline-flex items-center gap-1.5 whitespace-nowrap rounded-xl border border-border bg-card px-3 py-2 text-xs font-medium text-ink-secondary transition hover:bg-sunken hover:text-ink"
+                >
+                  {importOpen ? <ChevronUp size={13} /> : <Plus size={13} />}
+                  {importOpen ? '收起导入' : '导入素材'}
+                </button>
+              </>
+            )}
+          </div>
         </header>
 
         {error && (
@@ -774,7 +810,7 @@ export function MaterialImportClient() {
                             ? '样章正文需至少 80 字才可提取'
                             : '提取节奏指纹与声音宪法'
                         }
-                        className="inline-flex items-center gap-1.5 rounded-xl bg-ink px-4 py-2 text-xs font-medium text-white transition hover:bg-[#292524] disabled:cursor-not-allowed disabled:opacity-45"
+                        className="inline-flex items-center gap-1.5 rounded-xl bg-btn-primary px-4 py-2 text-xs font-medium text-btn-primary-fg transition hover:bg-btn-primary-hover disabled:cursor-not-allowed disabled:opacity-45"
                       >
                         {isBusy ? <Loader2 size={13} className="animate-spin" /> : <Sparkles size={13} />}
                         提取并设为本书风格
@@ -879,7 +915,7 @@ export function MaterialImportClient() {
                           className={[
                             'inline-flex items-center gap-1.5 rounded-xl border px-3 py-1.5 text-xs font-medium transition disabled:cursor-not-allowed disabled:opacity-45',
                             isBound
-                              ? 'border-accent-border bg-accent-soft text-accent hover:bg-[#F3DFD3]'
+                              ? 'border-accent-border bg-accent-soft text-accent hover:bg-accent-soft/80'
                               : 'border-border bg-paper text-ink hover:bg-track'
                           ].join(' ')}
                         >
@@ -918,7 +954,7 @@ export function MaterialImportClient() {
                             ))}
                             {(expandedProfile.voiceConstitution.forbiddenPatterns || []).length >
                               0 && (
-                              <div className="pt-1 text-[11px] text-[#9A3412]">
+                              <div className="pt-1 text-[11px] text-danger-ink">
                                 禁用 AI 腔：
                                 {expandedProfile.voiceConstitution.forbiddenPatterns.join('；')}
                               </div>
@@ -1056,7 +1092,7 @@ export function MaterialImportClient() {
                         onClick={() => void handleTextImport()}
                         disabled={isBusy || !textContent.trim()}
                         title={!textContent.trim() ? '请先粘贴语料文本' : '切分并导入为新语料库'}
-                        className="inline-flex items-center gap-1.5 rounded-xl bg-ink px-4 py-2 text-xs font-medium text-white transition hover:bg-[#292524] disabled:cursor-not-allowed disabled:opacity-45"
+                        className="inline-flex items-center gap-1.5 rounded-xl bg-btn-primary px-4 py-2 text-xs font-medium text-btn-primary-fg transition hover:bg-btn-primary-hover disabled:cursor-not-allowed disabled:opacity-45"
                       >
                         {isBusy ? (
                           <Loader2 size={13} className="animate-spin" />
@@ -1159,7 +1195,7 @@ export function MaterialImportClient() {
                           className={[
                             'inline-flex items-center gap-1.5 rounded-xl border px-3 py-1.5 text-xs font-medium transition disabled:cursor-not-allowed disabled:opacity-45',
                             enabled
-                              ? 'border-success-border bg-success-soft text-success hover:bg-[#DCF1E5]'
+                              ? 'border-success-border bg-success-soft text-success hover:bg-success-soft/80'
                               : 'border-border bg-paper text-ink hover:bg-track'
                           ].join(' ')}
                         >
@@ -1202,9 +1238,27 @@ export function MaterialImportClient() {
                                 >
                                   <div className="mb-1 flex items-center gap-1.5 text-[11px] text-ink-muted">
                                     <span className="rounded bg-track px-1.5 py-0.5 text-ink-secondary">
-                                      {sample.subcategory || sample.type}
+                                      {sample.category || sample.subcategory || sample.type}
                                     </span>
-                                    <span className="ml-auto">质量 {Math.round(sample.score)}</span>
+                                    <span className="ml-auto tabular-nums">质量 {Math.round(sample.score)}</span>
+                                    <button
+                                      type="button"
+                                      disabled={starringId === sample.id}
+                                      onClick={() => void handleToggleStarSample(sample)}
+                                      title="星标置顶（润色检索时优先推荐）"
+                                      aria-label={sample.isStarred ? '取消星标置顶' : '星标置顶'}
+                                      className={[
+                                        'rounded p-0.5 transition disabled:opacity-45',
+                                        sample.isStarred
+                                          ? 'text-warn hover:bg-warn-soft'
+                                          : 'text-ink-muted hover:bg-track hover:text-warn'
+                                      ].join(' ')}
+                                    >
+                                      <Star
+                                        size={12}
+                                        className={sample.isStarred ? 'fill-current' : ''}
+                                      />
+                                    </button>
                                   </div>
                                   <p className="text-ink">{sample.text}</p>
                                 </div>
@@ -1229,6 +1283,16 @@ export function MaterialImportClient() {
           </>
         )}
       </div>
+
+      <SourceDualExtractModal
+        open={dualExtractOpen}
+        onClose={() => setDualExtractOpen(false)}
+        projectId={activeProjectId || undefined}
+        projectName={workspace?.project.name}
+        onCommitted={() => {
+          void loadAll();
+        }}
+      />
     </div>
   );
 }

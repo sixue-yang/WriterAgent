@@ -131,10 +131,10 @@ export function ConfirmProvider({ children }: { children: ReactNode }) {
           aria-describedby={options.body ? 'confirm-dialog-body' : undefined}
         >
           <div
-            className="absolute inset-0 bg-ink/30 backdrop-blur-[2px]"
+            className="absolute inset-0 bg-black/30 backdrop-blur-[2px] dark:bg-black/60"
             onClick={handleCancel}
           />
-          <div className="relative w-[min(92vw,420px)] overflow-hidden rounded-2xl border border-border bg-card shadow-[0_20px_50px_rgba(28,25,23,0.16)]">
+          <div className="relative w-[min(92vw,420px)] overflow-hidden rounded-2xl border border-border bg-card shadow-[0_20px_50px_rgba(28,25,23,0.16)] dark:shadow-[0_24px_60px_rgba(0,0,0,0.55)]">
             <div className="flex items-start gap-3 p-5">
               {options.danger && (
                 <span className="mt-0.5 grid size-8 shrink-0 place-items-center rounded-full bg-danger-soft text-danger">
@@ -177,10 +177,10 @@ export function ConfirmProvider({ children }: { children: ReactNode }) {
                 type="button"
                 onClick={handleConfirm}
                 className={[
-                  'rounded-xl px-3.5 py-1.5 text-[13px] font-medium text-white transition focus-visible:outline-2 focus-visible:outline-accent/60 focus-visible:outline-offset-2',
+                  'rounded-xl px-3.5 py-1.5 text-[13px] font-medium transition focus-visible:outline-2 focus-visible:outline-accent/60 focus-visible:outline-offset-2',
                   options.danger
-                    ? 'bg-danger hover:bg-danger-hover'
-                    : 'bg-ink hover:bg-[#292524]'
+                    ? 'bg-danger text-white hover:bg-danger-hover'
+                    : 'bg-btn-primary text-btn-primary-fg hover:bg-btn-primary-hover'
                 ].join(' ')}
               >
                 {options.confirmLabel ?? '确定'}

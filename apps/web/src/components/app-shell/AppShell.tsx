@@ -3,6 +3,7 @@
 import { usePathname, useRouter } from 'next/navigation';
 import { FormEvent, useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
 import {
+  BarChart3,
   BookOpen,
   ChevronDown,
   Columns2,
@@ -23,6 +24,7 @@ import {
   Plus,
   RefreshCw,
   Settings,
+  Sparkles,
   Trash2,
   WandSparkles,
   X
@@ -37,6 +39,7 @@ import { TimelinePanel } from '@/components/asset-hierarchy/TimelinePanel';
 import { VolumeOutlineEditor } from '@/components/asset-hierarchy/VolumeOutlineEditor';
 import {
   ChapterTreeByVolume,
+  formatChapterDisplayTitle,
   resolveDefaultVolumeIdForNewChapter
 } from '@/components/chapter-tree/ChapterTreeByVolume';
 import { CharacterStatePanel } from '@/components/chapter-tree/CharacterStatePanel';
@@ -59,6 +62,7 @@ import {
   listVolumes,
   reorderChapters,
   saveChapterContent,
+  seedDemoProject,
   updateChapterStatus
 } from '@/lib/api/writer-agent-api';
 import { ESCAPE_PRIORITY, useModalEscape } from '@/lib/modal-escape-stack';
@@ -72,9 +76,15 @@ import type {
 } from '@/types/workspace';
 import { useToast } from '@/components/ui/toast';
 import { useConfirmDanger } from '@/components/ui/confirm-dialog';
+import { ThemeToggle } from '@/components/ui/ThemeToggle';
 import { ModelApiSettingsModal } from '@/components/settings/ModelApiSettingsPanel';
 
 export type ServiceHealthState = 'checking' | 'online' | 'offline';
+export const NARROW_VIEWPORT_MAX_WIDTH = 1024;
+
+export function isNarrowViewportWidth(width: number): boolean {
+  return width <= NARROW_VIEWPORT_MAX_WIDTH;
+}
 
 export function deriveHealthDisplay(
   health: ServiceHealthState,
@@ -166,6 +176,9 @@ export function AppShell({ children, projectId, chapterId }: AppShellProps) {
     setProject,
     studioLayout,
     setStudioLayout,
+    narrowDrawer,
+    setNarrowDrawer,
+    loadFeatureFlags,
     sendPromptToAgent,
     updateChapterInWorkspace
   } = useWorkspaceStore();
@@ -194,6 +207,8 @@ export function AppShell({ children, projectId, chapterId }: AppShellProps) {
   const [statusMenuOpenFor, setStatusMenuOpenFor] = useState<string | null>(null);
   const [chapterTreeOpen, setChapterTreeOpen] = useState(false);
   const [assetTreeOpen, setAssetTreeOpen] = useState(true);
+  const [isNarrowViewport, setIsNarrowViewport] = useState(false);
+  const [seedingDemo, setSeedingDemo] = useState(false);
   const [healthState, setHealthState] = useState<ServiceHealthState>('checking');
   const [visitedPanels, setVisitedPanels] = useState<Record<KeepAlivePanelKey, boolean>>({
     dashboard: true,
@@ -223,6 +238,29 @@ export function AppShell({ children, projectId, chapterId }: AppShellProps) {
       : activePanel === 'editor'
         ? 'editor'
         : 'settings_assets';
+
+  useEffect(() => {
+    void loadFeatureFlags();
+  }, [loadFeatureFlags]);
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const syncNarrow = () => {
+      const narrow = isNarrowViewportWidth(window.innerWidth);
+      setIsNarrowViewport(narrow);
+      if (!narrow) {
+        setNarrowDrawer('none');
+      }
+    };
+    syncNarrow();
+    window.addEventListener('resize', syncNarrow);
+    return () => window.removeEventListener('resize', syncNarrow);
+  }, [setNarrowDrawer]);
+
+  useModalEscape(isNarrowViewport && narrowDrawer !== 'none', () => setNarrowDrawer('none'), {
+    id: 'app-shell-narrow-drawer',
+    priority: ESCAPE_PRIORITY.DRAWER
+  });
 
   // 订阅全局 requestOpenLlmSettings() 触发器（WT-3 / WT-4 Toast Action 与抽屉错误卡片共用）
   useEffect(() => {
@@ -345,6 +383,34 @@ export function AppShell({ children, projectId, chapterId }: AppShellProps) {
     setNewBookGenre('');
     setNewBookCore('');
     setNewBookOpen(true);
+  }
+
+  async function handleSeedDemoFromMenu() {
+    if (seedingDemo) return;
+    const allowed = await confirmLeaveIfDirty();
+    if (!allowed) return;
+    setProjectMenuOpen(false);
+    setSeedingDemo(true);
+    try {
+      const ws = await seedDemoProject();
+      emitLocalEvent('demo_project_seeded', {
+        ok: true,
+        existing_project_count: projects.length
+      });
+      applyWorkspace(ws);
+      show('已加载《雾港回声（体验版）》，现在可以直接体验体检与 Diff 精修', {
+        type: 'success'
+      });
+      router.push(`/projects/${ws.project.id}`);
+    } catch (err) {
+      emitLocalEvent('demo_project_seeded', {
+        ok: false,
+        existing_project_count: projects.length
+      });
+      show(getReadableErrorMessage(err), { type: 'error' });
+    } finally {
+      setSeedingDemo(false);
+    }
   }
 
   async function handleSubmitNewBook(e: FormEvent) {
@@ -598,6 +664,12 @@ export function AppShell({ children, projectId, chapterId }: AppShellProps) {
     if (canvasFocus.workbenchTab !== undefined) {
       setWorkbenchTab(canvasFocus.workbenchTab);
     }
+    if (canvasFocus.panel === 'settings' && activeProjectId) {
+      if (!isSettingsRoute) {
+        router.push(`/projects/${activeProjectId}/settings`);
+      }
+      return;
+    }
     if (isStandaloneSubpage && activeProjectId) {
       router.push(`/projects/${activeProjectId}`);
     }
@@ -753,12 +825,26 @@ export function AppShell({ children, projectId, chapterId }: AppShellProps) {
           {!isRelations && (
             <button
               type="button"
-              onClick={() => setAssetTreeOpen((v) => !v)}
-              title={assetTreeOpen ? '收起设定目录' : '展开设定目录'}
-              className="inline-flex items-center gap-1 rounded-lg px-2 py-1 text-xs text-ink-secondary transition hover:bg-track hover:text-ink"
+              onClick={() => {
+                if (isNarrowViewport) {
+                  setNarrowDrawer(narrowDrawer === 'sidebar' ? 'none' : 'sidebar');
+                } else {
+                  setAssetTreeOpen((v) => !v);
+                }
+              }}
+              title={
+                isNarrowViewport
+                  ? narrowDrawer === 'sidebar'
+                    ? '收起设定目录'
+                    : '展开设定目录'
+                  : assetTreeOpen
+                    ? '收起设定目录'
+                    : '展开设定目录'
+              }
+              className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-lg px-2 py-1 text-xs text-ink-secondary transition hover:bg-track hover:text-ink"
             >
               <PanelLeft size={13} />
-              <span>目录</span>
+              <span>{isNarrowViewport ? '设定目录' : '目录'}</span>
             </button>
           )}
           <div className="flex items-center gap-0.5 rounded-lg bg-track p-0.5 text-xs">
@@ -801,8 +887,8 @@ export function AppShell({ children, projectId, chapterId }: AppShellProps) {
             <RelationsGraphPanel />
           </div>
         ) : (
-          <div className="flex min-h-0 flex-1 overflow-hidden">
-            {assetTreeOpen && (
+          <div className="relative flex min-h-0 flex-1 overflow-hidden">
+            {!isNarrowViewport && assetTreeOpen && (
               <aside className="flex w-[216px] shrink-0 flex-col overflow-hidden border-r border-border bg-parchment">
                 <AssetTree
                   projectId={activeProjectId}
@@ -810,6 +896,37 @@ export function AppShell({ children, projectId, chapterId }: AppShellProps) {
                   onSelect={(s) => setSelection(s)}
                 />
               </aside>
+            )}
+            {isNarrowViewport && narrowDrawer === 'sidebar' && (
+              <div className="fixed inset-0 z-[200] flex" role="dialog" aria-modal="true" aria-label="设定目录抽屉">
+                <div
+                  className="absolute inset-0 bg-black/40 dark:bg-black/60"
+                  onClick={() => setNarrowDrawer('none')}
+                />
+                <aside className="relative flex h-full w-[min(84vw,260px)] shrink-0 flex-col overflow-hidden border-r border-border bg-parchment shadow-[0_20px_50px_rgba(28,25,23,0.18)]">
+                  <div className="flex h-11 shrink-0 items-center justify-between border-b border-border px-3.5">
+                    <span className="text-xs font-semibold text-ink">设定目录</span>
+                    <button
+                      type="button"
+                      onClick={() => setNarrowDrawer('none')}
+                      aria-label="关闭设定目录抽屉"
+                      className="rounded-lg p-1 text-ink-muted hover:bg-track hover:text-ink"
+                    >
+                      <X size={14} />
+                    </button>
+                  </div>
+                  <div className="min-h-0 flex-1 overflow-hidden">
+                    <AssetTree
+                      projectId={activeProjectId}
+                      selection={selection}
+                      onSelect={(s) => {
+                        setSelection(s);
+                        setNarrowDrawer('none');
+                      }}
+                    />
+                  </div>
+                </aside>
+              </div>
             )}
             <div className="min-h-0 min-w-0 flex-1 overflow-hidden bg-paper">
               {renderAssetEditor()}
@@ -822,32 +939,61 @@ export function AppShell({ children, projectId, chapterId }: AppShellProps) {
 
   function renderEditorCanvas() {
     const isEditorRoute = pathname.includes('/editor/');
+    const chapterSidebarBody = (
+      <>
+        <div className="min-h-0 flex-1 overflow-hidden">
+          <ChapterTreeByVolume
+            volumes={volumes}
+            chapters={chapters}
+            activeChapterId={activeChapterId}
+            onSelectChapter={(chId) => {
+              setChapter(chId);
+              setSelection(null);
+              if (isNarrowViewport) setNarrowDrawer('none');
+            }}
+            onReorder={handleReorder}
+            onMoveChapterToVolume={handleMoveChapterToVolume}
+          />
+        </div>
+        <CharacterStatePanel projectId={activeProjectId} chapterId={activeChapterId} />
+        <ChapterStatusStrip
+          chapters={chapters}
+          statusMenuOpenFor={statusMenuOpenFor}
+          setStatusMenuOpenFor={setStatusMenuOpenFor}
+          onStatusChange={handleStatusChange}
+          onDelete={handleDeleteChapter}
+        />
+      </>
+    );
+
     return (
-      <div className="flex h-full min-w-0 overflow-hidden bg-paper">
-        {chapterTreeOpen && (
+      <div className="relative flex h-full min-w-0 overflow-hidden bg-paper">
+        {!isNarrowViewport && chapterTreeOpen && (
           <aside className="flex w-[224px] shrink-0 flex-col overflow-hidden border-r border-border bg-parchment">
-            <div className="min-h-0 flex-1 overflow-hidden">
-              <ChapterTreeByVolume
-                volumes={volumes}
-                chapters={chapters}
-                activeChapterId={activeChapterId}
-                onSelectChapter={(chId) => {
-                  setChapter(chId);
-                  setSelection(null);
-                }}
-                onReorder={handleReorder}
-                onMoveChapterToVolume={handleMoveChapterToVolume}
-              />
-            </div>
-            <CharacterStatePanel projectId={activeProjectId} chapterId={activeChapterId} />
-            <ChapterStatusStrip
-              chapters={chapters}
-              statusMenuOpenFor={statusMenuOpenFor}
-              setStatusMenuOpenFor={setStatusMenuOpenFor}
-              onStatusChange={handleStatusChange}
-              onDelete={handleDeleteChapter}
-            />
+            {chapterSidebarBody}
           </aside>
+        )}
+        {isNarrowViewport && narrowDrawer === 'sidebar' && (
+          <div className="fixed inset-0 z-[200] flex" role="dialog" aria-modal="true" aria-label="章节目录抽屉">
+            <div
+              className="absolute inset-0 bg-black/40 dark:bg-black/60"
+              onClick={() => setNarrowDrawer('none')}
+            />
+            <aside className="relative flex h-full w-[min(84vw,260px)] shrink-0 flex-col overflow-hidden border-r border-border bg-parchment shadow-[0_20px_50px_rgba(28,25,23,0.18)]">
+              <div className="flex h-11 shrink-0 items-center justify-between border-b border-border px-3.5">
+                <span className="text-xs font-semibold text-ink">章节目录</span>
+                <button
+                  type="button"
+                  onClick={() => setNarrowDrawer('none')}
+                  aria-label="关闭章节目录抽屉"
+                  className="rounded-lg p-1 text-ink-muted hover:bg-track hover:text-ink"
+                >
+                  <X size={14} />
+                </button>
+              </div>
+              {chapterSidebarBody}
+            </aside>
+          </div>
         )}
         <div className="flex min-h-0 min-w-0 flex-1 flex-col bg-paper">
           <WorkbenchMain
@@ -859,8 +1005,14 @@ export function AppShell({ children, projectId, chapterId }: AppShellProps) {
             onCreateVolume={handleCreateVolumeFromWorkbench}
             tab={workbenchTab}
             onTabChange={setWorkbenchTab}
-            chapterTreeOpen={chapterTreeOpen}
-            onToggleChapterTree={() => setChapterTreeOpen((v) => !v)}
+            chapterTreeOpen={isNarrowViewport ? narrowDrawer === 'sidebar' : chapterTreeOpen}
+            onToggleChapterTree={() => {
+              if (isNarrowViewport) {
+                setNarrowDrawer(narrowDrawer === 'sidebar' ? 'none' : 'sidebar');
+              } else {
+                setChapterTreeOpen((v) => !v);
+              }
+            }}
             bodyContent={isEditorRoute && children ? children : <ChapterEditorClient />}
             bodyHeaderExtra={
               <>
@@ -880,15 +1032,16 @@ export function AppShell({ children, projectId, chapterId }: AppShellProps) {
                 </button>
                 <button
                   type="button"
-                  onClick={() =>
+                  onClick={() => {
+                    if (isNarrowViewport) setNarrowDrawer('chat');
                     sendPromptToAgent(
                       '请先装配当前上下文并参考正文写作规范，为本书续写下一章正文草稿并同步本章记忆。',
                       true
-                    )
-                  }
+                    );
+                  }}
                   disabled={!activeProjectId}
                   title={!activeProjectId ? '请先选择一部小说' : '让 AI 搭档沿当前剧情写下一章'}
-                  className="inline-flex items-center gap-1 whitespace-nowrap rounded-lg bg-ink px-2.5 py-1 text-xs font-medium text-white transition hover:bg-[#292524] disabled:cursor-not-allowed disabled:opacity-45"
+                  className="inline-flex items-center gap-1 whitespace-nowrap rounded-lg bg-btn-primary px-2.5 py-1 text-xs font-medium text-btn-primary-fg transition hover:bg-btn-primary-hover disabled:cursor-not-allowed disabled:opacity-45"
                 >
                   <WandSparkles size={11} />
                   AI 续写
@@ -901,8 +1054,8 @@ export function AppShell({ children, projectId, chapterId }: AppShellProps) {
     );
   }
 
-  const showChat = studioLayout !== 'canvas';
-  const showCanvas = studioLayout !== 'chat';
+  const showChat = isNarrowViewport ? narrowDrawer === 'chat' : studioLayout !== 'canvas';
+  const showCanvas = isNarrowViewport ? true : studioLayout !== 'chat';
   const healthDisplay = deriveHealthDisplay(healthState, isWorkspaceLoading);
 
   const topTabs: Array<{ key: TopNavKey; label: string; title: string; icon: typeof Home }> = [
@@ -1005,6 +1158,20 @@ export function AppShell({ children, projectId, chapterId }: AppShellProps) {
                       <Plus size={13} />
                       新建小说…
                     </button>
+                    <button
+                      type="button"
+                      onClick={() => void handleSeedDemoFromMenu()}
+                      disabled={seedingDemo}
+                      title="免配 API Key 体验示范书、去 AI 味体检与 Diff 精修"
+                      className="flex w-full items-center gap-2 px-3 py-2 text-left text-[12.5px] font-medium text-ink-secondary transition hover:bg-sunken hover:text-ink disabled:cursor-not-allowed disabled:opacity-50"
+                    >
+                      {seedingDemo ? (
+                        <Loader2 size={13} className="animate-spin text-accent" />
+                      ) : (
+                        <Sparkles size={13} className="text-accent" />
+                      )}
+                      {seedingDemo ? '正在准备体验示例书…' : '加载体验示例书'}
+                    </button>
                   </div>
                 </div>
               </>
@@ -1037,31 +1204,50 @@ export function AppShell({ children, projectId, chapterId }: AppShellProps) {
           })}
         </nav>
 
-        {/* 右：三态布局 + 更多菜单 */}
+        {/* 右：窄屏 AI 搭档抽屉入口 / 宽屏三态布局 + 主题切换 + 更多菜单 */}
         <div className="flex shrink-0 items-center gap-2">
-          <div className="flex items-center gap-0.5 rounded-xl bg-track p-1">
-            {LAYOUT_OPTIONS.map((opt) => {
-              const Icon = opt.icon;
-              const active = studioLayout === opt.key;
-              return (
-                <button
-                  key={opt.key}
-                  type="button"
-                  onClick={() => setStudioLayout(opt.key)}
-                  title={opt.label}
-                  className={[
-                    'inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-lg px-2 py-1 text-[11px] font-medium transition',
-                    active
-                      ? 'bg-card text-ink shadow-[0_1px_2px_rgba(28,25,23,0.06)]'
-                      : 'text-ink-secondary hover:text-ink'
-                  ].join(' ')}
-                >
-                  <Icon size={12} />
-                  <span className="hidden lg:inline">{opt.label}</span>
-                </button>
-              );
-            })}
-          </div>
+          {isNarrowViewport ? (
+            <button
+              type="button"
+              onClick={() => setNarrowDrawer(narrowDrawer === 'chat' ? 'none' : 'chat')}
+              title={narrowDrawer === 'chat' ? '收起 AI 搭档抽屉' : '展开 AI 搭档抽屉'}
+              className={[
+                'inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-xl border px-2.5 py-1.5 text-xs font-medium transition',
+                narrowDrawer === 'chat'
+                  ? 'border-accent bg-accent-soft text-accent'
+                  : 'border-border bg-card text-ink-secondary hover:bg-sunken hover:text-ink'
+              ].join(' ')}
+            >
+              <MessageSquare size={13} className="text-accent" />
+              <span>AI 搭档</span>
+            </button>
+          ) : (
+            <div className="flex items-center gap-0.5 rounded-xl bg-track p-1">
+              {LAYOUT_OPTIONS.map((opt) => {
+                const Icon = opt.icon;
+                const active = studioLayout === opt.key;
+                return (
+                  <button
+                    key={opt.key}
+                    type="button"
+                    onClick={() => setStudioLayout(opt.key)}
+                    title={opt.label}
+                    className={[
+                      'inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-lg px-2 py-1 text-[11px] font-medium transition',
+                      active
+                        ? 'bg-card text-ink shadow-[0_1px_2px_rgba(28,25,23,0.06)]'
+                        : 'text-ink-secondary hover:text-ink'
+                    ].join(' ')}
+                  >
+                    <Icon size={12} />
+                    <span className="hidden lg:inline">{opt.label}</span>
+                  </button>
+                );
+              })}
+            </div>
+          )}
+
+          <ThemeToggle />
 
           <div className="relative">
             <button
@@ -1115,6 +1301,14 @@ export function AppShell({ children, projectId, chapterId }: AppShellProps) {
                   >
                     <Settings size={13} className="text-ink-secondary" />
                     项目设置
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void handleNavigateHref('/stats')}
+                    className="flex w-full items-center gap-2 px-3 py-2 text-left text-[13px] text-ink transition hover:bg-sunken"
+                  >
+                    <BarChart3 size={13} className="text-accent" />
+                    创作统计
                   </button>
                   <button
                     type="button"
@@ -1182,21 +1376,49 @@ export function AppShell({ children, projectId, chapterId }: AppShellProps) {
         </div>
       )}
 
-      {/* 极简双栏主体：左 AI 搭档（保活不卸载） ↔ 右 清爽画布（面板保活） */}
-      <div className="flex min-h-0 flex-1 overflow-hidden">
+      {/* 极简双栏主体：宽屏左 AI 搭档 ↔ 右清雅画布；≤1024px 窄屏左侧滑出 AI 搭档抽屉 */}
+      <div className="relative flex min-h-0 flex-1 overflow-hidden">
+        {isNarrowViewport && narrowDrawer === 'chat' && (
+          <div
+            className="fixed inset-0 z-[195] bg-black/40 backdrop-blur-[1px] dark:bg-black/60"
+            onClick={() => setNarrowDrawer('none')}
+          />
+        )}
         <section
-          style={studioLayout === 'split' ? { width: chatWidth } : undefined}
+          role={isNarrowViewport && narrowDrawer === 'chat' ? 'dialog' : undefined}
+          aria-modal={isNarrowViewport && narrowDrawer === 'chat' ? 'true' : undefined}
+          aria-label={isNarrowViewport && narrowDrawer === 'chat' ? 'AI 搭档抽屉' : undefined}
+          style={!isNarrowViewport && studioLayout === 'split' ? { width: chatWidth } : undefined}
           className={[
             'min-h-0 flex-col bg-parchment',
-            showChat ? 'flex' : 'hidden',
-            studioLayout === 'chat' ? 'w-full' : 'shrink-0 border-r border-border',
-            isResizing ? '' : 'transition-[width] duration-150'
+            isNarrowViewport
+              ? narrowDrawer === 'chat'
+                ? 'fixed inset-y-0 left-0 z-[200] flex w-[min(90vw,420px)] border-r border-border shadow-[0_20px_50px_rgba(28,25,23,0.2)]'
+                : 'hidden'
+              : [
+                  showChat ? 'flex' : 'hidden',
+                  studioLayout === 'chat' ? 'w-full' : 'shrink-0 border-r border-border',
+                  isResizing ? '' : 'transition-[width] duration-150'
+                ].join(' ')
           ].join(' ')}
         >
+          {isNarrowViewport && narrowDrawer === 'chat' && (
+            <div className="flex h-11 shrink-0 items-center justify-between border-b border-border bg-paper px-4">
+              <span className="text-xs font-semibold text-ink">AI 搭档</span>
+              <button
+                type="button"
+                onClick={() => setNarrowDrawer('none')}
+                aria-label="关闭 AI 搭档抽屉"
+                className="rounded-lg p-1 text-ink-muted hover:bg-track hover:text-ink"
+              >
+                <X size={14} />
+              </button>
+            </div>
+          )}
           <div
             className={[
               'flex min-h-0 flex-1 flex-col p-3.5',
-              studioLayout === 'chat' ? 'mx-auto w-full max-w-3xl py-5' : ''
+              !isNarrowViewport && studioLayout === 'chat' ? 'mx-auto w-full max-w-3xl py-5' : ''
             ].join(' ')}
           >
             {activeProjectId ? (
@@ -1214,7 +1436,7 @@ export function AppShell({ children, projectId, chapterId }: AppShellProps) {
                   <button
                     type="button"
                     onClick={handleOpenNewBookModal}
-                    className="inline-flex items-center gap-1 rounded-xl bg-ink px-3.5 py-2 text-xs font-medium text-white transition hover:bg-[#292524]"
+                    className="inline-flex items-center gap-1 rounded-xl bg-btn-primary px-3.5 py-2 text-xs font-medium text-btn-primary-fg transition hover:bg-btn-primary-hover"
                   >
                     <Plus size={12} />
                     新建小说
@@ -1232,7 +1454,7 @@ export function AppShell({ children, projectId, chapterId }: AppShellProps) {
           </div>
         </section>
 
-        {studioLayout === 'split' && (
+        {!isNarrowViewport && studioLayout === 'split' && (
           <div
             role="separator"
             aria-orientation="vertical"
@@ -1303,7 +1525,7 @@ export function AppShell({ children, projectId, chapterId }: AppShellProps) {
       {/* 轻量级新建小说弹窗 */}
       {newBookOpen && (
         <div
-          className="fixed inset-0 z-[300] flex items-center justify-center bg-ink/35 p-4 backdrop-blur-[2px]"
+          className="fixed inset-0 z-[300] flex items-center justify-center bg-black/40 p-4 backdrop-blur-[2px] dark:bg-black/65"
           role="dialog"
           aria-modal="true"
           aria-labelledby="new-book-modal-title"
@@ -1397,7 +1619,7 @@ export function AppShell({ children, projectId, chapterId }: AppShellProps) {
                   type="submit"
                   disabled={busyProjectAction === 'create'}
                   title={busyProjectAction === 'create' ? '正在创建小说…' : '创建并进入工作台'}
-                  className="inline-flex items-center gap-1.5 rounded-xl bg-ink px-4 py-1.5 text-xs font-medium text-white hover:bg-[#292524] disabled:cursor-not-allowed disabled:opacity-45"
+                  className="inline-flex items-center gap-1.5 rounded-xl bg-btn-primary px-4 py-1.5 text-xs font-medium text-btn-primary-fg hover:bg-btn-primary-hover disabled:cursor-not-allowed disabled:opacity-45"
                 >
                   {busyProjectAction === 'create' && <Loader2 size={12} className="animate-spin" />}
                   创建并打开
@@ -1457,7 +1679,7 @@ function ChapterStatusStrip({
                 className="group flex items-center gap-2 rounded-lg border border-border bg-card px-2.5 py-1.5"
               >
                 <span className="flex-1 truncate text-[12px] text-ink" title={ch.title}>
-                  第 {ch.chapterOrder} 章 · {ch.title}
+                  第 {ch.chapterOrder} 章 · {formatChapterDisplayTitle(ch.title)}
                 </span>
                 <div className="relative">
                   <button

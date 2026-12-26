@@ -21,9 +21,12 @@ import {
 import { useWorkspaceStore } from '@/stores/workspace-store';
 import { useToast } from '@/components/ui/toast';
 import { useConfirmDanger } from '@/components/ui/confirm-dialog';
+import { formatChapterDisplayTitle } from '@/components/chapter-tree/ChapterTreeByVolume';
 import {
   RevisionDiffPanel,
+  RevisionProvenanceCard,
   computeLocalRevisionDiff,
+  formatPolishIntensityLabel,
   formatRevisionStatusMeta,
   formatSourceEngineLabel
 } from '@/components/diff/RevisionDiffPanel';
@@ -85,6 +88,7 @@ export function RevisionsClient() {
   const [loadError, setLoadError] = useState<string | null>(null);
 
   const [expandedPreviewIds, setExpandedPreviewIds] = useState<Set<string>>(new Set());
+  const [expandedProvenanceIds, setExpandedProvenanceIds] = useState<Set<string>>(new Set());
   const [activeDiffRevision, setActiveDiffRevision] = useState<RevisionRecordSummary | null>(null);
   const [restoringId, setRestoringId] = useState<string | null>(null);
 
@@ -234,7 +238,7 @@ export function RevisionsClient() {
               <option value="">全部章节</option>
               {chapters.map((chapter) => (
                 <option key={chapter.id} value={chapter.id}>
-                  第 {chapter.chapterOrder} 章 · {chapter.title}
+                  第 {chapter.chapterOrder} 章 · {formatChapterDisplayTitle(chapter.title)}
                 </option>
               ))}
             </select>
@@ -289,7 +293,7 @@ export function RevisionsClient() {
             <button
               type="button"
               onClick={() => void fetchFirstPage()}
-              className="mt-3 inline-flex items-center gap-1.5 rounded-xl border border-danger-border bg-card px-3.5 py-1.5 text-xs font-medium text-danger-ink transition hover:bg-white"
+              className="mt-3 inline-flex items-center gap-1.5 rounded-xl border border-danger-border bg-card px-3.5 py-1.5 text-xs font-medium text-danger-ink transition hover:bg-sunken"
             >
               <RefreshCw size={12} />
               重试加载
@@ -339,7 +343,7 @@ export function RevisionsClient() {
                       </span>
                       <span className="text-[13px] font-semibold text-ink">
                         {chapter
-                          ? `第 ${chapter.chapterOrder} 章 · ${chapter.title}`
+                          ? `第 ${chapter.chapterOrder} 章 · ${formatChapterDisplayTitle(chapter.title)}`
                           : '未关联章节'}
                       </span>
                       {targetLocked && (
@@ -354,6 +358,13 @@ export function RevisionsClient() {
                       <span className="rounded-full border border-border bg-paper px-2 py-0.5 text-[11px] text-ink-secondary">
                         {formatSourceEngineLabel(revision.sourceEngine)}
                       </span>
+                      {(revision.polishIntensity ?? revision.provenance?.polishIntensity) && (
+                        <span className="rounded-full border border-border bg-paper px-2 py-0.5 text-[11px] text-ink-muted">
+                          {formatPolishIntensityLabel(
+                            revision.polishIntensity ?? revision.provenance?.polishIntensity
+                          )}
+                        </span>
+                      )}
                     </div>
                     <span className="text-xs text-ink-muted">
                       {formatRelativeTime(revision.createdAt)}
@@ -379,6 +390,25 @@ export function RevisionsClient() {
                       </p>
                     )}
                   </div>
+
+                  {/* v1.3 复用借鉴溯源卡（默认折叠单行摘要） */}
+                  {revision.provenance && (
+                    <div className="mt-3">
+                      <RevisionProvenanceCard
+                        provenance={revision.provenance}
+                        expanded={expandedProvenanceIds.has(revision.id)}
+                        onToggleExpand={() =>
+                          setExpandedProvenanceIds((prev) => {
+                            const next = new Set(prev);
+                            if (next.has(revision.id)) next.delete(revision.id);
+                            else next.add(revision.id);
+                            return next;
+                          })
+                        }
+                        compact
+                      />
+                    </div>
+                  )}
 
                   {/* 折叠态红绿 Diff 摘要预览 */}
                   <div className="mt-3">
@@ -434,7 +464,7 @@ export function RevisionsClient() {
                     <button
                       type="button"
                       onClick={() => setActiveDiffRevision(revision)}
-                      className="inline-flex items-center gap-1.5 whitespace-nowrap rounded-xl border border-accent-border bg-accent-soft px-3 py-1.5 text-xs font-medium text-accent transition hover:bg-[#F3DFD3]"
+                      className="inline-flex items-center gap-1.5 whitespace-nowrap rounded-xl border border-accent-border bg-accent-soft px-3 py-1.5 text-xs font-medium text-accent transition hover:bg-accent-border/40"
                     >
                       <FileDiff size={12} />
                       查看完整 Diff
