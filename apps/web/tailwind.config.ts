@@ -51,6 +51,14 @@ const config: Config = {
           soft: 'var(--locked-soft)',
           border: 'var(--locked-border)'
         },
+        diff: {
+          'add-bg': 'var(--diff-add-bg)',
+          'add-strong': 'var(--diff-add-strong)',
+          'add-ink': 'var(--diff-add-ink)',
+          'del-bg': 'var(--diff-del-bg)',
+          'del-strong': 'var(--diff-del-strong)',
+          'del-ink': 'var(--diff-del-ink)'
+        },
         // 保留兼容别名
         background: 'var(--bg)',
         foreground: 'var(--fg)',

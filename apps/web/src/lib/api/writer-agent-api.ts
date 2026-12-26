@@ -1,14 +1,25 @@
 import type {
   ChapterMemorySyncStatus,
   ChapterOutline,
+  ChapterSummary as WorkspaceChapterSummary,
   CharacterCard,
   CharacterRelationship,
   CharacterState,
   ChatMessage,
   ChatMessagesPage,
+  ConversationSummary,
   Foreshadow,
+  ForeshadowSyncAction,
+  ForeshadowingEventRecord,
+  LoreEntry,
   MemorySyncStatus,
+  RevisionDiffResponse,
+  RevisionRecordSummary,
+  RevisionsPageResponse,
   StoryAssetSummary,
+  TimelineEvent,
+  TxtImportCommitPayload,
+  TxtImportPreviewResponse,
   Volume,
   WorkspaceContext,
   WorkspaceSnapshot
@@ -40,6 +51,7 @@ export type ChapterCreatePayload = {
   chapterOrder?: number;
   content?: string;
   status?: WorkspaceSnapshot['chapters'][number]['status'];
+  volumeId?: string | null;
 };
 
 export type ChapterUpdatePayload = {
@@ -47,6 +59,7 @@ export type ChapterUpdatePayload = {
   content?: string;
   chapterOrder?: number;
   status?: WorkspaceSnapshot['chapters'][number]['status'];
+  volumeId?: string | null;
 };
 
 export type StoryAssetPayload = {
@@ -141,10 +154,17 @@ export class ApiError extends Error {
   readonly code?: string;
   readonly rawDetail?: string;
   readonly path?: string;
+  readonly extra?: Record<string, unknown>;
 
   constructor(
     message: string,
-    opts: { status: number; code?: string; rawDetail?: string; path?: string }
+    opts: {
+      status: number;
+      code?: string;
+      rawDetail?: string;
+      path?: string;
+      extra?: Record<string, unknown>;
+    }
   ) {
     super(message);
     this.name = 'ApiError';
@@ -152,6 +172,7 @@ export class ApiError extends Error {
     this.code = opts.code;
     this.rawDetail = opts.rawDetail;
     this.path = opts.path;
+    this.extra = opts.extra;
   }
 }
 
@@ -199,7 +220,7 @@ function extractValidationHint(detail: unknown): string {
 }
 
 /**
- * 统一将后端结构化错误码与 HTTP 状态映射为 OPS v1.1 核定的人话提示文案。
+ * 统一将后端结构化错误码与 HTTP 状态映射为 OPS v1.2 核定的人话提示文案（全站 27 项锁定错误码）。
  * 严禁向用户暴露 `/api/... failed: <status>`、`422`/`500` 或底层堆栈。
  */
 export function mapApiErrorMessage(opts: {
@@ -214,6 +235,7 @@ export function mapApiErrorMessage(opts: {
   const detailText = typeof detail === 'string' ? detail : undefined;
 
   switch (code) {
+    // ── v1.1 沿用错误码（13 项）──
     case 'LLM_NOT_CONFIGURED':
       return '尚未配置模型 API Key，完成配置后即可使用该功能';
     case 'LLM_PROTOCOL_UNSUPPORTED':
@@ -227,12 +249,16 @@ export function mapApiErrorMessage(opts: {
     case 'EXPORT_EMPTY_BOOK':
       return '本书暂无章节，先写下第一章再导出吧';
     case 'EXPORT_INVALID_FORMAT':
-      return '仅支持导出 txt 或 md 格式';
+      return '仅支持导出 txt、md、docx 或设定集格式';
     case 'UPLOAD_INVALID_TYPE':
     case 'UPLOAD_TYPE_INVALID':
-      return path?.includes('/styles/')
-        ? '仅支持上传 .txt 或 .md 样章文件'
-        : '仅支持上传 .json 格式素材包';
+      if (path?.includes('/styles/')) {
+        return '仅支持上传 .txt 或 .md 样章文件';
+      }
+      if (path?.includes('/import-txt')) {
+        return '仅支持上传 .txt 格式文本文件';
+      }
+      return '仅支持上传 .json 格式素材包';
     case 'IMPORT_PATH_DISABLED':
     case 'IMPORT_LOCAL_PATH_DISABLED':
       return '为保护本机文件安全，本地路径导入已停用，请改用“上传文件”或“粘贴文本”';
@@ -247,6 +273,40 @@ export function mapApiErrorMessage(opts: {
       return '文件超过 10MB 上限，请拆分后再上传';
     case 'VALIDATION_ERROR':
       return extractValidationHint(detail);
+
+    // ── v1.2 新增锁定错误码（14 项，逐字对齐 ARCH RFC §3.1 与 OPS v1.0.0 §3.2）──
+    case 'SEGMENT_NOT_FOUND':
+      return '未在当前正文中找到要修改的段落，可能正文刚被改动过';
+    case 'SEGMENT_AMBIGUOUS':
+      return '这段内容在文中出现了多处，请多选中前后几句再精修';
+    case 'WORD_COUNT_DROP_GUARD':
+      return '新稿字数比原文少了超过 40%，为防误覆已转为待审修订稿';
+    case 'REVISION_CONFLICT':
+      return path?.includes('/rollback')
+        ? '应用该修订后你又手动修改过正文，回滚将覆盖这些新改动'
+        : '正文在生成修订稿后已被修改，无法自动精准替换';
+    case 'REVISION_INVALID_STATE':
+      return '这条修订记录状态已更新，当前无法重复执行该操作';
+    case 'REVISION_ROLLBACK_UNAVAILABLE':
+      return '这条早期修订缺少应用前原文快照，暂不支持一键回滚';
+    case 'RELATIONSHIP_SELF_LOOP':
+      return '不能将角色与自己建立关系，请选择另一位角色';
+    case 'RELATIONSHIP_DUPLICATE':
+      return '这两位角色之间已有同类型关系，可直接编辑原关系';
+    case 'LORE_INVALID_CATEGORY':
+      return '词条分类无效，请选择战力、道具、势力、地理、铁律或其他';
+    case 'EXPORT_PATH_FORBIDDEN':
+      return '导出文件名不能包含路径符号，请仅填写纯文件名后重试';
+    case 'IMPORT_ENCODING_UNSUPPORTED':
+      return '暂无法识别该文件的字符编码，请用记事本另存为 UTF-8 后重传';
+    case 'IMPORT_EMPTY_FILE':
+      return '文件内容为空，没有检测到可导入的小说正文';
+    case 'IMPORT_CHAPTER_LIMIT_EXCEEDED':
+      return '单次导入不能超过 2000 章，建议按分卷拆分成多个文件导入';
+    case 'IMPORT_PREVIEW_EXPIRED':
+      return '本次导入预览已过期，请重新选择文件生成预览';
+
+    // ── 通用网络 / 超时 / 内部兜底 ──
     case 'NETWORK_ERROR':
       return context === 'editor'
         ? '暂无法连接本地服务，修改已暂存本机，恢复后点“重试保存”'
@@ -335,15 +395,17 @@ async function readApiError(response: Response, path: string): Promise<ApiError>
   const status = response.status;
   let code: string | undefined;
   let rawDetail: unknown;
+  let extra: Record<string, unknown> | undefined;
   try {
     const text = await response.text();
     if (text) {
       try {
-        const data = JSON.parse(text) as { code?: unknown; detail?: unknown; message?: unknown; error?: unknown };
+        const data = JSON.parse(text) as Record<string, unknown>;
         if (typeof data.code === 'string' && data.code.trim()) {
           code = data.code.trim();
         }
         rawDetail = data.detail ?? data.message ?? data.error;
+        extra = data;
       } catch {
         rawDetail = text;
       }
@@ -365,7 +427,8 @@ async function readApiError(response: Response, path: string): Promise<ApiError>
     status,
     code,
     rawDetail: typeof rawDetail === 'string' ? rawDetail : undefined,
-    path
+    path,
+    extra
   });
 }
 
@@ -436,8 +499,29 @@ export async function updateProject(projectId: string, payload: ProjectUpdatePay
   return patchJson<WorkspaceSnapshot['project']>('/api/projects/' + encodeURIComponent(projectId), payload);
 }
 
-export async function getWorkspace(projectId = 'demo-project') {
-  return getJson<WorkspaceSnapshot>('/api/workspace?project_id=' + encodeURIComponent(projectId));
+export async function getWorkspace(
+  projectId = 'demo-project',
+  opts?: { includeChapterContent?: boolean }
+) {
+  const params = new URLSearchParams();
+  params.set('project_id', projectId);
+  if (typeof opts?.includeChapterContent === 'boolean') {
+    params.set('include_chapter_content', String(opts.includeChapterContent));
+  }
+  return getJson<WorkspaceSnapshot>('/api/workspace?' + params.toString());
+}
+
+/** v1.2 M2-4：按章懒加载完整正文（校验跨项目归属）。 */
+export async function getChapterDetail(
+  projectId: string,
+  chapterId: string
+): Promise<WorkspaceChapterSummary> {
+  return getJson<WorkspaceChapterSummary>(
+    '/api/projects/' +
+      encodeURIComponent(projectId) +
+      '/chapters/' +
+      encodeURIComponent(chapterId)
+  );
 }
 
 export async function updateWorkspaceContext(projectId: string, context: Partial<WorkspaceContext>) {
@@ -577,7 +661,14 @@ export async function searchMaterials(diagnosis: ParagraphDiagnosis, libraryIds:
   });
 }
 
-export async function runFusionRevision(sourceText: string, paragraphIds: string[], userGoal: string, libraryIds: string[], context: WorkspaceContext) {
+export async function runFusionRevision(
+  sourceText: string,
+  paragraphIds: string[],
+  userGoal: string,
+  libraryIds: string[],
+  context: WorkspaceContext,
+  opts?: { contextBefore?: string; contextAfter?: string }
+) {
   return postJson<FusionWorkflowResponse>('/api/workflows/fusion-revision', {
     projectId: context.projectId,
     chapterId: context.chapterId,
@@ -585,7 +676,9 @@ export async function runFusionRevision(sourceText: string, paragraphIds: string
     paragraphIds,
     userGoal,
     libraryIds,
-    context
+    context,
+    ...(opts?.contextBefore ? { contextBefore: opts.contextBefore } : {}),
+    ...(opts?.contextAfter ? { contextAfter: opts.contextAfter } : {})
   });
 }
 
@@ -611,6 +704,13 @@ export type ChatStatusResponse = {
   model: string;
 };
 
+export type WorkspaceDomainsUpdateEvent = {
+  kind: string;
+  domains: string[];
+  targetId?: string;
+  targetTitle?: string;
+};
+
 export type ChatStreamCallbacks = {
   onUserMessage?: (message: ChatStreamMessage, conversationId: string) => void;
   onStatus?: (phase: string) => void;
@@ -618,6 +718,8 @@ export type ChatStreamCallbacks = {
   onToolCall?: (step: ChatToolStep) => void;
   onToolResult?: (step: ChatToolStep) => void;
   onWorkspaceUpdate?: (kind: string, workspace: WorkspaceSnapshot) => void;
+  /** v1.2 轻量 SSE 变更域事件回调（RFC §3.4，单帧 < 2 KB）。 */
+  onWorkspaceDomainsUpdate?: (event: WorkspaceDomainsUpdateEvent) => void;
   onDelta: (delta: string) => void;
   onDone: (assistantMessage: ChatStreamMessage, workspace: WorkspaceSnapshot) => void;
   onError: (message: string) => void;
@@ -625,7 +727,38 @@ export type ChatStreamCallbacks = {
 };
 
 /**
+ * T-03 SSE 帧切分器：同时兼容 `\r\n\r\n` 与 `\n\n` 分隔符；
+ * `flush = true` 时吐出缓冲区末尾无空行收尾的残余帧（杜绝流尾 done/error 静默丢失）。
+ */
+export function consumeSseBuffer(
+  rawBuffer: string,
+  flush = false
+): { frames: string[]; rest: string } {
+  const normalized = rawBuffer.replace(/\r\n/g, '\n').replace(/\r/g, '\n');
+  const parts = normalized.split('\n\n');
+  const rest = flush ? '' : (parts.pop() ?? '');
+  const frames = parts.filter((frame) => frame.trim().length > 0);
+  if (flush && rest.trim().length > 0) {
+    frames.push(rest);
+  }
+  return { frames, rest: flush ? '' : rest };
+}
+
+/** 从单个 SSE 帧中提取 `data:` 负载（支持多行 `data:` 与有无空格前缀）。 */
+export function parseSseFrameData(frame: string): string | null {
+  const dataLines: string[] = [];
+  for (const line of frame.split('\n')) {
+    if (line.startsWith('data:')) {
+      dataLines.push(line.slice(5).replace(/^ /, ''));
+    }
+  }
+  if (dataLines.length === 0) return null;
+  return dataLines.join('\n');
+}
+
+/**
  * 流式聊天（DeepSeek Harness + MCP）：消费 SSE 事件流。
+ * T-03：兼容 `\r\n\r\n` 与 `\n\n`、并在流结束时 flush 残余帧。
  */
 export async function sendChatMessageStream(
   projectId: string,
@@ -654,6 +787,71 @@ export async function sendChatMessageStream(
   };
 
   let settled = false;
+  const processFrames = (frames: string[]) => {
+    for (const ev of frames) {
+      const payloadText = parseSseFrameData(ev);
+      if (!payloadText) continue;
+      try {
+        const json = JSON.parse(payloadText) as Record<string, unknown>;
+        const type = String(json.type ?? '');
+        if (type === 'error' && (json.error || json.code)) {
+          settled = true;
+          const errMsg = mapApiErrorMessage({
+            status: typeof json.status === 'number' ? json.status : 500,
+            code: typeof json.code === 'string' ? json.code : undefined,
+            detail: json.error,
+            path: '/api/chat/messages/stream'
+          });
+          cb.onError(errMsg);
+        } else if (type === 'user_message' && json.userMessage) {
+          cb.onUserMessage?.(json.userMessage as ChatStreamMessage, String(json.conversationId ?? ''));
+        } else if (type === 'status') {
+          cb.onStatus?.(String(json.phase ?? ''));
+        } else if (type === 'thinking' && typeof json.text === 'string') {
+          cb.onThinking?.(json.text);
+        } else if (type === 'tool_call') {
+          cb.onToolCall?.({
+            callId: String(json.callId ?? ''),
+            tool: String(json.tool ?? ''),
+            title: String(json.title ?? json.tool ?? '调用工具'),
+            status: 'running',
+          });
+        } else if (type === 'tool_result') {
+          cb.onToolResult?.({
+            callId: String(json.callId ?? ''),
+            tool: String(json.tool ?? ''),
+            title: String(json.title ?? json.tool ?? '调用工具'),
+            status: json.ok === false ? 'error' : 'done',
+            summary: typeof json.summary === 'string' ? json.summary : undefined,
+            kind: typeof json.kind === 'string' ? json.kind : undefined,
+            targetId: typeof json.targetId === 'string' ? json.targetId : undefined,
+            targetTitle: typeof json.targetTitle === 'string' ? json.targetTitle : undefined,
+          });
+        } else if (type === 'workspace_update') {
+          if (Array.isArray(json.domains)) {
+            const domains = json.domains.filter((item): item is string => typeof item === 'string');
+            cb.onWorkspaceDomainsUpdate?.({
+              kind: String(json.kind ?? ''),
+              domains,
+              targetId: typeof json.targetId === 'string' ? json.targetId : undefined,
+              targetTitle: typeof json.targetTitle === 'string' ? json.targetTitle : undefined
+            });
+          } else if (json.workspace) {
+            cb.onWorkspaceUpdate?.(String(json.kind ?? ''), json.workspace as WorkspaceSnapshot);
+          }
+        } else if (type === 'delta' && typeof json.delta === 'string') {
+          cb.onDelta(json.delta);
+        } else if (type === 'done' && json.workspace) {
+          settled = true;
+          const am = (json.assistantMessage ?? { id: '', content: '', role: 'assistant' }) as ChatStreamMessage;
+          cb.onDone(am, json.workspace as WorkspaceSnapshot);
+        }
+      } catch {
+        /* ignore malformed SSE line */
+      }
+    }
+  };
+
   try {
     armWatchdog();
     const response = await apiFetch('/api/chat/messages/stream', {
@@ -683,62 +881,20 @@ export async function sendChatMessageStream(
     let buffer = '';
     while (true) {
       const { done, value } = await reader.read();
-      if (done) break;
+      if (done) {
+        buffer += decoder.decode();
+        const tail = consumeSseBuffer(buffer, true);
+        if (tail.frames.length > 0) {
+          processFrames(tail.frames);
+        }
+        break;
+      }
       armWatchdog();
       buffer += decoder.decode(value, { stream: true });
-      const events = buffer.split('\n\n');
-      buffer = events.pop() ?? '';
-      for (const ev of events) {
-        const line = ev.split('\n').find((l) => l.startsWith('data: '));
-        if (!line) continue;
-        try {
-          const json = JSON.parse(line.slice(6)) as Record<string, unknown>;
-          const type = String(json.type ?? '');
-          if (type === 'error' && (json.error || json.code)) {
-            settled = true;
-            const errMsg = mapApiErrorMessage({
-              status: typeof json.status === 'number' ? json.status : 500,
-              code: typeof json.code === 'string' ? json.code : undefined,
-              detail: json.error,
-              path: '/api/chat/messages/stream'
-            });
-            cb.onError(errMsg);
-          } else if (type === 'user_message' && json.userMessage) {
-            cb.onUserMessage?.(json.userMessage as ChatStreamMessage, String(json.conversationId ?? ''));
-          } else if (type === 'status') {
-            cb.onStatus?.(String(json.phase ?? ''));
-          } else if (type === 'thinking' && typeof json.text === 'string') {
-            cb.onThinking?.(json.text);
-          } else if (type === 'tool_call') {
-            cb.onToolCall?.({
-              callId: String(json.callId ?? ''),
-              tool: String(json.tool ?? ''),
-              title: String(json.title ?? json.tool ?? '调用工具'),
-              status: 'running',
-            });
-          } else if (type === 'tool_result') {
-            cb.onToolResult?.({
-              callId: String(json.callId ?? ''),
-              tool: String(json.tool ?? ''),
-              title: String(json.title ?? json.tool ?? '调用工具'),
-              status: json.ok === false ? 'error' : 'done',
-              summary: typeof json.summary === 'string' ? json.summary : undefined,
-              kind: typeof json.kind === 'string' ? json.kind : undefined,
-              targetId: typeof json.targetId === 'string' ? json.targetId : undefined,
-              targetTitle: typeof json.targetTitle === 'string' ? json.targetTitle : undefined,
-            });
-          } else if (type === 'workspace_update' && json.workspace) {
-            cb.onWorkspaceUpdate?.(String(json.kind ?? ''), json.workspace as WorkspaceSnapshot);
-          } else if (type === 'delta' && typeof json.delta === 'string') {
-            cb.onDelta(json.delta);
-          } else if (type === 'done' && json.workspace) {
-            settled = true;
-            const am = (json.assistantMessage ?? { id: '', content: '', role: 'assistant' }) as ChatStreamMessage;
-            cb.onDone(am, json.workspace as WorkspaceSnapshot);
-          }
-        } catch {
-          /* ignore malformed SSE line */
-        }
+      const consumed = consumeSseBuffer(buffer, false);
+      buffer = consumed.rest;
+      if (consumed.frames.length > 0) {
+        processFrames(consumed.frames);
       }
     }
     if (!settled) cb.onError('回复被中断（未收到完整响应），请重试');
@@ -750,6 +906,9 @@ export async function sendChatMessageStream(
     if (cb.signal) cb.signal.removeEventListener('abort', onExternalAbort);
   }
 }
+
+/** 别名导出：兼容 PRD/RFC 文档中的 `streamDshChat` 命名。 */
+export const streamDshChat = sendChatMessageStream;
 
 export async function fetchChatStatus(): Promise<ChatStatusResponse> {
   return getJson<ChatStatusResponse>('/api/chat/status');
@@ -809,13 +968,7 @@ export type ConsistencyIssue = {
   message: string;
 };
 
-export type ForeshadowingEvent = {
-  id: string;
-  chapterId: string;
-  chapterOrder: number | null;
-  action: 'planted' | 'resolved';
-  description: string;
-};
+export type ForeshadowingEvent = ForeshadowingEventRecord;
 
 export type ForeshadowingTracking = {
   events: ForeshadowingEvent[];
@@ -896,9 +1049,36 @@ export async function deleteCharacter(projectId: string, characterId: string): P
   if (!response.ok) throw await readApiError(response, path);
 }
 
-// --- 关系 ---
+// --- 关系（v1.2 补齐 CRUD） ---
 export async function listRelationships(projectId: string): Promise<CharacterRelationship[]> {
   return getJson<CharacterRelationship[]>(PROJECT_BASE(projectId) + '/relationships');
+}
+
+export async function createRelationship(
+  projectId: string,
+  payload: Partial<CharacterRelationship>
+): Promise<CharacterRelationship> {
+  return postJson<CharacterRelationship>(PROJECT_BASE(projectId) + '/relationships', payload);
+}
+
+export async function updateRelationship(
+  projectId: string,
+  relationshipId: string,
+  payload: Partial<CharacterRelationship>
+): Promise<CharacterRelationship> {
+  return putJson<CharacterRelationship>(
+    PROJECT_BASE(projectId) + '/relationships/' + encodeURIComponent(relationshipId),
+    payload
+  );
+}
+
+export async function deleteRelationship(
+  projectId: string,
+  relationshipId: string
+): Promise<void> {
+  const path = PROJECT_BASE(projectId) + '/relationships/' + encodeURIComponent(relationshipId);
+  const response = await apiFetch(path, { method: 'DELETE' });
+  if (!response.ok) throw await readApiError(response, path);
 }
 
 // --- 章纲 ---
@@ -940,6 +1120,280 @@ export async function deleteForeshadow(projectId: string, foreshadowId: string):
   const path = PROJECT_BASE(projectId) + '/foreshadows/' + encodeURIComponent(foreshadowId);
   const response = await apiFetch(path, { method: 'DELETE' });
   if (!response.ok) throw await readApiError(response, path);
+}
+
+// ===== v1.2 M2-1：跨章有效角色状态 / 时间线 / 世界词条 / 伏笔事件审批 =====
+
+export async function listEffectiveCharacterStates(
+  projectId: string,
+  opts?: { chapterOrder?: number; characterIds?: string[] }
+): Promise<CharacterState[]> {
+  const params = new URLSearchParams();
+  if (typeof opts?.chapterOrder === 'number') {
+    params.set('chapterOrder', String(opts.chapterOrder));
+  }
+  if (opts?.characterIds && opts.characterIds.length > 0) {
+    params.set('characterIds', opts.characterIds.join(','));
+  }
+  const qs = params.toString();
+  return getJson<CharacterState[]>(
+    PROJECT_BASE(projectId) + '/character-states/effective' + (qs ? '?' + qs : '')
+  );
+}
+
+export async function listTimelineEvents(
+  projectId: string,
+  opts?: { chapterOrderMax?: number }
+): Promise<TimelineEvent[]> {
+  const params = new URLSearchParams();
+  if (typeof opts?.chapterOrderMax === 'number') {
+    params.set('chapterOrderMax', String(opts.chapterOrderMax));
+  }
+  const qs = params.toString();
+  return getJson<TimelineEvent[]>(PROJECT_BASE(projectId) + '/timeline' + (qs ? '?' + qs : ''));
+}
+
+export async function createTimelineEvent(
+  projectId: string,
+  payload: Partial<TimelineEvent>
+): Promise<TimelineEvent> {
+  return postJson<TimelineEvent>(PROJECT_BASE(projectId) + '/timeline', payload);
+}
+
+export async function updateTimelineEvent(
+  projectId: string,
+  eventId: string,
+  payload: Partial<TimelineEvent>
+): Promise<TimelineEvent> {
+  return putJson<TimelineEvent>(
+    PROJECT_BASE(projectId) + '/timeline/' + encodeURIComponent(eventId),
+    payload
+  );
+}
+
+export async function deleteTimelineEvent(projectId: string, eventId: string): Promise<void> {
+  const path = PROJECT_BASE(projectId) + '/timeline/' + encodeURIComponent(eventId);
+  const response = await apiFetch(path, { method: 'DELETE' });
+  if (!response.ok) throw await readApiError(response, path);
+}
+
+export async function listLoreEntries(
+  projectId: string,
+  opts?: { category?: string; q?: string; coreOnly?: boolean; limit?: number }
+): Promise<LoreEntry[]> {
+  const params = new URLSearchParams();
+  if (opts?.category) params.set('category', opts.category);
+  if (opts?.q) params.set('q', opts.q);
+  if (typeof opts?.coreOnly === 'boolean') params.set('coreOnly', String(opts.coreOnly));
+  if (typeof opts?.limit === 'number') params.set('limit', String(opts.limit));
+  const qs = params.toString();
+  return getJson<LoreEntry[]>(PROJECT_BASE(projectId) + '/lore' + (qs ? '?' + qs : ''));
+}
+
+export async function createLoreEntry(
+  projectId: string,
+  payload: Partial<LoreEntry>
+): Promise<LoreEntry> {
+  return postJson<LoreEntry>(PROJECT_BASE(projectId) + '/lore', payload);
+}
+
+export async function updateLoreEntry(
+  projectId: string,
+  entryId: string,
+  payload: Partial<LoreEntry>
+): Promise<LoreEntry> {
+  return putJson<LoreEntry>(
+    PROJECT_BASE(projectId) + '/lore/' + encodeURIComponent(entryId),
+    payload
+  );
+}
+
+export async function deleteLoreEntry(projectId: string, entryId: string): Promise<void> {
+  const path = PROJECT_BASE(projectId) + '/lore/' + encodeURIComponent(entryId);
+  const response = await apiFetch(path, { method: 'DELETE' });
+  if (!response.ok) throw await readApiError(response, path);
+}
+
+export async function resolveForeshadowEventSync(
+  projectId: string,
+  eventId: string,
+  payload: { action: ForeshadowSyncAction; foreshadowId?: string }
+): Promise<{
+  status?: string;
+  event?: ForeshadowingEventRecord;
+  foreshadow?: Foreshadow | null;
+}> {
+  return postJson<{
+    status?: string;
+    event?: ForeshadowingEventRecord;
+    foreshadow?: Foreshadow | null;
+  }>(
+    PROJECT_BASE(projectId) +
+      '/foreshadowing-events/' +
+      encodeURIComponent(eventId) +
+      '/resolve-sync',
+    payload
+  );
+}
+
+// ===== v1.2 M2-2：段落级补丁、结构化 Diff、修订分页与应用/拒绝/回滚 =====
+
+export type SegmentPatchItem = {
+  mode: 'paragraph_index' | 'anchor_text';
+  paragraphIndex?: number;
+  anchorText?: string;
+  contextBefore?: string;
+  contextAfter?: string;
+  replacementText: string;
+};
+
+export type PatchChapterSegmentPayload = {
+  mode?: 'paragraph_index' | 'anchor_text';
+  paragraphIndex?: number;
+  anchorText?: string;
+  contextBefore?: string;
+  contextAfter?: string;
+  replacementText?: string;
+  patches?: SegmentPatchItem[];
+  reason?: string;
+  applyMode?: 'candidate' | 'direct';
+};
+
+export type PatchChapterSegmentResponse = {
+  ok: boolean;
+  revision: RevisionRecordSummary;
+  diff: RevisionDiffResponse;
+  applied: boolean;
+  chapter?: WorkspaceChapterSummary;
+};
+
+export async function patchChapterSegment(
+  projectId: string,
+  chapterId: string,
+  payload: PatchChapterSegmentPayload
+): Promise<PatchChapterSegmentResponse> {
+  return postJson<PatchChapterSegmentResponse>(
+    PROJECT_BASE(projectId) + '/chapters/' + encodeURIComponent(chapterId) + '/patch-segment',
+    payload
+  );
+}
+
+export async function listRevisionsPage(
+  projectId: string,
+  opts?: { chapterId?: string; status?: string; before?: string; limit?: number }
+): Promise<RevisionsPageResponse> {
+  const params = new URLSearchParams();
+  if (opts?.chapterId) params.set('chapterId', opts.chapterId);
+  if (opts?.status) params.set('status', opts.status);
+  if (opts?.before) params.set('before', opts.before);
+  if (typeof opts?.limit === 'number') params.set('limit', String(opts.limit));
+  const qs = params.toString();
+  return getJson<RevisionsPageResponse>(
+    PROJECT_BASE(projectId) + '/revisions' + (qs ? '?' + qs : '')
+  );
+}
+
+export async function getRevisionDiff(
+  projectId: string,
+  revisionId: string
+): Promise<RevisionDiffResponse> {
+  return getJson<RevisionDiffResponse>(
+    PROJECT_BASE(projectId) + '/revisions/' + encodeURIComponent(revisionId) + '/diff'
+  );
+}
+
+export async function applyRevision(
+  projectId: string,
+  revisionId: string,
+  opts?: { acceptedHunkIds?: string[] | null; force?: boolean; forceOverwrite?: boolean }
+): Promise<{ revision: RevisionRecordSummary; chapter: WorkspaceChapterSummary }> {
+  return postJson<{ revision: RevisionRecordSummary; chapter: WorkspaceChapterSummary }>(
+    PROJECT_BASE(projectId) + '/revisions/' + encodeURIComponent(revisionId) + '/apply',
+    {
+      acceptedHunkIds: opts?.acceptedHunkIds ?? null,
+      force: Boolean(opts?.force),
+      forceOverwrite: Boolean(opts?.forceOverwrite)
+    }
+  );
+}
+
+export async function rejectRevision(
+  projectId: string,
+  revisionId: string
+): Promise<{ revision: RevisionRecordSummary }> {
+  return postJson<{ revision: RevisionRecordSummary }>(
+    PROJECT_BASE(projectId) + '/revisions/' + encodeURIComponent(revisionId) + '/reject',
+    {}
+  );
+}
+
+export async function rollbackRevision(
+  projectId: string,
+  revisionId: string,
+  opts?: { force?: boolean }
+): Promise<{ revision: RevisionRecordSummary; chapter: WorkspaceChapterSummary }> {
+  return postJson<{ revision: RevisionRecordSummary; chapter: WorkspaceChapterSummary }>(
+    PROJECT_BASE(projectId) + '/revisions/' + encodeURIComponent(revisionId) + '/rollback',
+    { force: Boolean(opts?.force) }
+  );
+}
+
+// ===== v1.2 M2-4：多会话管理与老书 .txt 自动分章导入 =====
+
+export async function listConversations(projectId: string): Promise<ConversationSummary[]> {
+  return getJson<ConversationSummary[]>(PROJECT_BASE(projectId) + '/conversations');
+}
+
+export async function createConversation(
+  projectId: string,
+  payload?: { title?: string }
+): Promise<ConversationSummary> {
+  return postJson<ConversationSummary>(PROJECT_BASE(projectId) + '/conversations', payload ?? {});
+}
+
+export async function renameConversation(
+  projectId: string,
+  conversationId: string,
+  title: string
+): Promise<ConversationSummary> {
+  return patchJson<ConversationSummary>(
+    PROJECT_BASE(projectId) + '/conversations/' + encodeURIComponent(conversationId),
+    { title }
+  );
+}
+
+export async function deleteConversation(
+  projectId: string,
+  conversationId: string
+): Promise<{ status: string; activeConversationId: string }> {
+  const path = PROJECT_BASE(projectId) + '/conversations/' + encodeURIComponent(conversationId);
+  const response = await apiFetch(path, { method: 'DELETE' });
+  if (!response.ok) throw await readApiError(response, path);
+  return response.json() as Promise<{ status: string; activeConversationId: string }>;
+}
+
+export async function previewImportTxt(
+  file: File,
+  opts?: { fallbackSplitChars?: number }
+): Promise<TxtImportPreviewResponse> {
+  const form = new FormData();
+  form.append('file', file);
+  if (typeof opts?.fallbackSplitChars === 'number') {
+    form.append('fallbackSplitChars', String(opts.fallbackSplitChars));
+  }
+  const path = '/api/projects/import-txt/preview';
+  const response = await apiFetch(path, {
+    method: 'POST',
+    body: form
+  });
+  if (!response.ok) throw await readApiError(response, path);
+  return response.json() as Promise<TxtImportPreviewResponse>;
+}
+
+export async function commitImportTxt(
+  payload: TxtImportCommitPayload
+): Promise<WorkspaceSnapshot> {
+  return postJson<WorkspaceSnapshot>('/api/projects/import-txt/commit', payload);
 }
 
 // ===== 风格包引擎（提取 / 绑定 / 0-Token 去 AI 味与防抄袭体检）=====
@@ -1253,7 +1707,7 @@ function triggerBrowserDownload(blob: Blob, filename: string): void {
 
 export async function downloadProjectExport(
   projectId: string,
-  opts: { format: 'txt' | 'md'; includeVolumes?: boolean; skipEmpty?: boolean }
+  opts: { format: 'txt' | 'md' | 'docx'; includeVolumes?: boolean; skipEmpty?: boolean }
 ): Promise<{ filename: string; chapterCount: number; totalChars: number }> {
   const params = new URLSearchParams();
   params.set('format', opts.format);
@@ -1301,7 +1755,7 @@ export async function downloadProjectExport(
 export async function downloadChapterExport(
   projectId: string,
   chapterId: string,
-  format: 'txt' | 'md'
+  format: 'txt' | 'md' | 'docx'
 ): Promise<{ filename: string }> {
   const path =
     PROJECT_BASE(projectId) +
@@ -1342,6 +1796,52 @@ export async function downloadChapterExport(
   }
 }
 
+/** v1.2 M2-4：设定集备份导出（.md / .json，零章节空书亦可导出设定集）。 */
+export async function downloadStoryBibleExport(
+  projectId: string,
+  opts: { format: 'md' | 'json'; sections?: string[] }
+): Promise<{ filename: string; totalChars: number }> {
+  const params = new URLSearchParams();
+  params.set('format', opts.format);
+  if (opts.sections && opts.sections.length > 0) {
+    params.set('sections', opts.sections.join(','));
+  }
+  const path = PROJECT_BASE(projectId) + '/export-bible?' + params.toString();
+  try {
+    const response = await apiFetch(path, { cache: 'no-store' });
+    if (!response.ok) {
+      throw await readApiError(response, path);
+    }
+    const filename = parseContentDispositionFilename(
+      response.headers.get('Content-Disposition'),
+      `story-bible.${opts.format}`
+    );
+    const totalChars = Number(response.headers.get('X-Export-Total-Chars') ?? '0') || 0;
+    const blob = await response.blob();
+    triggerBrowserDownload(blob, filename);
+    emitLocalEvent('export_completed', {
+      scope: 'bible',
+      format: opts.format,
+      channel: 'web',
+      ok: true,
+      chapter_count: 0,
+      total_chars: totalChars
+    });
+    return { filename, totalChars };
+  } catch (error) {
+    emitLocalEvent('export_completed', {
+      scope: 'bible',
+      format: opts.format,
+      channel: 'web',
+      ok: false,
+      chapter_count: 0,
+      total_chars: 0,
+      error_code: isApiError(error) ? error.code : 'UNKNOWN'
+    });
+    throw error;
+  }
+}
+
 /** 断网兜底：直接从本地编辑器内容生成 UTF-8 文本文件下载（OPS C-18）。 */
 export function downloadLocalTextExport(
   title: string,
@@ -1373,9 +1873,10 @@ export function downloadLocalTextExport(
   return { filename };
 }
 
-// ─── OPS §3 本地隐私优先轻量事件 Hook（纯本地记录，绝不外传任何网络请求）───
+// ─── OPS v1.2 §5 本地隐私优先轻量事件 Hook（17 项事件白名单，纯本地记录，绝不外传任何网络请求）───
 
 export type LocalEventPayloads = {
+  // ── v1.1 既有 10 项（含 2 项 v1.2 枚举扩展）──
   llm_config_saved: {
     preset: string;
     protocol: string;
@@ -1416,16 +1917,76 @@ export type LocalEventPayloads = {
     error_code?: string;
   };
   export_completed: {
-    scope: 'book' | 'chapter';
-    format: 'txt' | 'md';
+    scope: 'book' | 'chapter' | 'bible';
+    format: 'txt' | 'md' | 'docx' | 'json';
+    channel?: 'web' | 'mcp';
     ok: boolean;
     chapter_count: number;
     total_chars: number;
     error_code?: string;
   };
   security_guard_triggered: {
-    guard: 'ssrf' | 'key_origin' | 'local_path' | 'upload_limit' | 'upload_ext' | 'idor' | 'mcp_enum' | 'yaml_invalid';
+    guard:
+      | 'ssrf'
+      | 'key_origin'
+      | 'local_path'
+      | 'upload_limit'
+      | 'upload_ext'
+      | 'idor'
+      | 'mcp_enum'
+      | 'yaml_invalid'
+      | 'export_path'
+      | 'import_chapter_limit'
+      | 'segment_ambiguous';
     http_status: number;
+  };
+
+  // ── v1.2 新增 7 项本地隐私事件（OPS v1.0.0 §5 逐字对齐）──
+  context_v2_assembled: {
+    token_budget: number;
+    token_estimate: number;
+    dropped_count: number;
+    lore_hits: number;
+    char_count: number;
+    author_notes_kept: boolean;
+  };
+  word_count_drop_guarded: {
+    source: 'mcp_draft' | 'rest_save';
+    original_chars: number;
+    new_chars: number;
+    drop_ratio_pct: number;
+    forced: boolean;
+  };
+  revision_diff_decided: {
+    action: 'applied' | 'rejected' | 'rolled_back' | 'conflict';
+    scope: 'segment' | 'chapter';
+    source_engine: string;
+    total_hunks: number;
+    accepted_hunks: number;
+  };
+  foreshadow_sync_resolved: {
+    action: 'auto_synced' | 'link' | 'promote' | 'ignore' | 'confirm_resolve' | 'mark_advancing';
+    to_status: string;
+  };
+  txt_import_previewed: {
+    encoding: string;
+    total_chars: number;
+    volume_count: number;
+    chapter_count: number;
+    warning_count: number;
+    used_fallback_split: boolean;
+  };
+  txt_import_committed: {
+    ok: boolean;
+    volume_count: number;
+    included_chapters: number;
+    skipped_chapters: number;
+    total_chars: number;
+    error_code?: string;
+  };
+  conversation_action: {
+    action: 'created' | 'switched' | 'renamed' | 'deleted';
+    message_count?: number;
   };
 };
 
@@ -1449,8 +2010,36 @@ const ALLOWED_KEYS_BY_EVENT: Record<LocalEventName, ReadonlyArray<string>> = {
   chapter_lock_blocked: ['source', 'action'],
   chat_generation_stopped: ['had_partial_text', 'partial_char_count', 'copied_after_stop'],
   memory_sync_completed: ['status', 'latency_ms', 'error_code'],
-  export_completed: ['scope', 'format', 'ok', 'chapter_count', 'total_chars', 'error_code'],
-  security_guard_triggered: ['guard', 'http_status']
+  export_completed: ['scope', 'format', 'channel', 'ok', 'chapter_count', 'total_chars', 'error_code'],
+  security_guard_triggered: ['guard', 'http_status'],
+  context_v2_assembled: [
+    'token_budget',
+    'token_estimate',
+    'dropped_count',
+    'lore_hits',
+    'char_count',
+    'author_notes_kept'
+  ],
+  word_count_drop_guarded: ['source', 'original_chars', 'new_chars', 'drop_ratio_pct', 'forced'],
+  revision_diff_decided: ['action', 'scope', 'source_engine', 'total_hunks', 'accepted_hunks'],
+  foreshadow_sync_resolved: ['action', 'to_status'],
+  txt_import_previewed: [
+    'encoding',
+    'total_chars',
+    'volume_count',
+    'chapter_count',
+    'warning_count',
+    'used_fallback_split'
+  ],
+  txt_import_committed: [
+    'ok',
+    'volume_count',
+    'included_chapters',
+    'skipped_chapters',
+    'total_chars',
+    'error_code'
+  ],
+  conversation_action: ['action', 'message_count']
 };
 
 /**
