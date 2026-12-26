@@ -18,11 +18,19 @@ from typing import Any
 from mcp.server.mcpserver import MCPServer
 
 from ..knowledge.context_blocks import build_context_blocks
+from ..llm import LlmError
 from ..llm.prompt_loader import SKILL_REFS_DIR, load_ref
-from ..schemas import MaterialSearchRequest
+from ..schemas import (
+    MaterialSearchRequest,
+    SourceExtractCommitItem,
+    SourceExtractCommitRequest,
+)
 from ..services.creation_service import ChapterLockedError, run_coro_blocking
 from ..services.diff_service import DiffService, compute_text_hash
+from ..services.editor_review_service import EditorReviewService
 from ..services.export_service import ExportError, ExportService
+from ..services.feature_flags_service import FeatureFlagsService
+from ..services.source_extract_service import SourceExtractService
 from ..services.summary_service import compute_content_hash
 from ..services.workspace_service import (
     _UNSET,
@@ -106,12 +114,16 @@ def build_mcp_server(
     diff_fn: Callable[[], Any] | None = None,
     export_fn: Callable[[], Any] | None = None,
     runtime_dir_fn: Callable[[], Any] | None = None,
+    editor_review_fn: Callable[[], Any] | None = None,
+    source_extract_fn: Callable[[], Any] | None = None,
+    feature_flags_fn: Callable[[], Any] | None = None,
+    stats_fn: Callable[[], Any] | None = None,
 ) -> MCPServer:
     """Construct a configured MCPServer instance bound to domain singletons."""
     server = MCPServer(
         name="writer-agent-novel",
         title="WriterAgent Novel Studio MCP",
-        description="Chinese web-novel workbench MCP server for assets, memory, materials, drafting, diff revision, and sandboxed export.",
+        description="Chinese web-novel workbench MCP server for assets, memory, materials, drafting, diff revision, editor review, writing params, and sandboxed export.",
         instructions=_MCP_INSTRUCTIONS,
     )
 
@@ -122,15 +134,46 @@ def build_mcp_server(
 
         return runtime_dir()
 
+    def _get_feature_flags() -> FeatureFlagsService:
+        if feature_flags_fn is not None:
+            return feature_flags_fn()
+        return FeatureFlagsService(_get_runtime_root() / "feature_flags.json")
+
     def _get_diff() -> DiffService:
         if diff_fn is not None:
             return diff_fn()
-        return DiffService(workspace_fn())
+        return DiffService(workspace_fn(), feature_flags=_get_feature_flags())
 
     def _get_export() -> ExportService:
         if export_fn is not None:
             return export_fn()
         return ExportService(workspace_fn(), runtime_root=_get_runtime_root())
+
+    def _get_editor_review() -> EditorReviewService:
+        if editor_review_fn is not None:
+            return editor_review_fn()
+        return EditorReviewService(
+            workspace_fn(),
+            feature_flags=_get_feature_flags(),
+            stats_service=stats_fn() if stats_fn is not None else None,
+        )
+
+    def _get_source_extract() -> SourceExtractService:
+        if source_extract_fn is not None:
+            return source_extract_fn()
+        if style_fn is not None:
+            ss = style_fn()
+        else:
+            from ..services.style_service import StyleService
+
+            ss = StyleService(_get_runtime_root() / "styles.db", workspace=workspace_fn(), feature_flags=_get_feature_flags())
+        return SourceExtractService(
+            ss,
+            material_fn(),
+            workspace=workspace_fn(),
+            feature_flags=_get_feature_flags(),
+            stats_service=stats_fn() if stats_fn is not None else None,
+        )
 
     @server.tool()
     def list_projects() -> dict:
@@ -1385,6 +1428,151 @@ def build_mcp_server(
         except KeyError:
             return {"ok": False, "code": "RESOURCE_NOT_FOUND", "error": "目标项目或章节不存在。"}
 
+    # ── v1.3 New MCP Tools (RFC §3.3 · total 33 tools) ───────────
+
+    @server.tool()
+    def get_writing_params(project_id: str, chapter_id: str = "") -> dict:
+        """读取小说项目的书级默认与章级覆写合成后的网文创作参数（目标字数、叙事视角、平台节奏、黄金三章、章节定位）。"""
+        ws = workspace_fn()
+        try:
+            res = ws.get_writing_params(project_id, chapter_id or None)
+        except DomainError as exc:
+            return {"ok": False, "code": exc.code, "error": exc.detail, **exc.extra}
+        except KeyError:
+            return {"ok": False, "code": "RESOURCE_NOT_FOUND", "error": "目标项目或章节不存在。"}
+        return {"ok": True, **res}
+
+    @server.tool()
+    def update_writing_params(
+        project_id: str,
+        chapter_id: str = "",
+        target_words_per_chapter: int | None = None,
+        pov_mode: str | None = None,
+        pov_character_name: str | None = None,
+        platform_pacing: str | None = None,
+        golden_three_chapters_guard: bool | None = None,
+        custom_style_note: str | None = None,
+        chapter_pacing_role: str | None = None,
+    ) -> dict:
+        """更新书级默认或指定章节的网文创作参数（严格校验枚举与数值范围，非法返回 WRITING_PARAMS_INVALID / VALIDATION_ERROR）。"""
+        payload: dict[str, Any] = {}
+        if target_words_per_chapter is not None:
+            payload["targetWordsPerChapter"] = target_words_per_chapter
+        if pov_mode is not None:
+            payload["povMode"] = pov_mode
+        if pov_character_name is not None:
+            payload["povCharacterName"] = pov_character_name
+        if platform_pacing is not None:
+            payload["platformPacing"] = platform_pacing
+        if golden_three_chapters_guard is not None:
+            payload["goldenThreeChaptersGuard"] = golden_three_chapters_guard
+        if custom_style_note is not None:
+            payload["customStyleNote"] = custom_style_note
+        if chapter_pacing_role is not None:
+            payload["chapterPacingRole"] = chapter_pacing_role
+
+        ws = workspace_fn()
+        try:
+            if chapter_id:
+                res = ws.update_chapter_writing_params(project_id, chapter_id, payload)
+            else:
+                res = ws.update_book_writing_params(project_id, payload)
+                res.setdefault("chapterOverride", None)
+        except DomainError as exc:
+            return {"ok": False, "code": exc.code, "error": exc.detail, **exc.extra}
+        except KeyError:
+            return {"ok": False, "code": "RESOURCE_NOT_FOUND", "error": "目标项目或章节不存在。"}
+        return {"ok": True, **res}
+
+    @server.tool()
+    def review_chapter_as_editor(
+        project_id: str,
+        chapter_id: str,
+        pacing_role: str = "regular",
+    ) -> dict:
+        """执行主编级四维审稿（角色 OOC / 爽点节奏 / 信息密度 / 末 300 字追读钩子）。
+        严格遵守 editorReviewEnabled 开关、100/300 三段字数门槛与 LLM_NOT_CONFIGURED 约束。
+        """
+        try:
+            res = _get_editor_review().run_review(
+                project_id,
+                chapter_id,
+                chapter_tag=pacing_role or None,
+            )
+            return {"ok": True, **res.model_dump(by_alias=True)}
+        except LlmError as exc:
+            return {"ok": False, "code": exc.code, "error": exc.detail}
+        except DomainError as exc:
+            return {"ok": False, "code": exc.code, "error": exc.detail, **exc.extra}
+        except KeyError:
+            return {"ok": False, "code": "RESOURCE_NOT_FOUND", "error": "目标项目或章节不存在。"}
+
+    @server.tool()
+    def extract_materials_from_text(
+        project_id: str,
+        sample_text: str,
+        name: str = "",
+        mode: str = "rule",
+        extract_style: bool = True,
+        extract_materials: bool = True,
+    ) -> dict:
+        """从标杆样章一键双提炼作品风格包与 6 类结构化文笔素材并自动绑定至当前书稿。
+        受 ≥150 字、≤80 条、分类白名单与 llmDeepExtraction 功能开关保护。
+        """
+        ws = workspace_fn()
+        try:
+            if project_id:
+                ws.ensure_project(project_id)
+            svc = _get_source_extract()
+            preview = svc.preview(
+                text_content=sample_text,
+                mode=mode,
+                extract_style=extract_style,
+                extract_materials=extract_materials,
+                name=name or None,
+                source_work=name or None,
+                project_id=project_id or None,
+            )
+            commit_items = [
+                SourceExtractCommitItem(
+                    tempId=it.temp_id,
+                    selected=it.selected,
+                    category=it.category,
+                    text=it.text,
+                    usage=it.usage,
+                    painPoints=list(it.pain_points or []),
+                    avoidAiWords=it.avoid_ai_words,
+                )
+                for it in preview.material_items
+            ]
+            commit_res = svc.commit(
+                SourceExtractCommitRequest(
+                    previewId=preview.preview_id,
+                    projectId=project_id or None,
+                    autoBindToProject=bool(project_id),
+                    extractStyle=extract_style,
+                    styleName=name or None,
+                    extractMaterials=extract_materials,
+                    libraryName=(f"{name}素材集" if name else None),
+                    items=commit_items,
+                )
+            )
+            return {
+                "ok": True,
+                "mode": preview.mode,
+                "charCount": preview.char_count,
+                "extractedCount": sum(1 for it in preview.material_items if it.selected),
+                "noiseCount": preview.noise_count,
+                "categoryCounts": preview.category_counts,
+                **commit_res.model_dump(by_alias=True),
+            }
+        except LlmError as exc:
+            return {"ok": False, "code": exc.code, "error": exc.detail}
+        except DomainError as exc:
+            return {"ok": False, "code": exc.code, "error": exc.detail, **exc.extra}
+        except KeyError:
+            return {"ok": False, "code": "RESOURCE_NOT_FOUND", "error": "目标项目不存在。"}
+
     # ── MCP Resources ────────────────────────────────────
 
     @server.resource("novel://projects")
@@ -1480,11 +1668,15 @@ def main() -> None:
 
     from ..deps import (
         diff_service,
+        editor_review_service,
         export_service,
+        feature_flags_service,
         gate_service,
         knowledge_store,
         material_service,
         runtime_dir,
+        source_extract_service,
+        stats_service,
         style_service,
         workspace_service,
     )
@@ -1498,6 +1690,10 @@ def main() -> None:
         diff_fn=diff_service,
         export_fn=export_service,
         runtime_dir_fn=runtime_dir,
+        editor_review_fn=editor_review_service,
+        source_extract_fn=source_extract_service,
+        feature_flags_fn=feature_flags_service,
+        stats_fn=stats_service,
     )
     if args.transport == "stdio":
         server.run(transport="stdio")
