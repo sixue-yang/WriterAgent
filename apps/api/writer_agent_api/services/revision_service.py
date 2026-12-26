@@ -1,10 +1,13 @@
 from __future__ import annotations
 
+import logging
 from typing import Any
 
-from ..llm import BaseLLMClient
+from ..llm import BaseLLMClient, LlmError, require_llm_configured
 from ..llm.prompts import revise_messages
 from ..schemas import ReviseRequest, ReviseResponse
+
+logger = logging.getLogger(__name__)
 
 
 class RevisionService:
@@ -18,6 +21,7 @@ class RevisionService:
         self._llm = llm
 
     def revise(self, request: ReviseRequest) -> ReviseResponse:
+        require_llm_configured(self._llm)
         source = request.source_text.strip()
         fusion = request.fusion_hints or {}
         hints = fusion.get("fusionHints") or fusion.get("fusion_hints") or []
@@ -63,7 +67,10 @@ class RevisionService:
             if text.startswith("```"):
                 text = text.strip("`").strip()
             return text or None
+        except LlmError:
+            raise
         except Exception:
+            logger.warning("Revision LLM call failed; falling back to rule rewrite", exc_info=True)
             return None
 
     @staticmethod

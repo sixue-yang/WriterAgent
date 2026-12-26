@@ -10,6 +10,7 @@ inside FastAPI or standalone stdio/HTTP CLI).
 from __future__ import annotations
 
 import argparse
+import logging
 import uuid
 from collections.abc import Callable
 from typing import Any
@@ -19,6 +20,35 @@ from mcp.server.mcpserver import MCPServer
 from ..knowledge.context_blocks import build_context_blocks
 from ..llm.prompt_loader import SKILL_REFS_DIR, load_ref
 from ..schemas import MaterialSearchRequest
+from ..services.creation_service import ChapterLockedError, run_coro_blocking
+from ..services.summary_service import compute_content_hash
+from ..services.workspace_service import (
+    FORESHADOW_LAYER_ALIASES,
+    FORESHADOW_STATUS_ALIASES,
+    STORY_ROLE_ALIASES,
+    VALID_CHAPTER_STATUSES,
+    VALID_FORESHADOW_LAYERS,
+    VALID_FORESHADOW_STATUSES,
+    VALID_STORY_ASSET_TYPES,
+    VALID_STORY_ROLES,
+    normalize_enum_value,
+)
+
+logger = logging.getLogger(__name__)
+
+
+def _validate_enum(
+    field: str,
+    value: Any,
+    allowed: frozenset[str],
+    aliases: dict[str, str] | None = None,
+) -> tuple[str | None, str | None]:
+    """Validate and normalize an MCP tool enum parameter against RFC §3.2.5 allowlists."""
+    try:
+        return normalize_enum_value(field, value, allowed, aliases), None
+    except ValueError as exc:
+        logger.warning("security_guard_triggered guard=mcp_enum field=%s", field)
+        return None, str(exc)
 
 _MCP_INSTRUCTIONS = """WriterAgent 小说创作 MCP 服务（渐进式共创原则）：
 1. 渐进落盘、留白优先：按当前讨论只写已确认的最小字段，禁止未获明确要求就一次性编满十几个心理/弧光字段。
@@ -216,6 +246,10 @@ def build_mcp_server(
         """写入或更新小说核心设定资产。
         asset_type 支持: story_core（故事核）、worldbuilding（世界观）、specify（结构化规格，subtype 可为 genre / story_core）、outline（总纲）、constitution（创作宪法）、note（创作便签，适合保存文风偏好/雷区禁忌/暂定否决方向以防长聊压缩遗忘）。
         """
+        norm_type, err = _validate_enum("asset_type", asset_type, VALID_STORY_ASSET_TYPES)
+        if err or norm_type is None:
+            return {"ok": False, "error": err or "asset_type 取值非法"}
+        asset_type = norm_type
         ws = workspace_fn()
         ws.ensure_project(project_id)
         if asset_type == "specify" or structured_data is not None:
@@ -327,8 +361,12 @@ def build_mcp_server(
     ) -> dict:
         """创建或更新角色卡（若同名角色已存在则自动更新，保证幂等）。
         支持渐进式补全：新建角色只需传 name、story_role、primary_function 及已确认的核心冲突（如 external_goal），其余十余项深层心理/弧光字段请留空，等剧情写到再补，切忌一次性编满。
-        story_role 可选: protagonist（主角）/ antagonist（反派）/ supporting（重要配角）/ minor（次要角色）。
+        story_role 可选: protagonist（主角）/ antagonist（反派）/ deuteragonist（二号人物）/ supporting（重要配角）/ minor（次要角色）。
         """
+        norm_role, err = _validate_enum("story_role", story_role, VALID_STORY_ROLES, STORY_ROLE_ALIASES)
+        if err or norm_role is None:
+            return {"ok": False, "error": err or "story_role 取值非法"}
+        story_role = norm_role
         ws = workspace_fn()
         ws.ensure_project(project_id)
         cid = character_id
@@ -546,7 +584,15 @@ def build_mcp_server(
         advance_nodes: list[str] | None = None,
         status: str = "planted",
     ) -> dict:
-        """创建或更新伏笔（仅传当前已确认字段，未定项留空；layer: short/mid/long；status: untriggered/planted/advancing/resolved/deferred）。"""
+        """创建或更新伏笔（仅传当前已确认字段，未定项留空；layer: short/mid/long；status: untriggered/planted/advancing/resolved/deferred/abandoned）。"""
+        norm_layer, layer_err = _validate_enum("layer", layer, VALID_FORESHADOW_LAYERS, FORESHADOW_LAYER_ALIASES)
+        if layer_err or norm_layer is None:
+            return {"ok": False, "error": layer_err or "layer 取值非法"}
+        norm_status, status_err = _validate_enum("status", status, VALID_FORESHADOW_STATUSES, FORESHADOW_STATUS_ALIASES)
+        if status_err or norm_status is None:
+            return {"ok": False, "error": status_err or "status 取值非法"}
+        layer = norm_layer
+        status = norm_status
         ws = workspace_fn()
         ws.ensure_project(project_id)
         existing = ws.list_foreshadows(project_id)
@@ -603,10 +649,10 @@ def build_mcp_server(
             }
         }
         if include_outline:
-            result["outline"] = ws.get_chapter_outline(chapter_id)
-        result["summary"] = ws.get_chapter_summary(chapter_id)
+            result["outline"] = ws.get_chapter_outline(chapter_id, project_id=project_id)
+        result["summary"] = ws.get_chapter_summary(chapter_id, project_id=project_id)
         if include_states:
-            result["characterStates"] = ws.list_character_states_for_chapter(chapter_id)
+            result["characterStates"] = ws.list_character_states_for_chapter(chapter_id, project_id=project_id)
         return result
 
     @server.tool()
@@ -620,6 +666,10 @@ def build_mcp_server(
         status: str = "draft",
     ) -> dict:
         """保存章节正文草稿（新建或更新）。若目标章节状态为 locked，会拒绝覆盖以保护定稿。"""
+        norm_status, err = _validate_enum("status", status, VALID_CHAPTER_STATUSES)
+        if err or norm_status is None:
+            return {"ok": False, "error": err or "status 取值非法"}
+        status = norm_status
         ws = workspace_fn()
         ws.ensure_project(project_id)
         if chapter_id:
@@ -629,18 +679,27 @@ def build_mcp_server(
                 existing = None
             if existing is not None:
                 if existing.status == "locked":
+                    logger.warning(
+                        "chapter_lock_blocked source=mcp_tool action=ai_write project_id=%s chapter_id=%s",
+                        project_id,
+                        chapter_id,
+                    )
                     return {
                         "ok": False,
+                        "code": "CHAPTER_LOCKED",
                         "error": f"章节《{existing.title}》处于 locked 定稿状态，禁止直接覆盖。请提示作者解锁，或使用 save_chapter_revision(apply_to_chapter=False) 留存修订记录。",
                     }
-                updated = ws.update_chapter(
-                    project_id,
-                    chapter_id,
-                    content=content,
-                    status=status,
-                    title=title or existing.title,
-                    chapter_order=chapter_order,
-                )
+                try:
+                    updated = ws.update_chapter(
+                        project_id,
+                        chapter_id,
+                        content=content,
+                        status=status,
+                        title=title or existing.title,
+                        chapter_order=chapter_order,
+                    )
+                except ChapterLockedError as exc:
+                    return {"ok": False, "code": exc.code, "error": f"章节处于 locked 定稿状态：{exc.detail}"}
                 ws.update_context(project_id, chapterId=updated.id, activePanel="editor")
                 return {
                     "ok": True,
@@ -686,8 +745,14 @@ def build_mcp_server(
         ws = workspace_fn()
         ch = ws.get_chapter(project_id, chapter_id)
         if apply_to_chapter and ch.status == "locked":
+            logger.warning(
+                "chapter_lock_blocked source=mcp_tool action=ai_write project_id=%s chapter_id=%s",
+                project_id,
+                chapter_id,
+            )
             return {
                 "ok": False,
+                "code": "CHAPTER_LOCKED",
                 "error": f"章节《{ch.title}》处于 locked 定稿状态，不能直接写回正文；可传 apply_to_chapter=False 仅记录修订稿。",
             }
         ctx = ws.get_context(project_id)
@@ -699,27 +764,41 @@ def build_mcp_server(
             ctx,
             {"chapterId": chapter_id, "applyToChapter": apply_to_chapter},
         )
-        rev = ws.save_revision(
-            run.id,
-            project_id,
-            chapter_id,
-            ch.content,
-            revised_text,
-            change_summary or ["优化结构与语言质感"],
-            used_material_ids or [],
-            risk_warnings or [],
-            {"goal": goal},
-            {"usedMaterialIds": used_material_ids or []},
-        )
-        if apply_to_chapter:
-            ws.update_chapter(project_id, chapter_id, content=revised_text, status="revised")
-        ws.complete_run(run.id, {"revisionId": rev.id}, f"已生成修订记录（{len(change_summary)} 项改动）")
-        return {
-            "ok": True,
-            "revisionId": rev.id,
-            "appliedToChapter": apply_to_chapter,
-            "wordCount": len(revised_text),
-        }
+        try:
+            rev = ws.save_revision(
+                run.id,
+                project_id,
+                chapter_id,
+                ch.content,
+                revised_text,
+                change_summary or ["优化结构与语言质感"],
+                used_material_ids or [],
+                risk_warnings or [],
+                {"goal": goal},
+                {"usedMaterialIds": used_material_ids or []},
+            )
+            if apply_to_chapter:
+                ws.update_chapter(project_id, chapter_id, content=revised_text, status="revised")
+            ws.complete_run(run.id, {"revisionId": rev.id}, f"已生成修订记录（{len(change_summary)} 项改动）")
+            return {
+                "ok": True,
+                "revisionId": rev.id,
+                "appliedToChapter": apply_to_chapter,
+                "wordCount": len(revised_text),
+            }
+        except ChapterLockedError as exc:
+            ws.fail_run(run.id, exc.detail)
+            return {"ok": False, "code": exc.code, "error": f"章节处于 locked 定稿状态：{exc.detail}"}
+        except Exception as exc:
+            logger.warning(
+                "save_chapter_revision failed project_id=%s chapter_id=%s run_id=%s",
+                project_id,
+                chapter_id,
+                run.id,
+                exc_info=True,
+            )
+            ws.fail_run(run.id, str(exc))
+            return {"ok": False, "error": str(exc)}
 
     @server.tool()
     def get_writing_brief(
@@ -747,12 +826,11 @@ def build_mcp_server(
                 "blocks": [{"id": b.id, "group": b.group, "text": b.text} for b in assembly.blocks],
                 "brief": assembly.text,
             }
-        # 兜底走 KnowledgeStore
-        import asyncio
+        # 兜底走 KnowledgeStore（禁止裸调 asyncio.run）
         from ..knowledge import ChapterIntent
 
         ks = knowledge_fn()
-        wctx = asyncio.run(ks.assemble_context(project_id, ChapterIntent(chapter_id=chapter_id, goal=goal)))
+        wctx = run_coro_blocking(ks.assemble_context(project_id, ChapterIntent(chapter_id=chapter_id, goal=goal)))
         return {
             "tokenEstimate": wctx.token_estimate,
             "droppedBlocks": [],
@@ -781,6 +859,8 @@ def build_mcp_server(
             characters_present=characters_present or [],
             foreshadowing_progress=foreshadow_events or [],
             source_text_length=len(ch.content or ""),
+            source="dsh",
+            content_hash=compute_content_hash(ch.content or ""),
         )
         normalized_events = [
             {

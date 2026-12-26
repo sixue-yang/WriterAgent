@@ -1,12 +1,15 @@
 from __future__ import annotations
 
+import logging
 import re
 import uuid
 
-from ..llm import BaseLLMClient
+from ..llm import BaseLLMClient, LlmError, require_llm_configured
 from ..llm.prompts import diagnose_messages, extract_json
 from ..schemas import DiagnoseRequest, DiagnoseResponse, ParagraphDiagnosis
 from .material_library_service import PROBLEM_TO_CATEGORIES
+
+logger = logging.getLogger(__name__)
 
 
 ABSTRACT_WORDS = ["非常", "复杂", "压抑", "害怕", "震惊", "难过", "愤怒", "不好的预感", "气氛", "内心"]
@@ -30,6 +33,7 @@ class DiagnosisService:
         self._llm = llm
 
     def diagnose(self, request: DiagnoseRequest) -> DiagnoseResponse:
+        require_llm_configured(self._llm)
         text = request.source_text.strip()
         paragraphs = [p.strip() for p in re.split(r"\n{2,}", text) if p.strip()] or [text]
         results: list[ParagraphDiagnosis] = []
@@ -50,8 +54,14 @@ class DiagnosisService:
                 via_llm = self._diagnose_via_llm(paragraph, user_goal, paragraph_id)
                 if via_llm is not None:
                     return via_llm
+            except LlmError:
+                raise
             except Exception:
-                pass
+                logger.warning(
+                    "Diagnosis LLM call failed for paragraph_id=%s; falling back to rule diagnosis",
+                    paragraph_id,
+                    exc_info=True,
+                )
         return self._diagnose_via_rule(paragraph, user_goal, paragraph_id)
 
     def _diagnose_via_llm(

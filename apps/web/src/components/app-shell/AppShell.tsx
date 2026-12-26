@@ -1,25 +1,27 @@
 'use client';
 
-import Link from 'next/link';
 import { usePathname, useRouter } from 'next/navigation';
-import { FormEvent, useEffect, useState, type ReactNode } from 'react';
+import { FormEvent, useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
 import {
   BookOpen,
   ChevronDown,
   Columns2,
   Database,
+  Download,
   FileText,
   GitBranch,
   Home,
   KeyRound,
   Layers3,
   Loader2,
+  Lock,
   MessageSquare,
   MoreHorizontal,
   Network,
   PanelLeft,
   PanelRight,
   Plus,
+  RefreshCw,
   Settings,
   Trash2,
   WandSparkles,
@@ -35,7 +37,8 @@ import { ChapterTreeByVolume } from '@/components/chapter-tree/ChapterTreeByVolu
 import { CharacterStatePanel } from '@/components/chapter-tree/CharacterStatePanel';
 import { ContextChatPanel } from '@/components/chat/ContextChatPanel';
 import { ProjectDashboard } from '@/components/dashboard/ProjectDashboard';
-import { ChapterEditorClient } from '@/components/editor/ChapterEditorClient';
+import { ChapterEditorClient, clearLocalDraftOnLock } from '@/components/editor/ChapterEditorClient';
+import { ExportModal } from '@/components/export/ExportModal';
 import { RelationsGraphPanel } from '@/components/relations/RelationsGraphPanel';
 import { WorkbenchMain } from '@/components/workbench/WorkbenchMain';
 import {
@@ -43,15 +46,63 @@ import {
   createProject,
   deleteChapter,
   deleteProject,
+  emitLocalEvent,
+  getApiHealth,
+  getReadableErrorMessage,
+  isApiError,
   listVolumes,
   reorderChapters,
   updateChapterStatus
 } from '@/lib/api/writer-agent-api';
 import { useWorkspaceStore, type StudioLayout } from '@/stores/workspace-store';
-import type { ActivePanel, AssetSelection, ChapterSummary, Volume, WorkbenchTab } from '@/types/workspace';
+import type {
+  ActivePanel,
+  AssetSelection,
+  ChapterSummary,
+  Volume,
+  WorkbenchTab
+} from '@/types/workspace';
 import { useToast } from '@/components/ui/toast';
 import { useConfirmDanger } from '@/components/ui/confirm-dialog';
-import { ModelApiSettingsModal } from '@/components/settings/ModelApiSettingsPanel';
+import {
+  isConfirmDialogOpen,
+  ModelApiSettingsModal
+} from '@/components/settings/ModelApiSettingsPanel';
+
+export type ServiceHealthState = 'checking' | 'online' | 'offline';
+
+export function deriveHealthDisplay(
+  health: ServiceHealthState,
+  isWorkspaceLoading: boolean
+): { tone: 'success' | 'warn' | 'danger'; label: string } {
+  if (health === 'offline') {
+    return { tone: 'danger', label: '后端未连接' };
+  }
+  if (isWorkspaceLoading) {
+    return { tone: 'warn', label: '正在同步工作区…' };
+  }
+  if (health === 'checking') {
+    return { tone: 'warn', label: '正在检测服务…' };
+  }
+  return { tone: 'success', label: '服务在线' };
+}
+
+export function shouldHydrateProject(
+  currentWorkspaceProjectId: string | undefined,
+  targetProjectId: string,
+  inFlightProjectId: string | null
+): boolean {
+  const key = targetProjectId || '__default__';
+  if (inFlightProjectId === key) return false;
+  if (targetProjectId) {
+    return currentWorkspaceProjectId !== targetProjectId;
+  }
+  return !currentWorkspaceProjectId;
+}
+
+export function isChapterDeleteDisabled(status: ChapterSummary['status']): boolean {
+  return status === 'locked';
+}
 
 type AppShellProps = {
   children?: ReactNode;
@@ -60,6 +111,7 @@ type AppShellProps = {
 };
 
 type TopNavKey = 'dashboard' | 'settings_assets' | 'editor' | 'materials';
+type KeepAlivePanelKey = 'dashboard' | 'settings_assets' | 'editor';
 
 const LAYOUT_OPTIONS: Array<{ key: StudioLayout; label: string; icon: typeof Columns2 }> = [
   { key: 'split', label: '双栏', icon: Columns2 },
@@ -72,6 +124,7 @@ const GENRE_PRESETS = ['都市悬疑', '玄幻修仙', '科幻末世', '历史�
 const SPLIT_WIDTH_KEY = 'writeragent.splitChatWidth';
 const SPLIT_WIDTH_DEFAULT = 430;
 const SPLIT_WIDTH_MIN = 360;
+const HEALTH_POLL_MS = 30_000;
 
 const statusText = {
   draft: '草稿',
@@ -84,21 +137,24 @@ type ChapterStatus = ChapterSummary['status'];
 const STATUS_OPTIONS: ReadonlyArray<ChapterStatus> = ['draft', 'reviewing', 'revised', 'locked'];
 
 const statusDotClass: Record<ChapterStatus, string> = {
-  draft: 'bg-[#A8A29E]',
-  reviewing: 'bg-[#D97706]',
-  revised: 'bg-[#2F7D57]',
-  locked: 'bg-[#6D28D9]'
+  draft: 'bg-ink-muted',
+  reviewing: 'bg-warn',
+  revised: 'bg-success',
+  locked: 'bg-locked'
 };
 
 export function AppShell({ children, projectId, chapterId }: AppShellProps) {
   const {
     applyWorkspace,
+    assetVersion,
     canvasFocus,
+    confirmLeaveIfDirty,
     context,
     workspace,
     isWorkspaceLoading,
     workspaceError,
     hydrateWorkspace,
+    openLlmSettingsModalTrigger,
     persistContext,
     setActivePanel,
     setChapter,
@@ -106,6 +162,7 @@ export function AppShell({ children, projectId, chapterId }: AppShellProps) {
     studioLayout,
     setStudioLayout,
     sendPromptToAgent,
+    updateChapterInWorkspace
   } = useWorkspaceStore();
 
   const router = useRouter();
@@ -118,6 +175,7 @@ export function AppShell({ children, projectId, chapterId }: AppShellProps) {
   const [projectMenuOpen, setProjectMenuOpen] = useState(false);
   const [moreMenuOpen, setMoreMenuOpen] = useState(false);
   const [apiModalOpen, setApiModalOpen] = useState(false);
+  const [exportModalOpen, setExportModalOpen] = useState(false);
   const [newBookOpen, setNewBookOpen] = useState(false);
   const [newBookName, setNewBookName] = useState('');
   const [newBookGenre, setNewBookGenre] = useState('');
@@ -129,20 +187,94 @@ export function AppShell({ children, projectId, chapterId }: AppShellProps) {
   const [isResizing, setIsResizing] = useState(false);
   const [workbenchTab, setWorkbenchTab] = useState<WorkbenchTab | undefined>(undefined);
   const [statusMenuOpenFor, setStatusMenuOpenFor] = useState<string | null>(null);
-  // 双栏写作模式下默认收起章节目录，留出宽阔纸面；聚焦画布时默认展开。
   const [chapterTreeOpen, setChapterTreeOpen] = useState(false);
   const [assetTreeOpen, setAssetTreeOpen] = useState(true);
+  const [healthState, setHealthState] = useState<ServiceHealthState>('checking');
+  const [visitedPanels, setVisitedPanels] = useState<Record<KeepAlivePanelKey, boolean>>({
+    dashboard: true,
+    settings_assets: false,
+    editor: false
+  });
+
+  const inFlightHydrateRef = useRef<string | null>(null);
+  const lastLlmTriggerRef = useRef(openLlmSettingsModalTrigger);
 
   const project = workspace?.project;
   const projects = workspace?.projects ?? [];
   const chapters = workspace?.chapters ?? [];
   const activeProjectId = projectId ?? project?.id ?? routeProjectId;
-  const activeChapterId = context.chapterId ?? workspace?.activeChapter?.id ?? chapterId ?? chapters[0]?.id;
+  const activeChapterId =
+    context.chapterId ?? workspace?.activeChapter?.id ?? chapterId ?? chapters[0]?.id;
 
   const isMaterialsRoute = pathname === '/import-board';
   const isRevisionsRoute = pathname.endsWith('/revisions');
   const isSettingsRoute = pathname.endsWith('/settings');
   const isStandaloneSubpage = isMaterialsRoute || isRevisionsRoute || isSettingsRoute;
+
+  const activePanel = context.activePanel;
+  const activeKeepAlivePanel: KeepAlivePanelKey =
+    activePanel === 'dashboard'
+      ? 'dashboard'
+      : activePanel === 'editor'
+        ? 'editor'
+        : 'settings_assets';
+
+  // 订阅全局 requestOpenLlmSettings() 触发器（WT-3 / WT-4 Toast Action 与抽屉错误卡片共用）
+  useEffect(() => {
+    if (openLlmSettingsModalTrigger > lastLlmTriggerRef.current) {
+      lastLlmTriggerRef.current = openLlmSettingsModalTrigger;
+      setApiModalOpen(true);
+    }
+  }, [openLlmSettingsModalTrigger]);
+
+  // 记录已访问的画布面板，实现无卸载保活；切换项目时重置保活集合
+  useEffect(() => {
+    setVisitedPanels({
+      dashboard: activeKeepAlivePanel === 'dashboard',
+      settings_assets: activeKeepAlivePanel === 'settings_assets',
+      editor: activeKeepAlivePanel === 'editor'
+    });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [activeProjectId]);
+
+  useEffect(() => {
+    if (isStandaloneSubpage) return;
+    setVisitedPanels((prev) =>
+      prev[activeKeepAlivePanel] ? prev : { ...prev, [activeKeepAlivePanel]: true }
+    );
+  }, [activeKeepAlivePanel, isStandaloneSubpage]);
+
+  // 真实后端健康状态检测
+  const checkHealth = useCallback(async (silent = false) => {
+    if (!silent) {
+      setHealthState((prev) => (prev === 'online' ? prev : 'checking'));
+    }
+    try {
+      const res = await getApiHealth();
+      setHealthState(res?.status ? 'online' : 'offline');
+    } catch {
+      setHealthState('offline');
+    }
+  }, []);
+
+  useEffect(() => {
+    void checkHealth();
+    const timer = window.setInterval(() => {
+      void checkHealth(true);
+    }, HEALTH_POLL_MS);
+    const onFocus = () => void checkHealth(true);
+    window.addEventListener('focus', onFocus);
+    return () => {
+      window.clearInterval(timer);
+      window.removeEventListener('focus', onFocus);
+    };
+  }, [checkHealth]);
+
+  useEffect(() => {
+    if (moreMenuOpen) {
+      void checkHealth(true);
+    }
+  }, [moreMenuOpen, checkHealth]);
 
   useEffect(() => {
     if (project?.name) {
@@ -160,23 +292,46 @@ export function AppShell({ children, projectId, chapterId }: AppShellProps) {
     }
   }, [studioLayout]);
 
-  async function refreshVolumes() {
-    if (!activeProjectId) return;
+  const refreshVolumes = useCallback(async (targetPid: string) => {
+    if (!targetPid) {
+      setVolumes([]);
+      return;
+    }
     try {
-      setVolumes(await listVolumes(activeProjectId));
+      setVolumes(await listVolumes(targetPid));
     } catch {
       setVolumes([]);
     }
+  }, []);
+
+  useEffect(() => {
+    if (activeProjectId) {
+      void refreshVolumes(activeProjectId);
+    }
+  }, [activeProjectId, assetVersion, refreshVolumes]);
+
+  async function guardAndRun(action: () => void | Promise<void>) {
+    const allowed = await confirmLeaveIfDirty();
+    if (!allowed) return;
+    await action();
   }
 
-  function handleSwitchProject(pid: string) {
+  async function handleNavigateHref(href: string) {
+    await guardAndRun(() => {
+      setProjectMenuOpen(false);
+      setMoreMenuOpen(false);
+      router.push(href);
+    });
+  }
+
+  async function handleSwitchProject(pid: string) {
     setProjectMenuOpen(false);
     if (pid === activeProjectId) return;
-    setSelection(null);
-    setWorkbenchTab(undefined);
-    setActivePanel('dashboard');
-    setProject(pid);
-    router.push(`/projects/${pid}`);
+    await guardAndRun(() => {
+      setSelection(null);
+      setWorkbenchTab(undefined);
+      router.push(`/projects/${pid}`);
+    });
   }
 
   function handleOpenNewBookModal() {
@@ -195,6 +350,8 @@ export function AppShell({ children, projectId, chapterId }: AppShellProps) {
       return;
     }
     if (busyProjectAction) return;
+    const allowed = await confirmLeaveIfDirty();
+    if (!allowed) return;
     setBusyProjectAction('create');
     setSelection(null);
     setWorkbenchTab(undefined);
@@ -208,8 +365,8 @@ export function AppShell({ children, projectId, chapterId }: AppShellProps) {
       applyWorkspace(ws);
       show(`已新建《${ws.project.name}》`, { type: 'success' });
       router.push(`/projects/${ws.project.id}`);
-    } catch (e) {
-      show('新建失败：' + (e instanceof Error ? e.message : String(e)), { type: 'error' });
+    } catch (err) {
+      show(getReadableErrorMessage(err), { type: 'error' });
     } finally {
       setBusyProjectAction(null);
     }
@@ -226,7 +383,8 @@ export function AppShell({ children, projectId, chapterId }: AppShellProps) {
     setBusyProjectAction('delete-' + pid);
     try {
       await deleteProject(pid);
-      const remaining = useWorkspaceStore.getState().workspace?.projects?.filter((p) => p.id !== pid) ?? [];
+      const remaining =
+        useWorkspaceStore.getState().workspace?.projects?.filter((p) => p.id !== pid) ?? [];
       if (pid === activeProjectId) {
         setSelection(null);
         setWorkbenchTab(undefined);
@@ -241,8 +399,8 @@ export function AppShell({ children, projectId, chapterId }: AppShellProps) {
         await hydrateWorkspace(activeProjectId);
       }
       show(`已删除《${pname}》`, { type: 'success' });
-    } catch (e) {
-      show('删除失败：' + (e instanceof Error ? e.message : String(e)), { type: 'error' });
+    } catch (err) {
+      show(getReadableErrorMessage(err), { type: 'error' });
     } finally {
       setBusyProjectAction(null);
     }
@@ -250,15 +408,20 @@ export function AppShell({ children, projectId, chapterId }: AppShellProps) {
 
   async function handleCreateChapter() {
     if (isCreatingChapter || !activeProjectId) return;
+    const allowed = await confirmLeaveIfDirty();
+    if (!allowed) return;
     setIsCreatingChapter(true);
     try {
       const order = chapters.reduce((max, c) => Math.max(max, c.chapterOrder), 0) + 1;
-      const chapter = await createChapter(activeProjectId, { title: `第${order}章`, chapterOrder: order });
+      const chapter = await createChapter(activeProjectId, {
+        title: `第${order}章`,
+        chapterOrder: order
+      });
       await hydrateWorkspace(activeProjectId);
       setChapter(chapter.id);
       setWorkbenchTab('body');
     } catch (error) {
-      show('新建章节失败：' + (error instanceof Error ? error.message : String(error)), { type: 'error' });
+      show(getReadableErrorMessage(error), { type: 'error' });
     } finally {
       setIsCreatingChapter(false);
     }
@@ -267,6 +430,11 @@ export function AppShell({ children, projectId, chapterId }: AppShellProps) {
   async function handleDeleteChapter(chId: string) {
     if (!activeProjectId) return;
     const chapter = chapters.find((item) => item.id === chId);
+    if (chapter && isChapterDeleteDisabled(chapter.status)) {
+      emitLocalEvent('chapter_lock_blocked', { source: 'editor_ui', action: 'delete' });
+      show('本章已定稿锁定，请先解锁后再删除', { type: 'warning' });
+      return;
+    }
     const ok = await confirmDanger(
       chapter ? `删除「${chapter.title}」？` : '删除该章节？',
       '章节正文和它的章纲会一起删除，无法撤销。'
@@ -277,18 +445,29 @@ export function AppShell({ children, projectId, chapterId }: AppShellProps) {
       await hydrateWorkspace(activeProjectId);
       show('已删除章节', { type: 'success' });
     } catch (error) {
-      show('删除章节失败：' + (error instanceof Error ? error.message : String(error)), { type: 'error' });
+      if (isApiError(error) && (error.status === 409 || error.code === 'CHAPTER_LOCKED')) {
+        emitLocalEvent('chapter_lock_blocked', { source: 'rest_patch', action: 'delete' });
+        show('本章已定稿锁定，请先解锁后再删除', { type: 'warning' });
+        return;
+      }
+      show(getReadableErrorMessage(error), { type: 'error' });
     }
   }
 
   async function handleStatusChange(chId: string, nextStatus: ChapterStatus) {
     if (!activeProjectId) return;
+    const prevChapter = chapters.find((item) => item.id === chId);
+    const wasLocked = prevChapter?.status === 'locked';
     setStatusMenuOpenFor(null);
     try {
-      await updateChapterStatus(activeProjectId, chId, nextStatus);
-      await hydrateWorkspace(activeProjectId);
+      const updated = await updateChapterStatus(activeProjectId, chId, nextStatus);
+      updateChapterInWorkspace(updated);
+      clearLocalDraftOnLock(activeProjectId, chId, nextStatus);
+      if (wasLocked && nextStatus !== 'locked') {
+        show('已解锁本章，现在可以继续编辑', { type: 'success' });
+      }
     } catch (error) {
-      show('切换章节状态失败：' + (error instanceof Error ? error.message : String(error)), { type: 'error' });
+      show(getReadableErrorMessage(error), { type: 'error' });
     }
   }
 
@@ -298,40 +477,86 @@ export function AppShell({ children, projectId, chapterId }: AppShellProps) {
       await reorderChapters(activeProjectId, orderedIds);
       await hydrateWorkspace(activeProjectId);
     } catch (error) {
-      show('拖拽排序失败：' + (error instanceof Error ? error.message : String(error)), { type: 'error' });
+      show(getReadableErrorMessage(error), { type: 'error' });
     }
   }
 
+  // 去重项目切换与路由同步：同一个目标项目只触发一次 hydrateWorkspace
   useEffect(() => {
+    const targetPid = projectId ?? routeProjectId ?? '';
+    let cancelled = false;
+
     async function syncRouteContext() {
-      if (projectId) {
-        const patch = {
-          projectId,
-          ...(chapterId ? { chapterId, activePanel: 'editor' as ActivePanel } : {})
-        };
-        await persistContext(patch);
+      const state = useWorkspaceStore.getState();
+      const needsHydrate = shouldHydrateProject(
+        state.workspace?.project.id,
+        targetPid,
+        inFlightHydrateRef.current
+      );
+
+      if (needsHydrate) {
+        const key = targetPid || '__default__';
+        inFlightHydrateRef.current = key;
+        try {
+          await hydrateWorkspace(targetPid);
+        } finally {
+          if (inFlightHydrateRef.current === key) {
+            inFlightHydrateRef.current = null;
+          }
+        }
       }
-      await hydrateWorkspace(routeProjectId || '');
-      if (projectId || routeProjectId) {
-        await refreshVolumes();
+
+      if (cancelled) return;
+
+      if (projectId && chapterId) {
+        const latestState = useWorkspaceStore.getState();
+        if (
+          latestState.context.chapterId !== chapterId ||
+          latestState.context.activePanel !== 'editor'
+        ) {
+          await persistContext({
+            projectId,
+            chapterId,
+            activePanel: 'editor' as ActivePanel
+          });
+        }
       }
     }
+
     void syncRouteContext();
+    return () => {
+      cancelled = true;
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [projectId, chapterId, routeProjectId]);
+  }, [projectId, chapterId]);
+
+  // UI-BLOCKER-01: 新建小说全局弹窗（z-[300]）使用捕获阶段拦截 Esc，避免穿透关闭底层 DrawerShell，并对更高层级 ConfirmDialog 让行
+  useEffect(() => {
+    if (!newBookOpen) return;
+    function onKeyDown(event: KeyboardEvent) {
+      if (event.key !== 'Escape') return;
+      if (isConfirmDialogOpen()) return;
+      event.preventDefault();
+      event.stopPropagation();
+      event.stopImmediatePropagation();
+      setNewBookOpen(false);
+    }
+    window.addEventListener('keydown', onKeyDown, true);
+    return () => window.removeEventListener('keydown', onKeyDown, true);
+  }, [newBookOpen]);
 
   useEffect(() => {
-    if (!projectMenuOpen && !moreMenuOpen && !newBookOpen) return;
+    if (!projectMenuOpen && !moreMenuOpen && !statusMenuOpenFor) return;
     function onKeyDown(e: KeyboardEvent) {
       if (e.key === 'Escape') {
         setProjectMenuOpen(false);
         setMoreMenuOpen(false);
-        setNewBookOpen(false);
+        setStatusMenuOpenFor(null);
       }
     }
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [projectMenuOpen, moreMenuOpen, newBookOpen]);
+  }, [projectMenuOpen, moreMenuOpen, statusMenuOpenFor]);
 
   useEffect(() => {
     if (!canvasFocus) return;
@@ -386,7 +611,6 @@ export function AppShell({ children, projectId, chapterId }: AppShellProps) {
     };
   }, [isResizing]);
 
-  const activePanel = context.activePanel;
   const activeTopNav: TopNavKey | null = isMaterialsRoute
     ? 'materials'
     : isStandaloneSubpage
@@ -397,15 +621,25 @@ export function AppShell({ children, projectId, chapterId }: AppShellProps) {
           ? 'editor'
           : 'settings_assets';
 
-  function handleTopNav(key: TopNavKey) {
+  async function handleTopNav(key: TopNavKey) {
+    if (key === 'materials') {
+      await guardAndRun(() => {
+        if (studioLayout === 'chat') setStudioLayout('split');
+        router.push('/import-board');
+      });
+      return;
+    }
+
+    const targetPanel: ActivePanel = key === 'settings_assets' ? 'assets' : key;
+    if (activePanel === 'editor' && targetPanel !== 'editor') {
+      const allowed = await confirmLeaveIfDirty();
+      if (!allowed) return;
+      useWorkspaceStore.getState().setEditorDirty(false);
+    }
+
     if (studioLayout === 'chat') {
       setStudioLayout('split');
     }
-    if (key === 'materials') {
-      router.push('/import-board');
-      return;
-    }
-    const targetPanel: ActivePanel = key === 'settings_assets' ? 'assets' : key;
     setActivePanel(targetPanel);
     if (targetPanel === 'dashboard') setSelection(null);
     if (isStandaloneSubpage && activeProjectId) {
@@ -414,8 +648,12 @@ export function AppShell({ children, projectId, chapterId }: AppShellProps) {
   }
 
   function renderAssetEditor() {
-    if (!selection) return <AssetsOverview projectId={activeProjectId} onSelect={setSelection} />;
-    if (selection.kind === 'character') return <CharacterEditDrawer projectId={activeProjectId} characterId={selection.id} />;
+    if (!selection) {
+      return <AssetsOverview projectId={activeProjectId} onSelect={setSelection} />;
+    }
+    if (selection.kind === 'character') {
+      return <CharacterEditDrawer projectId={activeProjectId} characterId={selection.id} />;
+    }
     if (selection.kind === 'foreshadow') {
       return (
         <ForeshadowBoard
@@ -425,58 +663,77 @@ export function AppShell({ children, projectId, chapterId }: AppShellProps) {
         />
       );
     }
-    if (selection.kind === 'story_core' || selection.kind === 'worldbuilding' || selection.kind === 'note') {
-      const assetType = selection.kind === 'story_core' ? 'story_core' : selection.kind === 'worldbuilding' ? 'worldbuilding' : 'note';
-      return <BookOutlineEditor projectId={activeProjectId} assetType={assetType} assetId={selection.id} />;
+    if (
+      selection.kind === 'story_core' ||
+      selection.kind === 'worldbuilding' ||
+      selection.kind === 'note'
+    ) {
+      const assetType =
+        selection.kind === 'story_core'
+          ? 'story_core'
+          : selection.kind === 'worldbuilding'
+            ? 'worldbuilding'
+            : 'note';
+      return (
+        <BookOutlineEditor
+          projectId={activeProjectId}
+          assetType={assetType}
+          assetId={selection.id}
+        />
+      );
     }
-    if (selection.kind === 'volume') return <VolumeOutlineEditor projectId={activeProjectId} volumeId={selection.id} />;
+    if (selection.kind === 'volume') {
+      return <VolumeOutlineEditor projectId={activeProjectId} volumeId={selection.id} />;
+    }
     return <AssetsOverview projectId={activeProjectId} onSelect={setSelection} />;
   }
 
   function renderSettingsAssetsCanvas() {
     const isRelations = activePanel === 'relations';
     return (
-      <div className="flex h-full min-h-0 flex-col bg-[#FBF9F5]">
+      <div className="flex h-full min-h-0 flex-col bg-paper">
         {/* 极简二级视图条：设定目录 | 关系图谱 */}
-        <div className="flex h-11 shrink-0 items-center gap-2 border-b border-[#E8E3D9] bg-[#FBF9F5] px-4">
+        <div className="flex h-11 shrink-0 items-center gap-2 border-b border-border bg-paper px-4">
           {!isRelations && (
             <button
               type="button"
               onClick={() => setAssetTreeOpen((v) => !v)}
               title={assetTreeOpen ? '收起设定目录' : '展开设定目录'}
-              className="inline-flex items-center gap-1 rounded-lg px-2 py-1 text-xs text-[#57534E] transition hover:bg-[#EFECE5] hover:text-[#1C1917]"
+              className="inline-flex items-center gap-1 rounded-lg px-2 py-1 text-xs text-ink-secondary transition hover:bg-track hover:text-ink"
             >
               <PanelLeft size={13} />
               <span>目录</span>
             </button>
           )}
-          <div className="flex items-center gap-0.5 rounded-lg bg-[#EFECE5] p-0.5 text-xs">
+          <div className="flex items-center gap-0.5 rounded-lg bg-track p-0.5 text-xs">
             <button
               type="button"
               onClick={() => setActivePanel('assets')}
               className={[
                 'inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 font-medium transition',
-                !isRelations ? 'bg-white text-[#1C1917] shadow-sm' : 'text-[#57534E] hover:text-[#1C1917]'
+                !isRelations ? 'bg-card text-ink shadow-sm' : 'text-ink-secondary hover:text-ink'
               ].join(' ')}
             >
-              <Database size={12} />设定目录
+              <Database size={12} />
+              设定目录
             </button>
             <button
               type="button"
               onClick={() => setActivePanel('relations')}
               className={[
                 'inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 font-medium transition',
-                isRelations ? 'bg-white text-[#1C1917] shadow-sm' : 'text-[#57534E] hover:text-[#1C1917]'
+                isRelations ? 'bg-card text-ink shadow-sm' : 'text-ink-secondary hover:text-ink'
               ].join(' ')}
             >
-              <Network size={12} />关系图谱
+              <Network size={12} />
+              关系图谱
             </button>
           </div>
           {!isRelations && selection && (
             <button
               type="button"
               onClick={() => setSelection(null)}
-              className="ml-auto text-xs text-[#8C857B] transition hover:text-[#1C1917]"
+              className="ml-auto text-xs text-ink-muted transition hover:text-ink"
             >
               返回设定概览
             </button>
@@ -490,7 +747,7 @@ export function AppShell({ children, projectId, chapterId }: AppShellProps) {
         ) : (
           <div className="flex min-h-0 flex-1 overflow-hidden">
             {assetTreeOpen && (
-              <aside className="flex w-[216px] shrink-0 flex-col overflow-hidden border-r border-[#E8E3D9] bg-[#F4F1EA]">
+              <aside className="flex w-[216px] shrink-0 flex-col overflow-hidden border-r border-border bg-parchment">
                 <AssetTree
                   projectId={activeProjectId}
                   selection={selection}
@@ -498,7 +755,7 @@ export function AppShell({ children, projectId, chapterId }: AppShellProps) {
                 />
               </aside>
             )}
-            <div className="min-h-0 min-w-0 flex-1 overflow-hidden bg-[#FBF9F5]">
+            <div className="min-h-0 min-w-0 flex-1 overflow-hidden bg-paper">
               {renderAssetEditor()}
             </div>
           </div>
@@ -507,29 +764,12 @@ export function AppShell({ children, projectId, chapterId }: AppShellProps) {
     );
   }
 
-  function renderCanvas() {
-    if (isStandaloneSubpage) {
-      return <div className="h-full overflow-auto bg-[#FBF9F5]">{children}</div>;
-    }
-    if (activePanel === 'dashboard') {
-      return (
-        <div className="h-full overflow-auto bg-[#FBF9F5]">
-          <ProjectDashboard
-            projectId={activeProjectId}
-            onJumpAssets={() => setActivePanel('assets')}
-            onJumpMaterials={() => router.push('/import-board')}
-          />
-        </div>
-      );
-    }
-    if (activePanel === 'assets' || activePanel === 'relations') {
-      return renderSettingsAssetsCanvas();
-    }
+  function renderEditorCanvas() {
     const isEditorRoute = pathname.includes('/editor/');
     return (
-      <div className="flex h-full min-w-0 overflow-hidden bg-[#FBF9F5]">
+      <div className="flex h-full min-w-0 overflow-hidden bg-paper">
         {chapterTreeOpen && (
-          <aside className="flex w-[224px] shrink-0 flex-col overflow-hidden border-r border-[#E8E3D9] bg-[#F4F1EA]">
+          <aside className="flex w-[224px] shrink-0 flex-col overflow-hidden border-r border-border bg-parchment">
             <div className="min-h-0 flex-1 overflow-hidden">
               <ChapterTreeByVolume
                 volumes={volumes}
@@ -552,7 +792,7 @@ export function AppShell({ children, projectId, chapterId }: AppShellProps) {
             />
           </aside>
         )}
-        <div className="flex min-h-0 min-w-0 flex-1 flex-col bg-[#FBF9F5]">
+        <div className="flex min-h-0 min-w-0 flex-1 flex-col bg-paper">
           <WorkbenchMain
             projectId={activeProjectId}
             chapterId={activeChapterId}
@@ -566,11 +806,16 @@ export function AppShell({ children, projectId, chapterId }: AppShellProps) {
               <>
                 <button
                   type="button"
-                  onClick={handleCreateChapter}
+                  onClick={() => void handleCreateChapter()}
                   disabled={isCreatingChapter || !activeProjectId}
-                  className="inline-flex items-center gap-1 rounded-lg border border-[#E8E3D9] bg-white px-2.5 py-1 text-xs font-medium text-[#57534E] transition hover:bg-[#F4F1EA] hover:text-[#1C1917] disabled:opacity-40"
+                  title={!activeProjectId ? '请先选择一部小说' : '新建下一章节'}
+                  className="inline-flex items-center gap-1 whitespace-nowrap rounded-lg border border-border bg-card px-2.5 py-1 text-xs font-medium text-ink-secondary transition hover:bg-parchment hover:text-ink disabled:cursor-not-allowed disabled:opacity-45"
                 >
-                  {isCreatingChapter ? <Loader2 size={11} className="animate-spin" /> : <Plus size={11} />}
+                  {isCreatingChapter ? (
+                    <Loader2 size={11} className="animate-spin" />
+                  ) : (
+                    <Plus size={11} />
+                  )}
                   <span>新章</span>
                 </button>
                 <button
@@ -582,10 +827,11 @@ export function AppShell({ children, projectId, chapterId }: AppShellProps) {
                     )
                   }
                   disabled={!activeProjectId}
-                  title="让 AI 搭档沿当前剧情写下一章"
-                  className="inline-flex items-center gap-1 rounded-lg bg-[#1C1917] px-2.5 py-1 text-xs font-medium text-white transition hover:bg-[#292524] disabled:opacity-40"
+                  title={!activeProjectId ? '请先选择一部小说' : '让 AI 搭档沿当前剧情写下一章'}
+                  className="inline-flex items-center gap-1 whitespace-nowrap rounded-lg bg-ink px-2.5 py-1 text-xs font-medium text-white transition hover:bg-[#292524] disabled:cursor-not-allowed disabled:opacity-45"
                 >
-                  <WandSparkles size={11} />AI 续写
+                  <WandSparkles size={11} />
+                  AI 续写
                 </button>
               </>
             }
@@ -597,84 +843,104 @@ export function AppShell({ children, projectId, chapterId }: AppShellProps) {
 
   const showChat = studioLayout !== 'canvas';
   const showCanvas = studioLayout !== 'chat';
+  const healthDisplay = deriveHealthDisplay(healthState, isWorkspaceLoading);
 
-  const topTabs: Array<{ key: TopNavKey; label: string; icon: typeof Home }> = [
-    { key: 'dashboard', label: '总览', icon: Home },
-    { key: 'settings_assets', label: '设定', icon: Database },
-    { key: 'editor', label: '写作', icon: FileText },
-    { key: 'materials', label: '素材', icon: Layers3 }
+  const topTabs: Array<{ key: TopNavKey; label: string; title: string; icon: typeof Home }> = [
+    { key: 'dashboard', label: '总览', title: '作品总览', icon: Home },
+    { key: 'settings_assets', label: '设定', title: '世界观、角色与大纲设定', icon: Database },
+    { key: 'editor', label: '写作', title: '章节正文与章纲编辑', icon: FileText },
+    { key: 'materials', label: '素材', title: '风格包与语料库', icon: Layers3 }
   ];
 
   return (
-    <div className="flex h-screen flex-col overflow-hidden bg-[#FBF9F5] text-[#1C1917]">
+    <div className="flex h-screen flex-col overflow-hidden bg-paper text-ink">
       {/* 极简 52px 顶栏（relative z-50 确保下拉菜单浮于下方双栏之上） */}
-      <header className="relative z-50 flex h-[52px] shrink-0 items-center justify-between gap-3 border-b border-[#E8E3D9] bg-[#FBF9F5]/95 px-4 backdrop-blur-sm">
+      <header className="relative z-50 flex h-[52px] shrink-0 items-center justify-between gap-3 border-b border-border bg-paper/95 px-4 backdrop-blur-sm">
         {/* 左：品牌标识 + 小说切换 */}
         <div className="flex min-w-0 items-center gap-2.5">
-          <Link
-            href="/"
+          <button
+            type="button"
+            onClick={() => void handleNavigateHref('/')}
             title="返回书架"
-            className="grid size-7 shrink-0 place-items-center rounded-lg bg-[#C25934] text-xs font-bold tracking-tight text-white shadow-sm transition hover:bg-[#AA4928]"
+            aria-label="返回书架"
+            className="grid size-7 shrink-0 place-items-center rounded-lg bg-accent text-xs font-bold tracking-tight text-white shadow-sm transition hover:bg-accent-hover"
           >
             W
-          </Link>
+          </button>
           <div className="relative">
             <button
               type="button"
               onClick={() => setProjectMenuOpen((v) => !v)}
               title="切换 / 新建小说"
-              className="inline-flex items-center gap-1.5 rounded-lg border border-[#E8E3D9] bg-white px-2.5 py-1 text-[13px] font-medium text-[#1C1917] shadow-[0_1px_2px_rgba(28,25,23,0.03)] transition hover:bg-[#F7F5F0]"
+              className="inline-flex items-center gap-1.5 rounded-lg border border-border bg-card px-2.5 py-1 text-[13px] font-medium text-ink shadow-[0_1px_2px_rgba(28,25,23,0.03)] transition hover:bg-sunken"
             >
-              <BookOpen size={13} className="text-[#C25934]" />
-              <span className="max-w-[148px] truncate">{project?.name ? `《${project.name}》` : '尚未选择小说'}</span>
-              <ChevronDown size={12} className="text-[#8C857B]" />
+              <BookOpen size={13} className="text-accent" />
+              <span className="max-w-[148px] truncate">
+                {project?.name ? `《${project.name}》` : '尚未选择小说'}
+              </span>
+              <ChevronDown size={12} className="text-ink-muted" />
             </button>
             {projectMenuOpen && (
               <>
-                <div className="fixed inset-0 z-30" onClick={() => setProjectMenuOpen(false)} />
-                <div className="absolute left-0 z-40 mt-1.5 w-64 overflow-hidden rounded-xl border border-[#E8E3D9] bg-white py-1 shadow-[0_12px_32px_rgba(28,25,23,0.1)]">
-                  <Link
-                    href="/"
-                    onClick={() => setProjectMenuOpen(false)}
-                    className="flex items-center gap-2 border-b border-[#E8E3D9] px-3 py-2 text-[13px] font-medium text-[#1C1917] transition hover:bg-[#F7F5F0]"
+                <div className="fixed inset-0 z-50" onClick={() => setProjectMenuOpen(false)} />
+                <div className="absolute left-0 z-[60] mt-1.5 w-64 overflow-hidden rounded-xl border border-border bg-card py-1 shadow-[0_12px_32px_rgba(28,25,23,0.1)]">
+                  <button
+                    type="button"
+                    onClick={() => void handleNavigateHref('/')}
+                    className="flex w-full items-center gap-2 border-b border-border px-3 py-2 text-left text-[13px] font-medium text-ink transition hover:bg-sunken"
                   >
-                    <Home size={13} className="text-[#C25934]" />
+                    <Home size={13} className="text-accent" />
                     返回全部书架
-                  </Link>
-                  <div className="px-3 py-1.5 text-[10px] font-medium uppercase tracking-wider text-[#8C857B]">我的小说</div>
+                  </button>
+                  <div className="px-3 py-1.5 text-[11px] font-medium tracking-wider text-ink-muted">
+                    我的小说
+                  </div>
                   <div className="max-h-64 overflow-auto">
                     {projects.map((p) => (
                       <div key={p.id} className="group flex items-center">
                         <button
                           type="button"
-                          onClick={() => handleSwitchProject(p.id)}
+                          onClick={() => void handleSwitchProject(p.id)}
                           className={[
-                            'flex flex-1 items-center justify-between gap-2 px-3 py-2 text-left text-[13px] transition hover:bg-[#F7F5F0]',
-                            p.id === activeProjectId ? 'font-medium text-[#C25934]' : 'text-[#1C1917]'
+                            'flex flex-1 items-center justify-between gap-2 px-3 py-2 text-left text-[13px] transition hover:bg-sunken',
+                            p.id === activeProjectId ? 'font-medium text-accent' : 'text-ink'
                           ].join(' ')}
                         >
                           <span className="truncate">《{p.name}》</span>
-                          <span className="shrink-0 text-[10px] text-[#8C857B]">{p.genre || '未分类'}</span>
+                          <span className="shrink-0 text-[11px] text-ink-muted">
+                            {p.genre || '未分类'}
+                          </span>
                         </button>
                         <button
                           type="button"
-                          onClick={(e) => { e.stopPropagation(); void handleDeleteProject(p.id, p.name); }}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            void handleDeleteProject(p.id, p.name);
+                          }}
                           disabled={busyProjectAction === 'delete-' + p.id}
                           title="删除小说"
-                          className="mr-1.5 shrink-0 rounded-md p-1 text-[#8C857B] opacity-0 transition hover:bg-[#FDF2F4] hover:text-[#C0394D] group-hover:opacity-100 disabled:opacity-40"
+                          aria-label={`删除《${p.name}》`}
+                          className="mr-1.5 shrink-0 rounded-md p-1 text-ink-muted opacity-100 transition hover:bg-danger-soft hover:text-danger focus-visible:opacity-100 disabled:cursor-not-allowed disabled:opacity-45 sm:opacity-0 sm:group-hover:opacity-100 sm:focus-within:opacity-100"
                         >
-                          {busyProjectAction === 'delete-' + p.id ? <Loader2 size={12} className="animate-spin" /> : <Trash2 size={12} />}
+                          {busyProjectAction === 'delete-' + p.id ? (
+                            <Loader2 size={12} className="animate-spin" />
+                          ) : (
+                            <Trash2 size={12} />
+                          )}
                         </button>
                       </div>
                     ))}
-                    {!projects.length && <div className="px-3 py-2 text-xs text-[#8C857B]">暂无小说，点击下方新建。</div>}
+                    {!projects.length && (
+                      <div className="px-3 py-2 text-xs text-ink-muted">暂无小说，点击下方新建。</div>
+                    )}
                   </div>
-                  <div className="mt-1 border-t border-[#E8E3D9] pt-1">
+                  <div className="mt-1 border-t border-border pt-1">
                     <button
                       type="button"
                       onClick={handleOpenNewBookModal}
                       disabled={busyProjectAction === 'create'}
-                      className="flex w-full items-center gap-2 px-3 py-2 text-left text-[13px] font-medium text-[#C25934] transition hover:bg-[#FAF0EA] disabled:opacity-50"
+                      title={busyProjectAction === 'create' ? '正在创建小说…' : '新建一部小说'}
+                      className="flex w-full items-center gap-2 px-3 py-2 text-left text-[13px] font-medium text-accent transition hover:bg-accent-soft disabled:cursor-not-allowed disabled:opacity-50"
                     >
                       <Plus size={13} />
                       新建小说…
@@ -687,7 +953,7 @@ export function AppShell({ children, projectId, chapterId }: AppShellProps) {
         </div>
 
         {/* 中：4 个核心视图 Tab */}
-        <nav className="flex shrink-0 items-center gap-0.5 rounded-xl bg-[#EFECE5] p-1">
+        <nav className="flex shrink-0 items-center gap-0.5 rounded-xl bg-track p-1">
           {topTabs.map((tab) => {
             const Icon = tab.icon;
             const active = showCanvas && activeTopNav === tab.key;
@@ -695,15 +961,16 @@ export function AppShell({ children, projectId, chapterId }: AppShellProps) {
               <button
                 key={tab.key}
                 type="button"
-                onClick={() => handleTopNav(tab.key)}
+                title={tab.title}
+                onClick={() => void handleTopNav(tab.key)}
                 className={[
-                  'inline-flex items-center gap-1.5 rounded-lg px-3 py-1 text-[12px] font-medium transition',
+                  'inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg px-3 py-1 text-[12px] font-medium transition',
                   active
-                    ? 'bg-white text-[#1C1917] shadow-[0_1px_2px_rgba(28,25,23,0.06)]'
-                    : 'text-[#57534E] hover:text-[#1C1917]'
+                    ? 'bg-card text-ink shadow-[0_1px_2px_rgba(28,25,23,0.06)]'
+                    : 'text-ink-secondary hover:text-ink'
                 ].join(' ')}
               >
-                <Icon size={13} className={active ? 'text-[#C25934]' : ''} />
+                <Icon size={13} className={active ? 'text-accent' : ''} />
                 <span className="hidden sm:inline">{tab.label}</span>
               </button>
             );
@@ -712,7 +979,7 @@ export function AppShell({ children, projectId, chapterId }: AppShellProps) {
 
         {/* 右：三态布局 + 更多菜单 */}
         <div className="flex shrink-0 items-center gap-2">
-          <div className="flex items-center gap-0.5 rounded-xl bg-[#EFECE5] p-1">
+          <div className="flex items-center gap-0.5 rounded-xl bg-track p-1">
             {LAYOUT_OPTIONS.map((opt) => {
               const Icon = opt.icon;
               const active = studioLayout === opt.key;
@@ -723,10 +990,10 @@ export function AppShell({ children, projectId, chapterId }: AppShellProps) {
                   onClick={() => setStudioLayout(opt.key)}
                   title={opt.label}
                   className={[
-                    'inline-flex items-center gap-1 rounded-lg px-2 py-1 text-[11px] font-medium transition',
+                    'inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-lg px-2 py-1 text-[11px] font-medium transition',
                     active
-                      ? 'bg-white text-[#1C1917] shadow-[0_1px_2px_rgba(28,25,23,0.06)]'
-                      : 'text-[#57534E] hover:text-[#1C1917]'
+                      ? 'bg-card text-ink shadow-[0_1px_2px_rgba(28,25,23,0.06)]'
+                      : 'text-ink-secondary hover:text-ink'
                   ].join(' ')}
                 >
                   <Icon size={12} />
@@ -741,56 +1008,93 @@ export function AppShell({ children, projectId, chapterId }: AppShellProps) {
               type="button"
               onClick={() => setMoreMenuOpen((v) => !v)}
               title="更多选项"
-              className="grid size-8 place-items-center rounded-lg border border-[#E8E3D9] bg-white text-[#57534E] transition hover:bg-[#F7F5F0] hover:text-[#1C1917]"
+              aria-label="更多选项"
+              className="grid size-8 place-items-center rounded-lg border border-border bg-card text-ink-secondary transition hover:bg-sunken hover:text-ink"
             >
               <MoreHorizontal size={15} />
             </button>
             {moreMenuOpen && (
               <>
-                <div className="fixed inset-0 z-30" onClick={() => setMoreMenuOpen(false)} />
-                <div className="absolute right-0 z-40 mt-1.5 w-44 overflow-hidden rounded-xl border border-[#E8E3D9] bg-white py-1 shadow-[0_12px_32px_rgba(28,25,23,0.1)]">
-                  <Link
-                    href={`/projects/${activeProjectId}/revisions`}
+                <div className="fixed inset-0 z-50" onClick={() => setMoreMenuOpen(false)} />
+                <div className="absolute right-0 z-[60] mt-1.5 w-48 overflow-hidden rounded-xl border border-border bg-card py-1 shadow-[0_12px_32px_rgba(28,25,23,0.1)]">
+                  <button
+                    type="button"
+                    disabled={!activeProjectId}
+                    title={!activeProjectId ? '请先选择一部小说' : '导出整书为 TXT 或 Markdown'}
                     onClick={() => {
                       setMoreMenuOpen(false);
-                      if (studioLayout === 'chat') setStudioLayout('split');
+                      setExportModalOpen(true);
                     }}
-                    className="flex items-center gap-2 px-3 py-2 text-[13px] text-[#1C1917] transition hover:bg-[#F7F5F0]"
+                    className="flex w-full items-center gap-2 px-3 py-2 text-left text-[13px] text-ink transition hover:bg-sunken disabled:cursor-not-allowed disabled:opacity-45"
                   >
-                    <GitBranch size={13} className="text-[#57534E]" />
+                    <Download size={13} className="text-accent" />
+                    导出整书
+                  </button>
+                  <button
+                    type="button"
+                    disabled={!activeProjectId}
+                    title={!activeProjectId ? '请先选择一部小说' : '查看本项目修订记录'}
+                    onClick={() => {
+                      if (studioLayout === 'chat') setStudioLayout('split');
+                      void handleNavigateHref(`/projects/${activeProjectId}/revisions`);
+                    }}
+                    className="flex w-full items-center gap-2 px-3 py-2 text-left text-[13px] text-ink transition hover:bg-sunken disabled:cursor-not-allowed disabled:opacity-45"
+                  >
+                    <GitBranch size={13} className="text-ink-secondary" />
                     修订记录
-                  </Link>
-                  <Link
-                    href={`/projects/${activeProjectId}/settings`}
+                  </button>
+                  <button
+                    type="button"
+                    disabled={!activeProjectId}
+                    title={!activeProjectId ? '请先选择一部小说' : '查看项目设置'}
                     onClick={() => {
-                      setMoreMenuOpen(false);
                       if (studioLayout === 'chat') setStudioLayout('split');
+                      void handleNavigateHref(`/projects/${activeProjectId}/settings`);
                     }}
-                    className="flex items-center gap-2 px-3 py-2 text-[13px] text-[#1C1917] transition hover:bg-[#F7F5F0]"
+                    className="flex w-full items-center gap-2 px-3 py-2 text-left text-[13px] text-ink transition hover:bg-sunken disabled:cursor-not-allowed disabled:opacity-45"
                   >
-                    <Settings size={13} className="text-[#57534E]" />
+                    <Settings size={13} className="text-ink-secondary" />
                     项目设置
-                  </Link>
+                  </button>
                   <button
                     type="button"
                     onClick={() => {
                       setMoreMenuOpen(false);
                       setApiModalOpen(true);
                     }}
-                    className="flex w-full items-center gap-2 px-3 py-2 text-left text-[13px] text-[#1C1917] transition hover:bg-[#F7F5F0]"
+                    className="flex w-full items-center gap-2 px-3 py-2 text-left text-[13px] text-ink transition hover:bg-sunken"
                   >
-                    <KeyRound size={13} className="text-[#C25934]" />
+                    <KeyRound size={13} className="text-accent" />
                     模型与 API 设置
                   </button>
-                  <div className="my-1 border-t border-[#E8E3D9]" />
-                  <div className="flex items-center gap-2 px-3 py-1.5 text-[11px] text-[#57534E]">
-                    <span
-                      className={[
-                        'size-2 rounded-full',
-                        isWorkspaceLoading ? 'bg-[#D97706]' : 'bg-[#2F7D57]'
-                      ].join(' ')}
-                    />
-                    {isWorkspaceLoading ? '正在同步工作区…' : '服务在线'}
+                  <div className="my-1 border-t border-border" />
+                  <div className="flex items-center justify-between gap-2 px-3 py-1.5 text-[11px] text-ink-secondary">
+                    <span className="inline-flex items-center gap-2">
+                      <span
+                        className={[
+                          'size-2 rounded-full',
+                          healthDisplay.tone === 'success'
+                            ? 'bg-success'
+                            : healthDisplay.tone === 'danger'
+                              ? 'bg-danger'
+                              : 'bg-warn'
+                        ].join(' ')}
+                      />
+                      <span>{healthDisplay.label}</span>
+                    </span>
+                    {healthState === 'offline' && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          void checkHealth();
+                          if (activeProjectId) void hydrateWorkspace(activeProjectId);
+                        }}
+                        className="inline-flex items-center gap-0.5 text-[11px] font-medium text-accent hover:underline"
+                      >
+                        <RefreshCw size={10} />
+                        重试
+                      </button>
+                    )}
                   </div>
                 </div>
               </>
@@ -800,54 +1104,73 @@ export function AppShell({ children, projectId, chapterId }: AppShellProps) {
       </header>
 
       {workspaceError && (
-        <div className="shrink-0 border-b border-[#F3CFD5] bg-[#FDF2F4] px-4 py-1.5 text-xs text-[#C0394D]">
-          {workspaceError}
+        <div className="flex shrink-0 items-center justify-between gap-2 border-b border-danger-border bg-danger-soft px-4 py-1.5 text-xs text-danger-ink">
+          <span className="min-w-0 flex-1 truncate">{workspaceError}</span>
+          {activeProjectId && (
+            <button
+              type="button"
+              onClick={() => {
+                void checkHealth();
+                void hydrateWorkspace(activeProjectId);
+              }}
+              className="inline-flex shrink-0 items-center gap-1 rounded-md border border-danger-border bg-card px-2 py-0.5 text-[11px] font-medium text-danger hover:bg-danger-soft"
+            >
+              <RefreshCw size={10} />
+              重试
+            </button>
+          )}
         </div>
       )}
 
-      {/* 极简双栏主体：左 AI 搭档 ↔ 右 清爽画布 */}
+      {/* 极简双栏主体：左 AI 搭档（保活不卸载） ↔ 右 清爽画布（面板保活） */}
       <div className="flex min-h-0 flex-1 overflow-hidden">
-        {showChat && (
-          <section
-            style={studioLayout === 'split' ? { width: chatWidth } : undefined}
+        <section
+          style={studioLayout === 'split' ? { width: chatWidth } : undefined}
+          className={[
+            'min-h-0 flex-col bg-parchment',
+            showChat ? 'flex' : 'hidden',
+            studioLayout === 'chat' ? 'w-full' : 'shrink-0 border-r border-border',
+            isResizing ? '' : 'transition-[width] duration-150'
+          ].join(' ')}
+        >
+          <div
             className={[
-              'flex min-h-0 flex-col bg-[#F4F1EA]',
-              studioLayout === 'chat' ? 'w-full' : 'shrink-0 border-r border-[#E8E3D9]',
-              isResizing ? '' : 'transition-[width] duration-150'
+              'flex min-h-0 flex-1 flex-col p-3.5',
+              studioLayout === 'chat' ? 'mx-auto w-full max-w-3xl py-5' : ''
             ].join(' ')}
           >
-            <div className={['flex min-h-0 flex-1 flex-col p-3.5', studioLayout === 'chat' ? 'mx-auto w-full max-w-3xl py-5' : ''].join(' ')}>
-              {activeProjectId ? (
-                <ContextChatPanel projectId={activeProjectId} />
-              ) : (
-                <div className="flex h-full flex-col items-center justify-center rounded-2xl border border-dashed border-[#D6CFC2] bg-white/70 p-6 text-center">
-                  <span className="grid size-10 place-items-center rounded-xl bg-[#FAF0EA] text-[#C25934]">
-                    <BookOpen size={18} />
-                  </span>
-                  <div className="mt-3 text-[14px] font-semibold text-[#1C1917]">还没有打开的小说</div>
-                  <p className="mt-1.5 text-xs leading-5 text-[#78716C]">
-                    先在书架创建一本小说，即可开启 AI 搭档对话；你也可以先在右侧配置风格包或导入语料库。
-                  </p>
-                  <div className="mt-4 flex flex-wrap justify-center gap-2">
-                    <button
-                      type="button"
-                      onClick={handleOpenNewBookModal}
-                      className="inline-flex items-center gap-1 rounded-xl bg-[#1C1917] px-3.5 py-2 text-xs font-medium text-white transition hover:bg-[#292524]"
-                    >
-                      <Plus size={12} />新建小说
-                    </button>
-                    <Link
-                      href="/"
-                      className="inline-flex items-center gap-1 rounded-xl border border-[#E8E3D9] bg-white px-3.5 py-2 text-xs font-medium text-[#57534E] transition hover:bg-[#F7F5F0] hover:text-[#1C1917]"
-                    >
-                      前往书架
-                    </Link>
-                  </div>
+            {activeProjectId ? (
+              <ContextChatPanel projectId={activeProjectId} />
+            ) : (
+              <div className="flex h-full flex-col items-center justify-center rounded-2xl border border-dashed border-border-strong bg-card/70 p-6 text-center">
+                <span className="grid size-10 place-items-center rounded-xl bg-accent-soft text-accent">
+                  <BookOpen size={18} />
+                </span>
+                <div className="mt-3 text-[14px] font-semibold text-ink">还没有打开的小说</div>
+                <p className="mt-1.5 text-xs leading-5 text-ink-muted">
+                  先在书架创建一本小说，即可开启 AI 搭档对话；你也可以先在右侧配置风格包或导入语料库。
+                </p>
+                <div className="mt-4 flex flex-wrap justify-center gap-2">
+                  <button
+                    type="button"
+                    onClick={handleOpenNewBookModal}
+                    className="inline-flex items-center gap-1 rounded-xl bg-ink px-3.5 py-2 text-xs font-medium text-white transition hover:bg-[#292524]"
+                  >
+                    <Plus size={12} />
+                    新建小说
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void handleNavigateHref('/')}
+                    className="inline-flex items-center gap-1 rounded-xl border border-border bg-card px-3.5 py-2 text-xs font-medium text-ink-secondary transition hover:bg-sunken hover:text-ink"
+                  >
+                    前往书架
+                  </button>
                 </div>
-              )}
-            </div>
-          </section>
-        )}
+              </div>
+            )}
+          </div>
+        </section>
 
         {studioLayout === 'split' && (
           <div
@@ -861,59 +1184,108 @@ export function AppShell({ children, projectId, chapterId }: AppShellProps) {
             }}
             title="拖动调整比例（双击重置）"
             className={[
-              'group relative w-[3px] shrink-0 cursor-col-resize bg-transparent transition hover:bg-[#C25934]/35',
-              isResizing ? 'bg-[#C25934]/55' : ''
+              'group relative w-[3px] shrink-0 cursor-col-resize bg-transparent transition hover:bg-accent/35',
+              isResizing ? 'bg-accent/55' : ''
             ].join(' ')}
           >
             <span className="absolute inset-y-0 -left-1 -right-1" />
           </div>
         )}
 
-        {showCanvas && (
-          <main key={isStandaloneSubpage ? pathname : activePanel} className="min-h-0 min-w-0 flex-1 overflow-hidden bg-[#FBF9F5]">
-            {renderCanvas()}
-          </main>
-        )}
+        <main
+          className={[
+            'min-h-0 min-w-0 flex-1 overflow-hidden bg-paper',
+            showCanvas ? 'block' : 'hidden'
+          ].join(' ')}
+        >
+          {isStandaloneSubpage ? (
+            <div className="h-full overflow-auto bg-paper">{children}</div>
+          ) : (
+            <div key={activeProjectId || 'empty-project'} className="h-full min-h-0">
+              {visitedPanels.dashboard && (
+                <div
+                  className={
+                    activeKeepAlivePanel === 'dashboard'
+                      ? 'h-full overflow-auto bg-paper'
+                      : 'hidden'
+                  }
+                >
+                  <ProjectDashboard
+                    projectId={activeProjectId}
+                    onJumpAssets={() => void handleTopNav('settings_assets')}
+                    onJumpMaterials={() => void handleTopNav('materials')}
+                  />
+                </div>
+              )}
+
+              {visitedPanels.settings_assets && (
+                <div
+                  className={
+                    activeKeepAlivePanel === 'settings_assets' ? 'h-full min-h-0' : 'hidden'
+                  }
+                >
+                  {renderSettingsAssetsCanvas()}
+                </div>
+              )}
+
+              {visitedPanels.editor && (
+                <div
+                  className={activeKeepAlivePanel === 'editor' ? 'h-full min-h-0' : 'hidden'}
+                >
+                  {renderEditorCanvas()}
+                </div>
+              )}
+            </div>
+          )}
+        </main>
       </div>
 
       {/* 轻量级新建小说弹窗 */}
       {newBookOpen && (
         <div
-          className="fixed inset-0 z-[70] flex items-center justify-center bg-[#1C1917]/30 p-4 backdrop-blur-[2px]"
+          className="fixed inset-0 z-[300] flex items-center justify-center bg-ink/35 p-4 backdrop-blur-[2px]"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="new-book-modal-title"
           onClick={() => setNewBookOpen(false)}
         >
           <div
-            className="w-full max-w-md rounded-2xl border border-[#E8E3D9] bg-white p-6 shadow-[0_20px_50px_rgba(28,25,23,0.16)]"
+            className="w-full max-w-md rounded-2xl border border-border bg-card p-6 shadow-[0_20px_50px_rgba(28,25,23,0.16)]"
             onClick={(e) => e.stopPropagation()}
           >
             <div className="mb-4 flex items-start justify-between gap-2">
               <div>
-                <h2 className="text-[17px] font-semibold text-[#1C1917]">新建小说</h2>
-                <p className="mt-0.5 text-xs text-[#78716C]">起个书名即可进入工作台，其他设定随时在对话中补充。</p>
+                <h2 id="new-book-modal-title" className="text-[17px] font-semibold text-ink">
+                  新建小说
+                </h2>
+                <p className="mt-0.5 text-xs text-ink-muted">
+                  起个书名即可进入工作台，其他设定随时在对话中补充。
+                </p>
               </div>
               <button
                 type="button"
                 onClick={() => setNewBookOpen(false)}
-                className="rounded-lg p-1 text-[#8C857B] hover:bg-[#F4F1EA] hover:text-[#1C1917]"
+                aria-label="关闭新建小说弹窗"
+                className="rounded-lg p-1 text-ink-muted hover:bg-parchment hover:text-ink"
               >
                 <X size={15} />
               </button>
             </div>
             <form onSubmit={handleSubmitNewBook} className="space-y-4">
               <div className="space-y-1">
-                <label className="block text-xs font-medium text-[#44403C]">
-                  书名 <span className="text-[#C25934]">*</span>
+                <label className="block text-xs font-medium text-ink-secondary">
+                  书名 <span className="text-accent">*</span>
                 </label>
                 <input
                   autoFocus
                   value={newBookName}
                   onChange={(e) => setNewBookName(e.target.value)}
                   placeholder="例如：雾港回声、赛博问道…"
-                  className="w-full rounded-xl border border-[#DDD6C9] bg-[#FBF9F5] px-3 py-2 text-[13.5px] text-[#1C1917] outline-none focus:border-[#C25934]/60 focus:bg-white"
+                  className="w-full rounded-xl border border-border-strong bg-paper px-3 py-2 text-[13.5px] text-ink outline-none placeholder:text-ink-placeholder focus:border-accent/60 focus:bg-card"
                 />
               </div>
               <div className="space-y-1.5">
-                <label className="block text-xs font-medium text-[#44403C]">题材（选填）</label>
+                <label className="block text-xs font-medium text-ink-secondary">题材（选填）</label>
                 <div className="flex flex-wrap gap-1.5">
                   {GENRE_PRESETS.map((preset) => {
                     const active = newBookGenre === preset;
@@ -925,8 +1297,8 @@ export function AppShell({ children, projectId, chapterId }: AppShellProps) {
                         className={[
                           'rounded-full border px-2.5 py-0.5 text-[11px] font-medium transition',
                           active
-                            ? 'border-[#EED2C3] bg-[#FAF0EA] text-[#C25934]'
-                            : 'border-[#E8E3D9] bg-[#FBF9F5] text-[#57534E] hover:text-[#1C1917]'
+                            ? 'border-accent-border bg-accent-soft text-accent'
+                            : 'border-border bg-paper text-ink-secondary hover:text-ink'
                         ].join(' ')}
                       >
                         {preset}
@@ -938,31 +1310,34 @@ export function AppShell({ children, projectId, chapterId }: AppShellProps) {
                   value={newBookGenre}
                   onChange={(e) => setNewBookGenre(e.target.value)}
                   placeholder="或输入自定义题材"
-                  className="w-full rounded-xl border border-[#DDD6C9] bg-[#FBF9F5] px-3 py-1.5 text-xs text-[#1C1917] outline-none focus:border-[#C25934]/60 focus:bg-white"
+                  className="w-full rounded-xl border border-border-strong bg-paper px-3 py-1.5 text-xs text-ink outline-none placeholder:text-ink-placeholder focus:border-accent/60 focus:bg-card"
                 />
               </div>
               <div className="space-y-1">
-                <label className="block text-xs font-medium text-[#44403C]">一句话故事核（选填）</label>
+                <label className="block text-xs font-medium text-ink-secondary">
+                  一句话故事核（选填）
+                </label>
                 <textarea
                   value={newBookCore}
                   onChange={(e) => setNewBookCore(e.target.value)}
                   rows={2}
                   placeholder="主角困境或核心反差…"
-                  className="w-full resize-none rounded-xl border border-[#DDD6C9] bg-[#FBF9F5] px-3 py-2 text-xs leading-5 text-[#1C1917] outline-none focus:border-[#C25934]/60 focus:bg-white"
+                  className="w-full resize-none rounded-xl border border-border-strong bg-paper px-3 py-2 text-xs leading-5 text-ink outline-none placeholder:text-ink-placeholder focus:border-accent/60 focus:bg-card"
                 />
               </div>
               <div className="flex items-center justify-end gap-2 pt-1">
                 <button
                   type="button"
                   onClick={() => setNewBookOpen(false)}
-                  className="rounded-xl border border-[#E8E3D9] bg-white px-3.5 py-1.5 text-xs font-medium text-[#57534E] hover:bg-[#F7F5F0]"
+                  className="rounded-xl border border-border bg-card px-3.5 py-1.5 text-xs font-medium text-ink-secondary hover:bg-sunken"
                 >
                   取消
                 </button>
                 <button
                   type="submit"
                   disabled={busyProjectAction === 'create'}
-                  className="inline-flex items-center gap-1.5 rounded-xl bg-[#1C1917] px-4 py-1.5 text-xs font-medium text-white hover:bg-[#292524] disabled:opacity-40"
+                  title={busyProjectAction === 'create' ? '正在创建小说…' : '创建并进入工作台'}
+                  className="inline-flex items-center gap-1.5 rounded-xl bg-ink px-4 py-1.5 text-xs font-medium text-white hover:bg-[#292524] disabled:cursor-not-allowed disabled:opacity-45"
                 >
                   {busyProjectAction === 'create' && <Loader2 size={12} className="animate-spin" />}
                   创建并打开
@@ -974,6 +1349,15 @@ export function AppShell({ children, projectId, chapterId }: AppShellProps) {
       )}
 
       <ModelApiSettingsModal open={apiModalOpen} onClose={() => setApiModalOpen(false)} />
+
+      <ExportModal
+        open={exportModalOpen}
+        projectId={activeProjectId}
+        projectName={project?.name ?? ''}
+        chapters={chapters}
+        volumeCount={volumes.length}
+        onClose={() => setExportModalOpen(false)}
+      />
     </div>
   );
 }
@@ -994,58 +1378,89 @@ function ChapterStatusStrip({
   const [expanded, setExpanded] = useState(false);
   if (!chapters.length) return null;
   return (
-    <div className="shrink-0 border-t border-[#E8E3D9]">
+    <div className="shrink-0 border-t border-border">
       <button
         type="button"
         onClick={() => setExpanded((v) => !v)}
-        className="flex w-full items-center justify-between px-3.5 py-2 text-[11px] font-medium text-[#57534E] transition hover:bg-[#EAE5DC]/60"
+        className="flex w-full items-center justify-between px-3.5 py-2 text-[11px] font-medium text-ink-secondary transition hover:bg-track/70"
       >
         <span>章节状态管理</span>
-        <span className="text-[#8C857B]">{expanded ? '收起' : '展开'}</span>
+        <span className="text-ink-muted">{expanded ? '收起' : '展开'}</span>
       </button>
       {expanded && (
-        <div className="max-h-[36vh] space-y-1.5 overflow-auto px-2.5 pb-3">
-          {chapters.map((ch) => (
-            <div key={ch.id} className="group flex items-center gap-2 rounded-lg border border-[#E8E3D9] bg-white px-2.5 py-1.5">
-              <span className="flex-1 truncate text-[12px] text-[#1C1917]">第 {ch.chapterOrder} 章 · {ch.title}</span>
-              <div className="relative">
+        <div className="max-h-[36vh] space-y-1.5 overflow-y-auto px-2.5 pb-3">
+          {chapters.map((ch) => {
+            const locked = isChapterDeleteDisabled(ch.status);
+            return (
+              <div
+                key={ch.id}
+                className="group flex items-center gap-2 rounded-lg border border-border bg-card px-2.5 py-1.5"
+              >
+                <span className="flex-1 truncate text-[12px] text-ink" title={ch.title}>
+                  第 {ch.chapterOrder} 章 · {ch.title}
+                </span>
+                <div className="relative">
+                  <button
+                    type="button"
+                    onClick={() => setStatusMenuOpenFor(statusMenuOpenFor === ch.id ? null : ch.id)}
+                    title="切换章节状态"
+                    className={[
+                      'inline-flex items-center gap-1 rounded-full border px-1.5 py-0.5 text-[11px]',
+                      statusBadge(ch.status)
+                    ].join(' ')}
+                  >
+                    {locked ? (
+                      <Lock size={9} className="text-locked" />
+                    ) : (
+                      <span
+                        className={['size-1.5 rounded-full', statusDotClass[ch.status]].join(' ')}
+                      />
+                    )}
+                    {statusText[ch.status]}
+                  </button>
+                  {statusMenuOpenFor === ch.id && (
+                    <>
+                      <div
+                        className="fixed inset-0 z-50"
+                        onClick={() => setStatusMenuOpenFor(null)}
+                      />
+                      {/* 向上弹出（bottom-full mb-1），避免侧栏底部容器裁切 */}
+                      <div className="absolute bottom-full right-0 z-[60] mb-1 w-24 overflow-hidden rounded-xl border border-border bg-card py-1 shadow-[0_12px_32px_rgba(28,25,23,0.12)]">
+                        {STATUS_OPTIONS.map((opt) => (
+                          <button
+                            key={opt}
+                            type="button"
+                            onClick={() => onStatusChange(ch.id, opt)}
+                            className="flex w-full items-center gap-2 px-2.5 py-1.5 text-left text-[11px] text-ink transition hover:bg-sunken"
+                          >
+                            <span
+                              className={['size-1.5 rounded-full', statusDotClass[opt]].join(' ')}
+                            />
+                            {statusText[opt]}
+                          </button>
+                        ))}
+                      </div>
+                    </>
+                  )}
+                </div>
                 <button
                   type="button"
-                  onClick={() => setStatusMenuOpenFor(statusMenuOpenFor === ch.id ? null : ch.id)}
-                  className={['inline-flex items-center gap-1 rounded-full border px-1.5 py-0.5 text-[10px]', statusBadge(ch.status)].join(' ')}
+                  disabled={locked}
+                  onClick={() => onDelete(ch.id)}
+                  aria-label={locked ? '定稿章节不可删除' : `删除第 ${ch.chapterOrder} 章`}
+                  title={locked ? '定稿章节受保护，请先解锁后再删除' : '删除章节'}
+                  className={[
+                    'rounded p-1 transition',
+                    locked
+                      ? 'cursor-not-allowed text-ink-muted/40 opacity-60'
+                      : 'text-ink-muted opacity-100 hover:bg-danger-soft hover:text-danger focus-visible:opacity-100 sm:opacity-0 sm:group-hover:opacity-100 sm:focus-within:opacity-100'
+                  ].join(' ')}
                 >
-                  <span className={['size-1.5 rounded-full', statusDotClass[ch.status]].join(' ')} />
-                  {statusText[ch.status]}
+                  <Trash2 size={11} />
                 </button>
-                {statusMenuOpenFor === ch.id && (
-                  <>
-                    <div className="fixed inset-0 z-30" onClick={() => setStatusMenuOpenFor(null)} />
-                    <div className="absolute right-0 z-40 mt-1 w-24 overflow-hidden rounded-xl border border-[#E8E3D9] bg-white py-1 shadow-lg">
-                      {STATUS_OPTIONS.map((opt) => (
-                        <button
-                          key={opt}
-                          type="button"
-                          onClick={() => onStatusChange(ch.id, opt)}
-                          className="flex w-full items-center gap-2 px-2.5 py-1.5 text-left text-[11px] text-[#1C1917] hover:bg-[#F7F5F0]"
-                        >
-                          <span className={['size-1.5 rounded-full', statusDotClass[opt]].join(' ')} />
-                          {statusText[opt]}
-                        </button>
-                      ))}
-                    </div>
-                  </>
-                )}
               </div>
-              <button
-                type="button"
-                onClick={() => onDelete(ch.id)}
-                className="rounded p-1 text-[#8C857B] opacity-0 transition hover:bg-[#FDF2F4] hover:text-[#C0394D] group-hover:opacity-100"
-                title="删除章节"
-              >
-                <Trash2 size={11} />
-              </button>
-            </div>
-          ))}
+            );
+          })}
         </div>
       )}
     </div>
@@ -1054,9 +1469,13 @@ function ChapterStatusStrip({
 
 function statusBadge(status: ChapterStatus) {
   switch (status) {
-    case 'draft': return 'border-[#DDD6C9] bg-[#F4F1EA] text-[#57534E]';
-    case 'reviewing': return 'border-[#F1D59B] bg-[#FEF8EC] text-[#B45309]';
-    case 'revised': return 'border-[#CBEAD9] bg-[#ECF7F1] text-[#2F7D57]';
-    case 'locked': return 'border-[#DDD6FE] bg-[#F5F3FF] text-[#6D28D9]';
+    case 'draft':
+      return 'border-border-strong bg-parchment text-ink-secondary';
+    case 'reviewing':
+      return 'border-warn-border bg-warn-soft text-warn-ink';
+    case 'revised':
+      return 'border-success-border bg-success-soft text-success';
+    case 'locked':
+      return 'border-locked-border bg-locked-soft text-locked';
   }
 }

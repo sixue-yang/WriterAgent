@@ -6,9 +6,13 @@
 """
 from __future__ import annotations
 
+import logging
+
 from ..knowledge.store import Issue
-from ..llm import BaseLLMClient
+from ..llm import BaseLLMClient, LlmError, require_llm_configured
 from ..llm.prompts import extract_json, verify_chapter_messages
+
+logger = logging.getLogger(__name__)
 
 
 class ConsistencyVerifier:
@@ -19,11 +23,9 @@ class ConsistencyVerifier:
         self._llm = llm
 
     def verify_chapter(self, project_id: str, chapter_id: str) -> list[Issue]:
-        """对给定章节做一致性检查。章节不存在直接返回 error Issue。"""
-        try:
-            chapter = self.workspace.get_chapter(project_id, chapter_id)
-        except Exception:
-            return [Issue(severity="error", message="章节不存在")]
+        """对给定章节做一致性检查。项目或章节不存在时抛 KeyError，由路由统一映射为 404。"""
+        self.workspace.ensure_project(project_id)
+        chapter = self.workspace.get_chapter(project_id, chapter_id)
 
         assets = self.workspace.list_story_assets(project_id)
 
@@ -36,6 +38,8 @@ class ConsistencyVerifier:
         unresolved_text = (
             "\n".join(f"- {u['description']}" for u in unresolved) or "（无）"
         )
+
+        require_llm_configured(self._llm)
 
         if self._llm is None or not getattr(self._llm, "is_real", False):
             # P2-2：LLM 不可用时返回明确的 info Issue，让用户知道是降级态，
@@ -66,6 +70,14 @@ class ConsistencyVerifier:
                             )
                         )
             return issues
+        except LlmError:
+            raise
         except Exception:
+            logger.warning(
+                "Consistency verification LLM call failed for project_id=%s chapter_id=%s",
+                project_id,
+                chapter_id,
+                exc_info=True,
+            )
             # P2-2：异常降级时也给出明确的 info Issue，避免空列表误导。
             return [Issue(severity="info", message="LLM 检查异常，未执行真实一致性检查")]

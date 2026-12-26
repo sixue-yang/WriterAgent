@@ -8,8 +8,97 @@
 
 from __future__ import annotations
 
+import logging
+import uuid
 from dataclasses import dataclass, field
 from typing import Protocol
+
+from ..llm import LlmError, require_llm_configured
+
+logger = logging.getLogger(__name__)
+
+_CHARACTER_STATE_FIELD_MAP: dict[str, str] = {
+    "currentIdentity": "current_identity",
+    "current_identity": "current_identity",
+    "currentGoal": "current_goal",
+    "current_goal": "current_goal",
+    "resource": "current_resource",
+    "currentResource": "current_resource",
+    "current_resource": "current_resource",
+    "relationshipChange": "current_relationship_change",
+    "currentRelationshipChange": "current_relationship_change",
+    "current_relationship_change": "current_relationship_change",
+    "publicImage": "current_public_image",
+    "currentPublicImage": "current_public_image",
+    "current_public_image": "current_public_image",
+    "secret": "current_secret",
+    "currentSecret": "current_secret",
+    "current_secret": "current_secret",
+}
+
+
+def apply_character_state_changes(
+    workspace,
+    project_id: str,
+    chapter_id: str,
+    raw_changes: list,
+) -> int:
+    """Persist extracted character state changes using the 3-arg WorkspaceService API."""
+    if not raw_changes:
+        return 0
+    try:
+        all_chars = workspace.list_characters(project_id)
+    except Exception:
+        logger.warning(
+            "Failed to list characters while syncing states project_id=%s chapter_id=%s",
+            project_id,
+            chapter_id,
+            exc_info=True,
+        )
+        return 0
+
+    state_count = 0
+    for change in raw_changes:
+        if not isinstance(change, dict):
+            continue
+        name = str(change.get("name") or "").strip()
+        cid = str(change.get("characterId") or change.get("character_id") or "").strip()
+        matched = next(
+            (
+                c
+                for c in all_chars
+                if (cid and str(c.get("id") or "") == cid)
+                or (name and str(c.get("name") or "").strip() == name)
+            ),
+            None,
+        )
+        if not matched or not matched.get("id"):
+            continue
+        payload: dict[str, str] = {
+            "character_id": str(matched["id"]),
+            "chapter_id": chapter_id,
+        }
+        for src_key, dst_col in _CHARACTER_STATE_FIELD_MAP.items():
+            val = change.get(src_key)
+            if val:
+                payload[dst_col] = str(val)
+        if len(payload) > 2:
+            try:
+                workspace.upsert_character_state(
+                    project_id,
+                    f"cstate-{uuid.uuid4().hex[:10]}",
+                    payload,
+                )
+                state_count += 1
+            except Exception:
+                logger.warning(
+                    "Failed to upsert character_state project_id=%s chapter_id=%s character_id=%s",
+                    project_id,
+                    chapter_id,
+                    matched.get("id"),
+                    exc_info=True,
+                )
+    return state_count
 
 
 @dataclass
@@ -321,16 +410,19 @@ class RealKnowledgeStore:
     async def extract_and_update(
         self, project_id: str, chapter_id: str, chapter_text: str
     ) -> ExtractResult:
-        """写后提取：生成章节摘要 + 把 foreshadowingProgress 回写为伏笔事件。"""
+        """写后提取：生成章节摘要 + 把 foreshadowingProgress 回写为伏笔事件 + 回写角色状态。"""
         if not self._summarizer:
             return ExtractResult(updated=False, notes="无 summarizer")
         try:
             ch = self._ws.get_chapter(project_id, chapter_id)
             result = self._summarizer.summarize_and_save(
-                chapter_id, project_id, ch.title, chapter_text
+                chapter_id,
+                project_id,
+                ch.title,
+                chapter_text,
+                source="auto",
+                require_llm=False,
             )
-            # P1-1：clear + 多次 record 改为单事务 replace，保证原子性，避免出现
-            # “清空但未写入”的中间态。replace 内部统一校验 action/description。
             order = getattr(ch, "chapter_order", None)
             raw_events = (
                 result.get("foreshadowingProgress")
@@ -354,45 +446,32 @@ class RealKnowledgeStore:
                 if e.get("action") in ("planted", "resolved")
                 and (e.get("description") or "").strip()
             )
-            # P0.6：角色状态变化回写 character_states 表
             raw_changes = (
                 result.get("characterStateChanges")
                 or result.get("character_state_changes")
                 or []
             )
-            state_count = 0
-            if raw_changes:
-                try:
-                    all_chars = self._ws.list_characters(project_id)
-                except Exception:
-                    all_chars = []
-                for change in raw_changes:
-                    if not isinstance(change, dict):
-                        continue
-                    name = str(change.get("name", "")).strip()
-                    if not name:
-                        continue
-                    matched = next((c for c in all_chars if c.get("name") == name), None)
-                    if matched:
-                        payload = {}
-                        for f in ("currentGoal", "resource", "relationshipChange", "publicImage", "secret"):
-                            if change.get(f):
-                                payload[f] = str(change[f])
-                        if payload:
-                            try:
-                                self._ws.upsert_character_state(project_id, chapter_id, str(matched["id"]), payload)
-                                state_count += 1
-                            except Exception:
-                                pass
+            state_count = apply_character_state_changes(
+                self._ws, project_id, chapter_id, raw_changes
+            )
             return ExtractResult(
                 updated=True,
                 notes=f"已生成摘要，记录 {events_added} 条伏笔事件，{state_count} 个角色状态变化",
             )
+        except LlmError:
+            raise
         except Exception as e:
+            logger.warning(
+                "extract_and_update failed project_id=%s chapter_id=%s",
+                project_id,
+                chapter_id,
+                exc_info=True,
+            )
             return ExtractResult(updated=False, notes=f"提取失败：{e}")
 
     async def query(self, project_id: str, question: str) -> Answer:
         """自然语言查询：装配项目知识 + LLM 回答。"""
+        require_llm_configured(self._llm)
         if not self._llm or not getattr(self._llm, "is_real", False):
             return Answer(text="（知识查询需要 LLM，当前不可用）")
         try:
@@ -404,7 +483,10 @@ class RealKnowledgeStore:
                 temperature=0.3,
             )
             return Answer(text=(resp.text or "").strip() or "（无回答）")
+        except LlmError:
+            raise
         except Exception as e:
+            logger.warning("knowledge query failed project_id=%s", project_id, exc_info=True)
             return Answer(text=f"查询失败：{e}")
 
     async def verify_consistency(self, project_id: str, chapter_id: str) -> list[Issue]:
@@ -413,5 +495,13 @@ class RealKnowledgeStore:
             return []
         try:
             return self._verifier.verify_chapter(project_id, chapter_id)
+        except LlmError:
+            raise
         except Exception:
+            logger.warning(
+                "verify_consistency failed project_id=%s chapter_id=%s",
+                project_id,
+                chapter_id,
+                exc_info=True,
+            )
             return []

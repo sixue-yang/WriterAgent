@@ -52,7 +52,7 @@
 - id: sandbox-policy
   config:
     mode: read-only
-    workspaceRoot: !!js process.cwd()
+    workspaceRoot: '__WORKSPACE_ROOT__'
 - id: subprocess
   disabled: true
 - id: ptc-runtime

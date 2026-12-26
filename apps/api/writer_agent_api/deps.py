@@ -1,21 +1,25 @@
 from __future__ import annotations
 
+import logging
 import os
 from functools import lru_cache
 from pathlib import Path
 
 from .knowledge import RealKnowledgeStore
-from .llm import LangChainLLMClient, StubLLMClient
-from .llm.config import get_profile
+from .llm import DynamicLLMClient
 from .services.creation_service import CreationService
 from .services.diagnosis_service import DiagnosisService
+from .services.export_service import ExportService
 from .services.gate_service import GateService
 from .services.material_library_service import MaterialLibraryService
+from .services.memory_sync_service import MemorySyncService
 from .services.revision_service import RevisionService
 from .services.summary_service import ChapterSummarizer
 from .services.verify_service import ConsistencyVerifier
 from .services.workflow_service import WorkflowService
 from .services.workspace_service import WorkspaceService
+
+logger = logging.getLogger(__name__)
 
 
 @lru_cache(maxsize=1)
@@ -37,17 +41,9 @@ def workspace_service() -> WorkspaceService:
 
 
 @lru_cache(maxsize=1)
-def llm_client():
-    """LLM 客户端单例（供结构化诊断/修订/摘要等独立接口使用）。"""
-    if os.environ.get("WRITER_AGENT_LLM_MODE", "").lower() in ("stub", "off", "0"):
-        return StubLLMClient()
-    profile = get_profile()
-    if profile is None or not profile.api_key:
-        return StubLLMClient()
-    try:
-        return LangChainLLMClient(profile)
-    except Exception:
-        return StubLLMClient()
+def llm_client() -> DynamicLLMClient:
+    """统一 LLM 动态代理单例（单一真相源，随 LlmSettingsService 指纹热刷新）。"""
+    return DynamicLLMClient(llm_settings_service())
 
 
 @lru_cache(maxsize=1)
@@ -130,3 +126,37 @@ def dsh_runner():
         runtime_root=runtime_dir(),
         llm_settings=llm_settings_service(),
     )
+
+
+@lru_cache(maxsize=1)
+def memory_sync_service() -> MemorySyncService:
+    """后台异步记忆同步队列单例。"""
+    return MemorySyncService(
+        workspace=workspace_service(),
+        summarizer=summarizer(),
+        llm=llm_client(),
+    )
+
+
+@lru_cache(maxsize=1)
+def export_service() -> ExportService:
+    """单章与整书 TXT/Markdown 导出服务单例。"""
+    return ExportService(workspace_service())
+
+
+def delete_project_cascade(project_id: str) -> None:
+    """按 RFC §2.3 顺序级联删除项目：取消记忆队列 → workspace.db → materials.db → styles.db → dsh 目录。"""
+    memory_sync_service().cancel_project(project_id)
+    workspace_service().delete_project(project_id)
+    try:
+        material_service().delete_project_links(project_id)
+    except Exception:
+        logger.warning("Failed to delete material links for project_id=%s", project_id, exc_info=True)
+    try:
+        style_service().unbind_project_style(project_id)
+    except Exception:
+        logger.warning("Failed to unbind style profile for project_id=%s", project_id, exc_info=True)
+    try:
+        dsh_runner().cleanup_project_home(project_id)
+    except Exception:
+        logger.warning("Failed to cleanup DSH home for project_id=%s", project_id, exc_info=True)

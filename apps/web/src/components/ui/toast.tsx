@@ -5,9 +5,15 @@ import { AlertCircle, AlertTriangle, CheckCircle2, Info, X } from 'lucide-react'
 
 export type ToastType = 'info' | 'success' | 'warning' | 'error';
 
+export type ToastAction = {
+  label: string;
+  onClick: () => void;
+};
+
 export type ToastOptions = {
   type?: ToastType;
   duration?: number;
+  action?: ToastAction;
 };
 
 type ShowToast = (message: string, opts?: ToastOptions) => void;
@@ -21,10 +27,12 @@ type ToastItem = {
   message: string;
   type: ToastType;
   duration: number;
+  action?: ToastAction;
 };
 
 const DEFAULT_DURATION = 3200;
 const ERROR_DURATION = 5500;
+const ACTION_DURATION = 6500;
 
 const ToastContext = createContext<ToastContextValue | null>(null);
 
@@ -36,10 +44,10 @@ const typeIcon: Record<ToastType, typeof Info> = {
 };
 
 const typeAccent: Record<ToastType, { bar: string; icon: string }> = {
-  info: { bar: 'bg-[#C25934]', icon: 'text-[#C25934]' },
-  success: { bar: 'bg-[#2F7D57]', icon: 'text-[#2F7D57]' },
-  warning: { bar: 'bg-[#B45309]', icon: 'text-[#B45309]' },
-  error: { bar: 'bg-[#C0394D]', icon: 'text-[#C0394D]' }
+  info: { bar: 'bg-accent', icon: 'text-accent' },
+  success: { bar: 'bg-success', icon: 'text-success' },
+  warning: { bar: 'bg-warn', icon: 'text-warn' },
+  error: { bar: 'bg-danger', icon: 'text-danger' }
 };
 
 export function ToastProvider({ children }: { children: ReactNode }) {
@@ -66,8 +74,9 @@ export function ToastProvider({ children }: { children: ReactNode }) {
     (message, opts) => {
       const id = (idRef.current += 1);
       const type = opts?.type ?? 'info';
-      const duration = opts?.duration ?? (type === 'error' ? ERROR_DURATION : DEFAULT_DURATION);
-      const item: ToastItem = { id, message, type, duration };
+      const action = opts?.action;
+      const duration = opts?.duration ?? (action ? ACTION_DURATION : type === 'error' ? ERROR_DURATION : DEFAULT_DURATION);
+      const item: ToastItem = { id, message, type, duration, action };
       setToasts((prev) => [...prev, item]);
       requestAnimationFrame(() => {
         setEnteredIds((prev) => new Set(prev).add(id));
@@ -105,18 +114,31 @@ export function ToastProvider({ children }: { children: ReactNode }) {
               key={item.id}
               role="status"
               className={[
-                'pointer-events-auto relative flex items-start gap-2.5 overflow-hidden rounded-xl border border-[#E8E3D9] bg-white p-3 pl-4 shadow-[0_8px_24px_rgba(28,25,23,0.08)] transition-all duration-200 ease-out',
+                'pointer-events-auto relative flex items-start gap-2.5 overflow-hidden rounded-xl border border-border bg-card p-3 pl-4 shadow-[0_8px_24px_rgba(28,25,23,0.08)] transition-all duration-200 ease-out',
                 entered ? 'translate-x-0 opacity-100' : 'translate-x-3 opacity-0'
               ].join(' ')}
             >
               <span aria-hidden="true" className={`absolute inset-y-0 left-0 w-1 ${accent.bar}`} />
               <Icon size={16} className={`mt-0.5 shrink-0 ${accent.icon}`} />
-              <p className="min-w-0 flex-1 break-words text-[13px] leading-5 text-[#1C1917]">{item.message}</p>
+              <p className="min-w-0 flex-1 break-words text-[13px] leading-5 text-ink">{item.message}</p>
+              {item.action && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    const cb = item.action?.onClick;
+                    dismiss(item.id);
+                    cb?.();
+                  }}
+                  className="shrink-0 whitespace-nowrap rounded-lg border border-border-strong bg-paper px-2.5 py-1 text-[12px] font-medium text-ink transition hover:bg-accent-soft hover:text-accent"
+                >
+                  {item.action.label}
+                </button>
+              )}
               <button
                 type="button"
                 onClick={() => dismiss(item.id)}
                 aria-label="关闭通知"
-                className="shrink-0 rounded-md p-0.5 text-[#8C857B] transition hover:bg-[#F4F1EA] hover:text-[#1C1917]"
+                className="shrink-0 rounded-md p-0.5 text-ink-muted transition hover:bg-parchment hover:text-ink"
               >
                 <X size={13} />
               </button>

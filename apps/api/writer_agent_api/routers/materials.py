@@ -1,8 +1,12 @@
 from __future__ import annotations
 
+import logging
+import os
+import uuid
 from pathlib import Path
 
-from fastapi import APIRouter, File, Form, HTTPException, Query, UploadFile
+from fastapi import APIRouter, File, Form, Query, UploadFile
+from fastapi.responses import JSONResponse
 
 from ..deps import material_service, runtime_dir
 from ..schemas import (
@@ -14,7 +18,95 @@ from ..schemas import (
     MaterialSearchResponse,
 )
 
+logger = logging.getLogger(__name__)
+
 router = APIRouter(prefix="/api/materials", tags=["materials"])
+
+DEFAULT_MAX_UPLOAD_BYTES = 10 * 1024 * 1024  # 10 MB
+UPLOAD_CHUNK_SIZE = 64 * 1024  # 64 KB
+
+
+def get_max_upload_bytes() -> int:
+    raw = (os.environ.get("WRITER_UPLOAD_MAX_BYTES") or "").strip()
+    if raw.isdigit():
+        val = int(raw)
+        if val > 0:
+            return val
+    return DEFAULT_MAX_UPLOAD_BYTES
+
+
+class UploadValidationError(Exception):
+    """Structured upload error carrying HTTP status code and RFC error code."""
+
+    def __init__(self, status_code: int, code: str, detail: str) -> None:
+        super().__init__(detail)
+        self.status_code = status_code
+        self.code = code
+        self.detail = detail
+
+    def to_response(self) -> JSONResponse:
+        return JSONResponse(
+            status_code=self.status_code,
+            content={"detail": self.detail, "code": self.code},
+        )
+
+
+async def save_upload_streaming(
+    file: UploadFile,
+    *,
+    allowed_exts: tuple[str, ...],
+    invalid_type_detail: str,
+    upload_root: Path | None = None,
+) -> tuple[Path, int]:
+    """Stream an UploadFile to a UUID-named temporary file enforcing size and extension limits."""
+    filename = (file.filename or "").strip()
+    ext = Path(filename).suffix.lower() if filename else ""
+    if not ext or ext not in allowed_exts:
+        logger.warning("security_guard_triggered guard=upload_ext http_status=400 ext=%s", ext)
+        raise UploadValidationError(400, "UPLOAD_INVALID_TYPE", invalid_type_detail)
+
+    upload_dir = (upload_root or (runtime_dir() / "uploads"))
+    upload_dir.mkdir(parents=True, exist_ok=True)
+    tmp_path = upload_dir / f"{uuid.uuid4().hex}{ext}"
+
+    max_bytes = get_max_upload_bytes()
+    total = 0
+    try:
+        with tmp_path.open("wb") as fh:
+            while True:
+                chunk = await file.read(UPLOAD_CHUNK_SIZE)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > max_bytes:
+                    fh.close()
+                    tmp_path.unlink(missing_ok=True)
+                    logger.warning(
+                        "security_guard_triggered guard=upload_limit http_status=413 limit=%d",
+                        max_bytes,
+                    )
+                    raise UploadValidationError(
+                        413,
+                        "UPLOAD_TOO_LARGE",
+                        "文件大小超过 10MB 上限，请拆分后重新上传。",
+                    )
+                fh.write(chunk)
+    except UploadValidationError:
+        tmp_path.unlink(missing_ok=True)
+        raise
+    except Exception:
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+    if total == 0:
+        tmp_path.unlink(missing_ok=True)
+        raise UploadValidationError(400, "UPLOAD_EMPTY_FILE", "上传文件为空。")
+
+    return tmp_path, total
+
+
+def _coded_error(status_code: int, code: str, detail: str) -> JSONResponse:
+    return JSONResponse(status_code=status_code, content={"detail": detail, "code": code})
 
 
 @router.get("/libraries", response_model=list[MaterialLibraryResponse], response_model_by_alias=True)
@@ -23,52 +115,98 @@ def list_libraries() -> list[MaterialLibraryResponse]:
 
 
 @router.delete("/libraries/{library_id}")
-def delete_library(library_id: str) -> dict[str, str]:
+def delete_library(library_id: str):
     try:
         material_service().delete_library(library_id)
         return {"status": "deleted"}
     except KeyError as exc:
-        raise HTTPException(status_code=404, detail=str(exc)) from exc
+        return _coded_error(404, "RESOURCE_NOT_FOUND", str(exc))
 
 
 @router.post("/import-file-path", response_model=MaterialLibraryResponse, response_model_by_alias=True)
-def import_file_path(request: MaterialImportPathRequest) -> MaterialLibraryResponse:
+def import_file_path(request: MaterialImportPathRequest):
+    allowed_dir_raw = (os.environ.get("WRITER_IMPORT_ALLOWED_DIR") or "").strip()
+    if not allowed_dir_raw:
+        logger.warning("security_guard_triggered guard=local_path http_status=403")
+        return _coded_error(
+            403,
+            "IMPORT_PATH_DISABLED",
+            "出于安全考虑，本机任意路径导入已停用，请使用“上传文件”或“粘贴文本”导入素材。",
+        )
+
+    allowed_root = Path(allowed_dir_raw).resolve()
     try:
-        return material_service().import_file_path(request.file_path, project_id=request.project_id)
+        target = Path(request.file_path).resolve()
+    except Exception:
+        logger.warning("security_guard_triggered guard=local_path http_status=403 reason=resolve_failed")
+        return _coded_error(
+            403,
+            "IMPORT_PATH_DISABLED",
+            "出于安全考虑，本机任意路径导入已停用，请使用“上传文件”或“粘贴文本”导入素材。",
+        )
+
+    if not target.is_relative_to(allowed_root):
+        logger.warning("security_guard_triggered guard=local_path http_status=403 reason=outside_allowed_dir")
+        return _coded_error(
+            403,
+            "IMPORT_PATH_DISABLED",
+            "出于安全考虑，仅允许导入白名单目录内的素材文件。",
+        )
+
+    if not target.is_file():
+        return _coded_error(404, "RESOURCE_NOT_FOUND", "素材包文件不存在。")
+
+    if target.suffix.lower() != ".json":
+        return _coded_error(
+            400,
+            "UPLOAD_INVALID_TYPE",
+            "请上传标准 JSON 格式素材包（兼容蛙趣拼文导出格式）。",
+        )
+
+    if target.stat().st_size > get_max_upload_bytes():
+        return _coded_error(
+            413,
+            "UPLOAD_TOO_LARGE",
+            "文件大小超过 10MB 上限，请拆分后重新上传。",
+        )
+
+    try:
+        return material_service().import_file_path(str(target), project_id=request.project_id)
     except FileNotFoundError as exc:
-        raise HTTPException(status_code=404, detail=str(exc)) from exc
+        return _coded_error(404, "RESOURCE_NOT_FOUND", str(exc))
     except Exception as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
+        logger.warning("Failed to import material file path", exc_info=True)
+        return _coded_error(400, "MATERIAL_IMPORT_FAILED", f"素材包解析失败：{exc}")
 
 
 @router.post("/import-upload", response_model=MaterialLibraryResponse, response_model_by_alias=True)
 async def import_upload(
     file: UploadFile = File(...),
     project_id: str = Form(default="demo-project", alias="projectId"),
-) -> MaterialLibraryResponse:
-    if not file.filename or not file.filename.lower().endswith(".json"):
-        raise HTTPException(status_code=400, detail="请上传蛙趣拼文导出的 JSON 素材包")
-
-    upload_dir = runtime_dir() / "uploads"
-    upload_dir.mkdir(parents=True, exist_ok=True)
-    safe_name = Path(file.filename).name
-    target = upload_dir / safe_name
-    content = await file.read()
-    if not content:
-        raise HTTPException(status_code=400, detail="素材包文件为空")
-    target.write_bytes(content)
+):
+    try:
+        tmp_path, _size = await save_upload_streaming(
+            file,
+            allowed_exts=(".json",),
+            invalid_type_detail="请上传标准 JSON 格式素材包（兼容蛙趣拼文导出格式）。",
+        )
+    except UploadValidationError as exc:
+        return exc.to_response()
 
     try:
-        return material_service().import_file_path(str(target), project_id=project_id)
+        return material_service().import_file_path(str(tmp_path), project_id=project_id)
     except Exception as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
+        logger.warning("Failed to parse uploaded material package", exc_info=True)
+        return _coded_error(400, "MATERIAL_IMPORT_FAILED", f"素材包解析失败：{exc}")
+    finally:
+        tmp_path.unlink(missing_ok=True)
 
 
 @router.post("/import-text", response_model=MaterialLibraryResponse, response_model_by_alias=True)
-def import_text(request: MaterialImportTextRequest) -> MaterialLibraryResponse:
+def import_text(request: MaterialImportTextRequest):
     """把纯文本/Markdown 按句号换行切分成 sentence 素材入库。"""
     if not request.text_content.strip():
-        raise HTTPException(status_code=400, detail="文本内容为空")
+        return _coded_error(400, "UPLOAD_EMPTY_FILE", "文本内容为空。")
     try:
         return material_service().import_text_file(
             project_id=request.project_id,
@@ -77,7 +215,8 @@ def import_text(request: MaterialImportTextRequest) -> MaterialLibraryResponse:
             library_name=request.library_name,
         )
     except Exception as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
+        logger.warning("Failed to import text materials", exc_info=True)
+        return _coded_error(400, "MATERIAL_IMPORT_FAILED", str(exc))
 
 
 @router.get(
@@ -88,12 +227,12 @@ def import_text(request: MaterialImportTextRequest) -> MaterialLibraryResponse:
 def list_library_samples(
     library_id: str,
     limit: int = Query(default=50, ge=1, le=200),
-) -> list[MaterialSampleResponse]:
+):
     """列出指定素材库的前 N 条素材样本（前端浏览区）。"""
     try:
         samples = material_service().list_material_samples(library_id, limit=limit)
     except KeyError as exc:
-        raise HTTPException(status_code=404, detail=str(exc)) from exc
+        return _coded_error(404, "RESOURCE_NOT_FOUND", str(exc))
     return [
         MaterialSampleResponse(
             id=s.id,
@@ -130,11 +269,11 @@ def list_project_libraries(project_id: str) -> list[MaterialLibraryResponse]:
 
 
 @router.post("/projects/{project_id}/libraries/{library_id}")
-def link_project_library(project_id: str, library_id: str) -> dict[str, str]:
+def link_project_library(project_id: str, library_id: str):
     try:
         material_service().link_project_library(project_id, library_id)
     except KeyError as exc:
-        raise HTTPException(status_code=404, detail=str(exc)) from exc
+        return _coded_error(404, "RESOURCE_NOT_FOUND", str(exc))
     return {"status": "linked"}
 
 

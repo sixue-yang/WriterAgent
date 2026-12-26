@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field
 
 from ..deps import dsh_runner, llm_settings_service
+from ..services.llm_settings_service import LlmSettingsError
 
 router = APIRouter(prefix="/api/llm", tags=["llm-settings"])
 
@@ -30,6 +32,18 @@ class LlmModelsFetchRequest(BaseModel):
     api_key: str | None = Field(default=None, alias="apiKey")
 
 
+def _error_response(exc: ValueError) -> JSONResponse:
+    if isinstance(exc, LlmSettingsError):
+        return JSONResponse(
+            status_code=exc.status_code,
+            content={"detail": exc.detail, "code": exc.code},
+        )
+    return JSONResponse(
+        status_code=400,
+        content={"detail": str(exc), "code": "LLM_SETTINGS_INVALID"},
+    )
+
+
 @router.get("/settings")
 def get_llm_settings():
     data = llm_settings_service().get_public_settings()
@@ -51,7 +65,7 @@ def update_llm_settings(request: LlmSettingsUpdateRequest):
             clear_api_key=request.clear_api_key,
         )
     except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return _error_response(exc)
     runner_status = dsh_runner().status()
     data["dshReady"] = runner_status.get("dshReady", False)
     data["mode"] = runner_status.get("mode", "live")
@@ -69,4 +83,4 @@ def fetch_llm_models(request: LlmModelsFetchRequest | None = None):
             api_key=req.api_key,
         )
     except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return _error_response(exc)

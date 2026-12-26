@@ -8,7 +8,8 @@ from fastapi.testclient import TestClient
 from apps.api.writer_agent_api.main import app
 
 
-def test_phase1_api_smoke():
+def test_phase1_api_smoke(monkeypatch):
+    monkeypatch.setenv("WRITER_AGENT_LLM_MODE", "stub")
     client = TestClient(app)
     assert client.get("/api/health").json()["status"] == "ok"
 
@@ -99,7 +100,8 @@ def test_material_upload_imports_json_package(tmp_path):
 
 
 
-def test_workspace_and_fusion_workflow_are_database_driven():
+def test_workspace_and_fusion_workflow_are_database_driven(monkeypatch):
+    monkeypatch.setenv("WRITER_AGENT_LLM_MODE", "stub")
     client = TestClient(app)
 
     created = client.post(

@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 
 class WorkspaceContext(BaseModel):
@@ -179,6 +179,7 @@ class ProjectResponse(BaseModel):
     intake_status: str = Field(default="not_started", alias="intakeStatus")
     # current_phase: 显式存储的当前阶段；intake 未完成时可为 None
     current_phase: str | None = Field(default=None, alias="currentPhase")
+    updated_at: str = Field(default="", alias="updatedAt")
     updated_label: str = Field(default="刚刚更新", alias="updatedLabel")
 
     model_config = {"populate_by_name": True}
@@ -289,8 +290,29 @@ class WorkspaceResponse(BaseModel):
     available_material_libraries: list[MaterialLibraryResponse] = Field(default_factory=list, alias="availableMaterialLibraries")
     context: WorkspaceContext
     messages: list[ConversationMessageResponse] = Field(default_factory=list)
+    has_more_messages: bool = Field(default=False, alias="hasMoreMessages")
+    messages_before_cursor: str | None = Field(default=None, alias="messagesBeforeCursor")
     agent_runs: list[AgentRunResponse] = Field(default_factory=list, alias="agentRuns")
     revisions: list[RevisionRecordResponse] = Field(default_factory=list)
+
+    model_config = {"populate_by_name": True}
+
+
+class ChatMessagesPageResponse(BaseModel):
+    conversation_id: str = Field(alias="conversationId")
+    messages: list[ConversationMessageResponse] = Field(default_factory=list)
+    has_more: bool = Field(default=False, alias="hasMore")
+    before_cursor: str | None = Field(default=None, alias="beforeCursor")
+
+    model_config = {"populate_by_name": True}
+
+
+class MemorySyncStatusResponse(BaseModel):
+    project_id: str = Field(alias="projectId")
+    chapter_id: str = Field(alias="chapterId")
+    status: Literal["idle", "pending", "syncing", "synced", "failed", "skipped_unconfigured"] = "idle"
+    updated_at: str = Field(default="", alias="updatedAt")
+    error: str | None = None
 
     model_config = {"populate_by_name": True}
 
@@ -308,12 +330,22 @@ class WorkspaceContextUpdateRequest(BaseModel):
 
 
 class ChapterUpdateRequest(BaseModel):
-    content: str
+    content: str | None = None
     status: Literal["draft", "reviewing", "revised", "locked"] | None = None
     title: str | None = None
-    chapter_order: int | None = Field(default=None, alias="chapterOrder")
+    chapter_order: int | None = Field(default=None, alias="chapterOrder", ge=1)
 
     model_config = {"populate_by_name": True}
+
+    @field_validator("title")
+    @classmethod
+    def _validate_title(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        stripped = value.strip()
+        if not stripped or len(stripped) > 120:
+            raise ValueError("章节标题需在 1～120 字之间")
+        return stripped
 
 
 class ChatMessageRequest(BaseModel):
@@ -389,8 +421,10 @@ class ChapterSummaryResponse(BaseModel):
     key_events: list[str] = Field(default_factory=list, alias="keyEvents")
     characters_present: list[str] = Field(default_factory=list, alias="charactersPresent")
     foreshadowing_progress: list[dict] = Field(default_factory=list, alias="foreshadowingProgress")
-    token_count: int = 0
+    token_count: int = Field(default=0, alias="tokenCount")
     source_text_length: int = Field(default=0, alias="sourceTextLength")
+    source: str = "auto"
+    content_hash: str = Field(default="", alias="contentHash")
 
     model_config = {"populate_by_name": True}
 

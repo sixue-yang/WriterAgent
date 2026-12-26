@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any
 
 from ..schemas import MaterialHit, MaterialLibraryResponse, MaterialSearchRequest, MaterialSearchResponse
+from .sqlite_utils import ThreadLocalSQLiteMixin
 
 
 PROBLEM_TO_CATEGORIES: dict[str, list[str]] = {
@@ -97,68 +98,66 @@ def _quality_score(material: dict[str, Any], duplicate_count: int = 1) -> int:
     return max(0, min(100, score))
 
 
-class MaterialLibraryService:
-    """一阶段素材库服务：导入蛙趣拼文素材包、去重、评分和本地检索。"""
+class MaterialLibraryService(ThreadLocalSQLiteMixin):
+    """一阶段素材库服务：导入素材包、去重、评分和本地检索。"""
 
     def __init__(self, db_path: Path):
         self.db_path = db_path
-        self.db_path.parent.mkdir(parents=True, exist_ok=True)
-        self.conn = sqlite3.connect(self.db_path, check_same_thread=False)
-        self.conn.row_factory = sqlite3.Row
-        self._lock = threading.RLock()
+        self._init_sqlite_store(self.db_path, busy_timeout_ms=5000)
         self._init_schema()
 
     def _init_schema(self) -> None:
-        self.conn.executescript(
-            """
-            CREATE TABLE IF NOT EXISTS material_libraries (
-                id TEXT PRIMARY KEY,
-                project_id TEXT NOT NULL,
-                name TEXT NOT NULL,
-                description TEXT NOT NULL DEFAULT '',
-                source_file_name TEXT NOT NULL DEFAULT '',
-                item_count INTEGER NOT NULL DEFAULT 0,
-                type_counts TEXT NOT NULL DEFAULT '{}',
-                category_counts TEXT NOT NULL DEFAULT '{}',
-                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
-            );
+        with self._lock:
+            with self.conn:
+                self.conn.executescript(
+                    """
+                    CREATE TABLE IF NOT EXISTS material_libraries (
+                        id TEXT PRIMARY KEY,
+                        project_id TEXT NOT NULL,
+                        name TEXT NOT NULL,
+                        description TEXT NOT NULL DEFAULT '',
+                        source_file_name TEXT NOT NULL DEFAULT '',
+                        item_count INTEGER NOT NULL DEFAULT 0,
+                        type_counts TEXT NOT NULL DEFAULT '{}',
+                        category_counts TEXT NOT NULL DEFAULT '{}',
+                        created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+                    );
 
-            CREATE TABLE IF NOT EXISTS materials (
-                id TEXT PRIMARY KEY,
-                library_id TEXT NOT NULL,
-                external_id TEXT NOT NULL DEFAULT '',
-                type TEXT NOT NULL,
-                text TEXT NOT NULL,
-                category TEXT NOT NULL,
-                subcategory TEXT NOT NULL DEFAULT '',
-                usage TEXT NOT NULL DEFAULT '',
-                avoid_ai_words TEXT NOT NULL DEFAULT '',
-                examples TEXT NOT NULL DEFAULT '[]',
-                normalized_text TEXT NOT NULL,
-                quality_score INTEGER NOT NULL DEFAULT 0,
-                copy_risk TEXT NOT NULL DEFAULT 'unknown',
-                duplicate_count INTEGER NOT NULL DEFAULT 1,
-                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
-                FOREIGN KEY(library_id) REFERENCES material_libraries(id)
-            );
+                    CREATE TABLE IF NOT EXISTS materials (
+                        id TEXT PRIMARY KEY,
+                        library_id TEXT NOT NULL,
+                        external_id TEXT NOT NULL DEFAULT '',
+                        type TEXT NOT NULL,
+                        text TEXT NOT NULL,
+                        category TEXT NOT NULL,
+                        subcategory TEXT NOT NULL DEFAULT '',
+                        usage TEXT NOT NULL DEFAULT '',
+                        avoid_ai_words TEXT NOT NULL DEFAULT '',
+                        examples TEXT NOT NULL DEFAULT '[]',
+                        normalized_text TEXT NOT NULL,
+                        quality_score INTEGER NOT NULL DEFAULT 0,
+                        copy_risk TEXT NOT NULL DEFAULT 'unknown',
+                        duplicate_count INTEGER NOT NULL DEFAULT 1,
+                        created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                        FOREIGN KEY(library_id) REFERENCES material_libraries(id)
+                    );
 
-            CREATE INDEX IF NOT EXISTS idx_materials_library ON materials(library_id);
-            CREATE INDEX IF NOT EXISTS idx_materials_category ON materials(category);
-            CREATE INDEX IF NOT EXISTS idx_materials_type ON materials(type);
-            CREATE UNIQUE INDEX IF NOT EXISTS idx_materials_unique ON materials(library_id, type, normalized_text, category);
+                    CREATE INDEX IF NOT EXISTS idx_materials_library ON materials(library_id);
+                    CREATE INDEX IF NOT EXISTS idx_materials_category ON materials(category);
+                    CREATE INDEX IF NOT EXISTS idx_materials_type ON materials(type);
+                    CREATE UNIQUE INDEX IF NOT EXISTS idx_materials_unique ON materials(library_id, type, normalized_text, category);
 
-            CREATE TABLE IF NOT EXISTS project_material_libraries (
-                project_id TEXT NOT NULL,
-                library_id TEXT NOT NULL,
-                purpose TEXT NOT NULL DEFAULT 'fusion',
-                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
-                PRIMARY KEY(project_id, library_id)
-            );
-            CREATE INDEX IF NOT EXISTS idx_pml_project ON project_material_libraries(project_id);
-            CREATE INDEX IF NOT EXISTS idx_pml_library ON project_material_libraries(library_id);
-            """
-        )
-        self.conn.commit()
+                    CREATE TABLE IF NOT EXISTS project_material_libraries (
+                        project_id TEXT NOT NULL,
+                        library_id TEXT NOT NULL,
+                        purpose TEXT NOT NULL DEFAULT 'fusion',
+                        created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                        PRIMARY KEY(project_id, library_id)
+                    );
+                    CREATE INDEX IF NOT EXISTS idx_pml_project ON project_material_libraries(project_id);
+                    CREATE INDEX IF NOT EXISTS idx_pml_library ON project_material_libraries(library_id);
+                    """
+                )
 
     def import_file_path(self, file_path: str, project_id: str = "demo-project") -> MaterialLibraryResponse:
         path = Path(file_path)
@@ -183,6 +182,28 @@ class MaterialLibraryService:
         with self._lock:
             with self.conn:
                 self.conn.execute("DELETE FROM materials WHERE library_id = ?", (library_id,))
+                self.conn.execute(
+                    """
+                    INSERT INTO material_libraries (
+                        id, project_id, name, description, source_file_name, item_count, type_counts, category_counts
+                    ) VALUES (?, ?, ?, ?, ?, 0, '{}', '{}')
+                    ON CONFLICT(id) DO UPDATE SET
+                        project_id = excluded.project_id,
+                        name = excluded.name,
+                        description = excluded.description,
+                        source_file_name = excluded.source_file_name,
+                        item_count = 0,
+                        type_counts = '{}',
+                        category_counts = '{}'
+                    """,
+                    (
+                        library_id,
+                        project_id,
+                        name,
+                        description,
+                        path.name,
+                    ),
+                )
                 for item in materials:
                     text = str(item.get("text") or "").strip()
                     material_type = str(item.get("type") or "custom").strip() or "custom"
@@ -226,19 +247,15 @@ class MaterialLibraryService:
 
                 self.conn.execute(
                     """
-                    INSERT OR REPLACE INTO material_libraries (
-                        id, project_id, name, description, source_file_name, item_count, type_counts, category_counts
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    UPDATE material_libraries
+                    SET item_count = ?, type_counts = ?, category_counts = ?
+                    WHERE id = ?
                     """,
                     (
-                        library_id,
-                        project_id,
-                        name,
-                        description,
-                        path.name,
                         inserted,
                         json.dumps(dict(type_counts), ensure_ascii=False),
                         json.dumps(dict(category_counts), ensure_ascii=False),
+                        library_id,
                     ),
                 )
                 # 导入即自动关联到当前项目
@@ -290,19 +307,18 @@ class MaterialLibraryService:
                 self.conn.execute("DELETE FROM material_libraries WHERE id = ?", (library_id,))
                 self.conn.execute("DELETE FROM project_material_libraries WHERE library_id = ?", (library_id,))
 
-    def search(self, request: MaterialSearchRequest) -> MaterialSearchResponse:
-        categories = set(request.need_categories)
-        for problem in request.problems:
-            categories.update(PROBLEM_TO_CATEGORIES.get(problem, []))
-        need_types = set(request.need_types or ["word", "sentence", "paragraph-template"])
-        query_tokens = set(_tokens(" ".join([request.query, " ".join(request.problems), " ".join(categories)])))
-
+    def _query_material_rows(
+        self,
+        library_ids: list[str],
+        categories: set[str],
+        need_types: set[str],
+    ) -> list[sqlite3.Row]:
         sql = "SELECT * FROM materials"
         params: list[Any] = []
         clauses: list[str] = []
-        if request.library_ids:
-            clauses.append("library_id IN (%s)" % ",".join("?" for _ in request.library_ids))
-            params.extend(request.library_ids)
+        if library_ids:
+            clauses.append("library_id IN (%s)" % ",".join("?" for _ in library_ids))
+            params.extend(library_ids)
         if categories:
             clauses.append("category IN (%s)" % ",".join("?" for _ in categories))
             params.extend(sorted(categories))
@@ -312,8 +328,22 @@ class MaterialLibraryService:
         if clauses:
             sql += " WHERE " + " AND ".join(clauses)
         sql += " LIMIT 2000"
+        return self.conn.execute(sql, params).fetchall()
 
-        rows = self.conn.execute(sql, params).fetchall()
+    def search(self, request: MaterialSearchRequest) -> MaterialSearchResponse:
+        categories = set(request.need_categories)
+        for problem in request.problems:
+            categories.update(PROBLEM_TO_CATEGORIES.get(problem, []))
+        need_types = set(request.need_types or ["word", "sentence", "paragraph-template"])
+        query_tokens = set(_tokens(" ".join([request.query, " ".join(request.problems), " ".join(categories)])))
+
+        # DEF-01: 纯文本导入（import-text）统一写 category="文本导入"，检索带 problems/needCategories 时
+        # 纳入放行白名单（同时保留 _score_row 对精确分类的 +30 优先级加分）；若仍无命中则回退全分类关键词检索。
+        sql_categories = (categories | {"文本导入"}) if categories else set()
+        rows = self._query_material_rows(request.library_ids, sql_categories, need_types)
+        if not rows and categories:
+            rows = self._query_material_rows(request.library_ids, set(), need_types)
+
         scored: list[tuple[float, sqlite3.Row]] = []
         for row in rows:
             score = self._score_row(row, categories, need_types, query_tokens)
@@ -416,6 +446,28 @@ class MaterialLibraryService:
         with self._lock:
             with self.conn:
                 self.conn.execute("DELETE FROM materials WHERE library_id = ?", (library_id,))
+                self.conn.execute(
+                    """
+                    INSERT INTO material_libraries (
+                        id, project_id, name, description, source_file_name, item_count, type_counts, category_counts
+                    ) VALUES (?, ?, ?, ?, ?, 0, '{}', '{}')
+                    ON CONFLICT(id) DO UPDATE SET
+                        project_id = excluded.project_id,
+                        name = excluded.name,
+                        description = excluded.description,
+                        source_file_name = excluded.source_file_name,
+                        item_count = 0,
+                        type_counts = '{}',
+                        category_counts = '{}'
+                    """,
+                    (
+                        library_id,
+                        project_id,
+                        name,
+                        f"由 {file_name} 切分生成的语料库",
+                        file_name,
+                    ),
+                )
                 for index, piece in enumerate(pieces):
                     normalized = _normalize_text(piece)
                     if not normalized:
@@ -454,19 +506,15 @@ class MaterialLibraryService:
 
                 self.conn.execute(
                     """
-                    INSERT OR REPLACE INTO material_libraries (
-                        id, project_id, name, description, source_file_name, item_count, type_counts, category_counts
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    UPDATE material_libraries
+                    SET item_count = ?, type_counts = ?, category_counts = ?
+                    WHERE id = ?
                     """,
                     (
-                        library_id,
-                        project_id,
-                        name,
-                        f"由 {file_name} 切分生成的语料库",
-                        file_name,
                         inserted,
                         json.dumps(dict(type_counts), ensure_ascii=False),
                         json.dumps(dict(category_counts), ensure_ascii=False),
+                        library_id,
                     ),
                 )
                 self.conn.execute(
@@ -507,6 +555,16 @@ class MaterialLibraryService:
                     "DELETE FROM project_material_libraries WHERE project_id = ? AND library_id = ?",
                     (project_id, library_id),
                 )
+
+    def delete_project_links(self, project_id: str) -> int:
+        """Delete all material library bindings for a deleted project."""
+        with self._lock:
+            with self.conn:
+                cur = self.conn.execute(
+                    "DELETE FROM project_material_libraries WHERE project_id = ?",
+                    (project_id,),
+                )
+                return int(cur.rowcount or 0)
 
     def list_material_samples(self, library_id: str, limit: int = 50) -> list[MaterialHit]:
         """列出指定库的前 N 条素材（用于前端浏览区）。"""

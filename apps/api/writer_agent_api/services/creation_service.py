@@ -17,7 +17,7 @@ import json
 from collections.abc import Iterator
 
 from ..knowledge import ChapterIntent, KnowledgeStore, WritingContext
-from ..llm import BaseLLMClient
+from ..llm import BaseLLMClient, LlmError, require_llm_configured
 from ..llm.prompts import (
     extract_json,
     generate_chapter_messages,
@@ -35,6 +35,20 @@ from ..schemas import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+class ChapterLockedError(PermissionError):
+    """Raised when attempting to overwrite a locked chapter."""
+
+    status_code: int = 409
+    code: str = "CHAPTER_LOCKED"
+
+    def __init__(
+        self,
+        detail: str = "本章已定稿锁定，为保护定稿已阻止修改。如需改动，请先点击“解锁章节”。",
+    ) -> None:
+        super().__init__(detail)
+        self.detail = detail
 
 
 def run_coro_blocking(coro: Coroutine):
@@ -100,7 +114,7 @@ class CreationService:
             try:
                 phase = self.workspace.get_project_phase_state(project_id).get("current_phase") or ""
             except Exception:
-                pass
+                logger.debug("Could not read phase state for project_id=%s", project_id, exc_info=True)
             assembly = build_context_blocks(
                 project_id, self.workspace,
                 chapter_id=after_chapter_id,
@@ -152,6 +166,7 @@ class CreationService:
 
     def _generate_text(self, context_text: str, goal: str) -> str | None:
         """调用 LLM 生成正文；stub/异常时返回 None 触发降级。"""
+        require_llm_configured(self._llm)
         if self._llm is None or not getattr(self._llm, "is_real", False):
             return None
         try:
@@ -164,11 +179,15 @@ class CreationService:
             if text.startswith("```"):
                 text = text.strip("`").strip()
             return text or None
+        except LlmError:
+            raise
         except Exception:
+            logger.warning("Chapter generation LLM call failed", exc_info=True)
             return None
 
     def prepare_chapter_draft(self, request: GenerateChapterRequest) -> GenerateChapterResponse:
         """生成可审阅正文草案，不写数据库。"""
+        require_llm_configured(self._llm)
         project_id = request.project_id
         context_chapter_id = request.target_chapter_id or request.after_chapter_id
         ctx = self._assemble_ctx(project_id, context_chapter_id, request.user_goal)
@@ -179,7 +198,7 @@ class CreationService:
         if content is None:
             return GenerateChapterResponse(
                 chapter=None,
-                content="（LLM 不可用，无法生成正文。请在 .env 配置 OPENCODE_API_KEY 后重试。）",
+                content="（尚未配置模型 API Key，请先在「模型与 API」完成配置后重试。）",
                 source="fallback",
                 contextAssembled=bool(context_text),
                 contextPreview=preview,
@@ -199,6 +218,10 @@ class CreationService:
     def generate_chapter(self, request: GenerateChapterRequest) -> GenerateChapterResponse:
         """生成正文并落库。PhaseGraph 使用 prepare_chapter_draft 先审后写。"""
         project_id = request.project_id
+        if request.target_chapter_id:
+            existing_target = self.workspace.get_chapter(project_id, request.target_chapter_id)
+            if existing_target.status == "locked":
+                raise ChapterLockedError()
         prepared = self.prepare_chapter_draft(request)
         content = prepared.content
         if prepared.source != "llm" or not content:
@@ -260,9 +283,10 @@ class CreationService:
         user_goal: str,
     ) -> Iterator[str]:
         """流式生成下一章正文，逐块 yield 文本 delta。不落库（由前端拿到全文后落库）。"""
+        require_llm_configured(self._llm)
         context_text = self._assemble(project_id, after_chapter_id, user_goal)
         if self._llm is None or not getattr(self._llm, "is_real", False):
-            yield "（LLM 不可用，无法生成正文。请在 .env 配置 OPENCODE_API_KEY 后重试。）"
+            yield "（尚未配置模型 API Key，请先在「模型与 API」完成配置后重试。）"
             return
         try:
             for delta in self._llm.stream(
@@ -271,11 +295,15 @@ class CreationService:
             ):
                 if delta:
                     yield delta
+        except LlmError:
+            raise
         except Exception as e:
+            logger.warning("Chapter stream generation failed for project_id=%s", project_id, exc_info=True)
             yield f"\n\n[生成中断：{e}]"
 
     def generate_outline(self, request: GenerateOutlineRequest) -> GenerateOutlineResponse:
         """基于故事核/世界观/人物生成 N 章大纲，并存为 outline 资产。"""
+        require_llm_configured(self._llm)
         project_id = request.project_id
         target = request.target_count or 10
         user_goal = request.user_goal or ""
@@ -362,7 +390,10 @@ class CreationService:
                 asset_id=None,
                 source="llm",
             )
+        except LlmError:
+            raise
         except Exception as e:
+            logger.warning("Outline generation failed for project_id=%s", project_id, exc_info=True)
             return GenerateOutlineResponse(
                 outline=[],
                 asset_id=None,

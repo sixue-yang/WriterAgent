@@ -61,18 +61,19 @@ def _to_usage(response: Any) -> dict[str, int]:
     return normalized
 
 
-def _build_langchain_llm(profile: LLMProfile):
+def _build_langchain_llm(profile: LLMProfile, *, api_key: str | None = None):
     """根据 profile 构造 LangChain BaseChatModel。"""
+    resolved_key = (api_key if api_key is not None else profile.api_key).strip()
     common = {
         "max_tokens": profile.max_tokens,
         "temperature": profile.temperature,
     }
-    if profile.provider == "claude":
+    if profile.provider in ("claude", "anthropic", "anthropic-messages"):
         from langchain_anthropic import ChatAnthropic
 
         params: dict[str, Any] = {
             "model": profile.resolved_model,
-            "anthropic_api_key": profile.api_key,
+            "anthropic_api_key": resolved_key,
             **common,
         }
         if profile.base_url:
@@ -83,7 +84,7 @@ def _build_langchain_llm(profile: LLMProfile):
 
     params = {
         "model": profile.resolved_model,
-        "api_key": profile.api_key,
+        "api_key": resolved_key,
         **common,
     }
     if profile.base_url:
@@ -94,13 +95,20 @@ def _build_langchain_llm(profile: LLMProfile):
 class LangChainLLMClient:
     """真实 LLM 客户端（LangChain 实现）。"""
 
-    def __init__(self, profile: LLMProfile) -> None:
+    def __init__(self, profile: LLMProfile, *, api_key: str | None = None) -> None:
         self.profile = profile
-        self._llm = _build_langchain_llm(profile)
+        self._llm = _build_langchain_llm(profile, api_key=api_key)
 
     @property
     def is_real(self) -> bool:
         return True
+
+    @property
+    def is_stub(self) -> bool:
+        return False
+
+    def require_configured(self) -> None:
+        return None
 
     def chat(
         self,
