@@ -711,9 +711,10 @@ class DiffService:
         accepted_set = set(accepted_hunk_ids) if accepted_hunk_ids is not None else None
         final_text = merge_selected_hunks(rev.source_text, rev.revised_text, accepted_set)
 
-        # B-04 word-count drop guard: Diff panel passes force_overwrite=True upon explicit human confirmation
+        # B-04 / AUD-04 word-count drop guard: Diff panel passes force_overwrite=True upon explicit human confirmation;
+        # force=True also satisfies word-count drop guard (while force_overwrite alone does NOT bypass REVISION_CONFLICT).
         triggered, orig_chars, new_chars, drop_pct = check_word_count_drop(current_content, final_text)
-        if triggered and not force_overwrite:
+        if triggered and not (force_overwrite or force):
             logger.warning(
                 "word_count_drop_guarded source=apply_revision original_chars=%d new_chars=%d drop_ratio_pct=%.1f forced=false",
                 orig_chars,

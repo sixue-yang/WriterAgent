@@ -650,11 +650,14 @@ class CharacterRelationshipResponse(_HierBase):
     character_id_b: str = Field(alias="characterIdB")
     rel_type: str = Field(default="other", alias="relType")
     rel_label: str = Field(default="", alias="relLabel")
+    description: str = ""
     interest: str = ""
     emotion: str = ""
     power: str = ""
     information: str = ""
     strength: int = 0
+    tension: int = 0
+    bidirectional: bool = True
     status: str = "active"
 
 

@@ -1027,6 +1027,16 @@ class WorkspaceService:
                 "ON revisions(project_id, chapter_id, status, created_at DESC)"
             )
 
+            # character_relationships 扩列（补齐关系说明与双向/单向标记）
+            if not _has_column("character_relationships", "description"):
+                self.conn.execute(
+                    "ALTER TABLE character_relationships ADD COLUMN description TEXT NOT NULL DEFAULT ''"
+                )
+            if not _has_column("character_relationships", "bidirectional"):
+                self.conn.execute(
+                    "ALTER TABLE character_relationships ADD COLUMN bidirectional INTEGER NOT NULL DEFAULT 1"
+                )
+
             # conversations / messages 索引
             self.conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_conversations_proj_updated "
@@ -2230,6 +2240,9 @@ class WorkspaceService:
         strength = int(out.get("strength") or 0)
         out["strength"] = strength
         out["tension"] = strength
+        out["description"] = str(out.get("description") or "")
+        raw_bi = out.get("bidirectional")
+        out["bidirectional"] = True if raw_bi is None else bool(int(raw_bi) if isinstance(raw_bi, (int, str)) and str(raw_bi).isdigit() else raw_bi)
         return out
 
     def list_relationships(self, project_id: str) -> list[dict]:
@@ -2254,6 +2267,12 @@ class WorkspaceService:
                 normalized["strength"] = int(normalized["strength"])
             except (TypeError, ValueError) as exc:
                 raise ValueError("关系张力强度必须为整数") from exc
+        if "bidirectional" in normalized and normalized["bidirectional"] is not None:
+            raw_bi = normalized["bidirectional"]
+            if isinstance(raw_bi, str):
+                normalized["bidirectional"] = 0 if raw_bi.strip().lower() in ("0", "false", "no") else 1
+            else:
+                normalized["bidirectional"] = 1 if bool(raw_bi) else 0
 
         snake = {self._camel_to_snake(k): v for k, v in normalized.items()}
         with self._lock:
@@ -2336,16 +2355,17 @@ class WorkspaceService:
                 "character_id_b",
                 "rel_type",
                 "rel_label",
+                "description",
                 "interest",
                 "emotion",
                 "power",
                 "information",
                 "strength",
+                "bidirectional",
                 "status",
             ),
         )
-        saved["tension"] = int(saved.get("strength") or 0)
-        return saved
+        return self._format_relationship_row(saved)
 
     def delete_relationship(self, project_id: str, rel_id: str) -> None:
         with self._lock:

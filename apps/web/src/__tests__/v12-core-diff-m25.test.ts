@@ -955,4 +955,67 @@ describe('WT-3 v1.2: WT-4 预暴露契约与 UI/DESIGN 源码合规核验', () =
     assert.ok(settingsSrc.includes('toggleLibraryAssociation(projectId, libraryId, true)'));
     assert.ok(settingsSrc.includes('listProjectMaterialLibraries'));
   });
+
+  it('Stage 3 联调回归：normalizeRevisionDiffResponse 兼容 FastAPI canonical 字段并驱动折叠与预览', () => {
+    const backendPayload = {
+      revisionId: 'rev-live-1',
+      chapterId: 'ch-1',
+      status: 'pending',
+      scope: 'segment',
+      sourceEngine: 'dsh',
+      hasConflict: false,
+      baseContentHash: 'abc',
+      currentContentHash: 'abc',
+      wordDropTriggered: false,
+      originalParagraphs: ['第一段原文。', '第二段未改。', '第三段未改。', '第四段原文。'],
+      revisedParagraphs: ['第一段精修版。', '第二段未改。', '第三段未改。', '第四段原文。'],
+      hunks: [
+        {
+          id: 'hunk-1',
+          op: 'replace',
+          paragraphIndex: 1,
+          origStart: 0,
+          origEnd: 1,
+          newStart: 0,
+          newEnd: 1,
+          originalParagraphs: ['第一段原文。'],
+          revisedParagraphs: ['第一段精修版。'],
+          originalText: '第一段原文。',
+          revisedText: '第一段精修版。',
+          contextBefore: [],
+          contextAfter: ['第二段未改。'],
+          defaultAccepted: true
+        }
+      ],
+      stats: {
+        originalChars: 24,
+        revisedChars: 25,
+        deltaChars: 1,
+        dropRatioPct: 0,
+        hunkCount: 1,
+        unchangedParagraphs: 3
+      }
+    } as unknown as Parameters<typeof apiMod.normalizeRevisionDiffResponse>[0];
+
+    const normalized = apiMod.normalizeRevisionDiffResponse(backendPayload);
+    assert.deepEqual(normalized.paragraphsBefore, ['第一段原文。', '第二段未改。', '第三段未改。', '第四段原文。']);
+    assert.equal(normalized.stats.totalHunks, 1);
+    assert.equal(normalized.hunks[0].startParagraph, 1);
+    assert.equal(normalized.hunks[0].kind, 'replace');
+    assert.deepEqual(normalized.hunks[0].oldParagraphs, ['第一段原文。']);
+    assert.deepEqual(normalized.hunks[0].newParagraphs, ['第一段精修版。']);
+    assert.equal(normalized.hunks[0].oldText, '第一段原文。');
+    assert.equal(normalized.hunks[0].newText, '第一段精修版。');
+
+    // 验证归一化结果可直接喂给 Diff 折叠与局部应用预览，零运行时崩溃
+    const segs = diffMod.buildFoldedDiffSegments(normalized.paragraphsBefore ?? [], normalized.hunks, new Set());
+    assert.ok(segs.some((s) => s.type === 'hunk'));
+    const preview = diffMod.buildAppliedPreviewText(
+      normalized.paragraphsBefore ?? [],
+      normalized.hunks,
+      new Set(['hunk-1'])
+    );
+    assert.ok(preview.includes('第一段精修版。'));
+    assert.ok(preview.includes('第四段原文。'));
+  });
 });

@@ -875,8 +875,8 @@ def resolve_foreshadow_event_sync(
     request: ForeshadowEventResolveSyncRequest,
 ):
     """人工审批 pending 伏笔事件（confirm_resolve / mark_advancing / link / promote / ignore）。"""
-    return _hier_call(
-        lambda: workspace_service().resolve_foreshadow_event_sync(
+    def _run():
+        res = workspace_service().resolve_foreshadow_event_sync(
             project_id,
             event_id,
             request.action,
@@ -884,4 +884,13 @@ def resolve_foreshadow_event_sync(
             title=request.title,
             layer=request.layer,
         )
-    )
+        raw_ev = res.get("event")
+        if isinstance(raw_ev, dict):
+            ev_camel = _event_to_response(raw_ev).model_dump(by_alias=True)
+            ev_camel["projectId"] = raw_ev.get("project_id") or project_id
+            if raw_ev.get("created_at"):
+                ev_camel["createdAt"] = raw_ev["created_at"]
+            return {"event": ev_camel, "foreshadow": res.get("foreshadow")}
+        return res
+
+    return _hier_call(_run)

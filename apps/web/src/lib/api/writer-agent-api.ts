@@ -1267,15 +1267,139 @@ export type PatchChapterSegmentResponse = {
   chapter?: WorkspaceChapterSummary;
 };
 
+/**
+ * 将 FastAPI `RevisionDiffResponse`（canonical 字段 `originalParagraphs`/`revisedParagraphs`/`op`/`paragraphIndex`/`originalText`/`revisedText`/`hunkCount`）
+ * 统一归一化为前端 Diff 面板结构（兼容已归一化结构，避免前后端字段名差异导致运行时异常）。
+ */
+export function normalizeRevisionDiffResponse(raw: RevisionDiffResponse): RevisionDiffResponse {
+  const rawRecord = raw as unknown as Record<string, unknown>;
+  const paragraphsBefore = Array.isArray(raw.paragraphsBefore)
+    ? raw.paragraphsBefore
+    : Array.isArray(raw.originalParagraphs)
+      ? raw.originalParagraphs
+      : Array.isArray(rawRecord.original_paragraphs)
+        ? (rawRecord.original_paragraphs as string[])
+        : [];
+  const paragraphsAfter = Array.isArray(raw.paragraphsAfter)
+    ? raw.paragraphsAfter
+    : Array.isArray(raw.revisedParagraphs)
+      ? raw.revisedParagraphs
+      : Array.isArray(rawRecord.revised_paragraphs)
+        ? (rawRecord.revised_paragraphs as string[])
+        : [];
+
+  const rawHunks = Array.isArray(raw.hunks) ? raw.hunks : [];
+  const normalizedHunks = rawHunks.map((hunk, idx) => {
+    const h = hunk as unknown as Record<string, unknown>;
+    const oldParagraphs = Array.isArray(hunk.oldParagraphs)
+      ? hunk.oldParagraphs
+      : Array.isArray(hunk.originalParagraphs)
+        ? hunk.originalParagraphs
+        : Array.isArray(h.original_paragraphs)
+          ? (h.original_paragraphs as string[])
+          : [];
+    const newParagraphs = Array.isArray(hunk.newParagraphs)
+      ? hunk.newParagraphs
+      : Array.isArray(hunk.revisedParagraphs)
+        ? hunk.revisedParagraphs
+        : Array.isArray(h.revised_paragraphs)
+          ? (h.revised_paragraphs as string[])
+          : [];
+    const oldText =
+      typeof hunk.oldText === 'string'
+        ? hunk.oldText
+        : typeof hunk.originalText === 'string'
+          ? hunk.originalText
+          : typeof h.original_text === 'string'
+            ? h.original_text
+            : oldParagraphs.join('\n\n');
+    const newText =
+      typeof hunk.newText === 'string'
+        ? hunk.newText
+        : typeof hunk.revisedText === 'string'
+          ? hunk.revisedText
+          : typeof h.revised_text === 'string'
+            ? h.revised_text
+            : newParagraphs.join('\n\n');
+    const startParagraph =
+      typeof hunk.startParagraph === 'number'
+        ? hunk.startParagraph
+        : typeof hunk.paragraphIndex === 'number'
+          ? hunk.paragraphIndex
+          : typeof hunk.origStart === 'number'
+            ? hunk.origStart + 1
+            : idx + 1;
+    const endParagraph =
+      typeof hunk.endParagraph === 'number'
+        ? hunk.endParagraph
+        : typeof hunk.origEnd === 'number'
+          ? Math.max(startParagraph, hunk.origEnd)
+          : Math.max(startParagraph, startParagraph + Math.max(0, oldParagraphs.length - 1));
+    const kind =
+      hunk.kind ??
+      hunk.op ??
+      (oldParagraphs.length === 0 ? 'insert' : newParagraphs.length === 0 ? 'delete' : 'replace');
+
+    return {
+      ...hunk,
+      id: hunk.id || `hunk-${idx + 1}`,
+      hunkIndex: typeof hunk.hunkIndex === 'number' ? hunk.hunkIndex : idx,
+      kind,
+      op: hunk.op ?? kind,
+      startParagraph,
+      endParagraph,
+      oldParagraphs,
+      newParagraphs,
+      originalParagraphs: oldParagraphs,
+      revisedParagraphs: newParagraphs,
+      oldText,
+      newText,
+      originalText: oldText,
+      revisedText: newText,
+      contextBefore: Array.isArray(hunk.contextBefore) ? hunk.contextBefore : [],
+      contextAfter: Array.isArray(hunk.contextAfter) ? hunk.contextAfter : []
+    };
+  });
+
+  const rawStats = (raw.stats ?? {}) as RevisionDiffResponse['stats'];
+  const totalHunks =
+    typeof rawStats.totalHunks === 'number'
+      ? rawStats.totalHunks
+      : typeof rawStats.hunkCount === 'number'
+        ? rawStats.hunkCount
+        : normalizedHunks.length;
+
+  return {
+    ...raw,
+    hunks: normalizedHunks,
+    paragraphsBefore,
+    paragraphsAfter,
+    originalParagraphs: paragraphsBefore,
+    revisedParagraphs: paragraphsAfter,
+    stats: {
+      ...rawStats,
+      originalChars: Number(rawStats.originalChars ?? 0),
+      revisedChars: Number(rawStats.revisedChars ?? 0),
+      deltaChars: Number(rawStats.deltaChars ?? 0),
+      totalHunks,
+      hunkCount: totalHunks
+    }
+  };
+}
+
 export async function patchChapterSegment(
   projectId: string,
   chapterId: string,
   payload: PatchChapterSegmentPayload
 ): Promise<PatchChapterSegmentResponse> {
-  return postJson<PatchChapterSegmentResponse>(
+  const res = await postJson<PatchChapterSegmentResponse>(
     PROJECT_BASE(projectId) + '/chapters/' + encodeURIComponent(chapterId) + '/patch-segment',
     payload
   );
+  return {
+    ...res,
+    diff: normalizeRevisionDiffResponse(res.diff)
+  };
 }
 
 export async function listRevisionsPage(
@@ -1297,9 +1421,10 @@ export async function getRevisionDiff(
   projectId: string,
   revisionId: string
 ): Promise<RevisionDiffResponse> {
-  return getJson<RevisionDiffResponse>(
+  const raw = await getJson<RevisionDiffResponse>(
     PROJECT_BASE(projectId) + '/revisions/' + encodeURIComponent(revisionId) + '/diff'
   );
+  return normalizeRevisionDiffResponse(raw);
 }
 
 export async function applyRevision(
@@ -1330,11 +1455,12 @@ export async function rejectRevision(
 export async function rollbackRevision(
   projectId: string,
   revisionId: string,
-  opts?: { force?: boolean }
+  opts?: { force?: boolean; forceOverwrite?: boolean }
 ): Promise<{ revision: RevisionRecordSummary; chapter: WorkspaceChapterSummary }> {
+  const effectiveForce = Boolean(opts?.force || opts?.forceOverwrite);
   return postJson<{ revision: RevisionRecordSummary; chapter: WorkspaceChapterSummary }>(
     PROJECT_BASE(projectId) + '/revisions/' + encodeURIComponent(revisionId) + '/rollback',
-    { force: Boolean(opts?.force) }
+    { force: effectiveForce, forceOverwrite: effectiveForce }
   );
 }
 

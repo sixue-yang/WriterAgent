@@ -38,6 +38,18 @@ export const BIBLE_SECTION_OPTIONS: ReadonlyArray<{ key: string; label: string }
   { key: 'notes', label: '创作便签' }
 ];
 
+/** 将 UI 分组勾选键展开为后端 `GET /export-bible?sections=` 对应的完整区块键集合。 */
+export function expandBibleSectionKeys(keys: ReadonlyArray<string>): string[] {
+  const expanded = new Set<string>();
+  for (const key of keys) {
+    expanded.add(key);
+    if (key === 'worldbuilding') expanded.add('lore');
+    if (key === 'characters') expanded.add('relationships');
+    if (key === 'outlines') expanded.add('volumes');
+  }
+  return Array.from(expanded);
+}
+
 export interface ExportBookOptions {
   format: ExportFormat;
   includeVolumes: boolean;
@@ -258,7 +270,7 @@ export function ExportModal({
       } else {
         await downloadStoryBibleExport(projectId, {
           format: bibleFormat,
-          sections: bibleSections
+          sections: expandBibleSectionKeys(bibleSections)
         });
         show(`已导出《${projectName || '未命名作品'}》设定集 (.${bibleFormat})`, {
           type: 'success'

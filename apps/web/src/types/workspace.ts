@@ -371,19 +371,30 @@ export interface DiffWordToken {
   text: string;
 }
 
-/** 段落级 Diff Hunk。 */
+/** 段落级 Diff Hunk（兼容 FastAPI 后端 canonical 字段与前端统一归一化字段）。 */
 export interface RevisionDiffHunk {
   id: string;
   hunkIndex: number;
   kind?: 'replace' | 'insert' | 'delete' | string;
+  op?: 'replace' | 'insert' | 'delete' | string;
   startParagraph: number;
   endParagraph?: number;
+  paragraphIndex?: number;
+  origStart?: number;
+  origEnd?: number;
+  newStart?: number;
+  newEnd?: number;
   oldParagraphs: string[];
   newParagraphs: string[];
+  originalParagraphs?: string[];
+  revisedParagraphs?: string[];
   oldText: string;
   newText: string;
+  originalText?: string;
+  revisedText?: string;
   contextBefore?: string[];
   contextAfter?: string[];
+  defaultAccepted?: boolean;
 }
 
 /** Diff 字数与改动统计。 */
@@ -393,6 +404,7 @@ export interface RevisionDiffStats {
   deltaChars: number;
   dropRatioPct?: number;
   totalHunks: number;
+  hunkCount?: number;
   changedParagraphs?: number;
   unchangedParagraphs?: number;
 }
@@ -412,6 +424,8 @@ export interface RevisionDiffResponse {
   hunks: RevisionDiffHunk[];
   paragraphsBefore?: string[];
   paragraphsAfter?: string[];
+  originalParagraphs?: string[];
+  revisedParagraphs?: string[];
   stats: RevisionDiffStats;
 }
 
@@ -444,6 +458,7 @@ export interface TxtImportPreviewResponse {
   chapterCount: number;
   chapters: TxtImportPreviewChapter[];
   usedFallbackSplit?: boolean;
+  hasDetectedHeadings?: boolean;
   warningCount?: number;
 }
 

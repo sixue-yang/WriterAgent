@@ -544,7 +544,7 @@ export function ImportTxtWizardModal({ open, onClose }: Props) {
               </div>
 
               {/* 无标准章节标题兜底切换（OPS C-46） */}
-              {preview?.usedFallbackSplit && (
+              {Boolean(preview && (preview.usedFallbackSplit || preview.hasDetectedHeadings === false)) && (
                 <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-warn-border bg-warn-soft px-3.5 py-2.5 text-xs text-warn-ink">
                   <span className="font-medium">未检测到标准章节标题，请选择切分方式：</span>
                   <div className="flex items-center gap-1.5">

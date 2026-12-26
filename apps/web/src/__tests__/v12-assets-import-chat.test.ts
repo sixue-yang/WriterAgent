@@ -629,4 +629,24 @@ describe('WT-4 v1.2: 老书 .txt 导入 P0 合并/剔除、DOCX/设定集导出�
       assert.ok(src.includes(expectedPriority), `${relPath} 必须声明 ${expectedPriority}`);
     }
   });
+
+  it('Stage 3 联调回归：ExportModal expandBibleSectionKeys 完整展开 lore / relationships / volumes', () => {
+    const expanded = exportMod.expandBibleSectionKeys(
+      exportMod.BIBLE_SECTION_OPTIONS.map((o) => o.key)
+    );
+    for (const requiredKey of [
+      'story_core',
+      'worldbuilding',
+      'lore',
+      'characters',
+      'relationships',
+      'outlines',
+      'volumes',
+      'foreshadows',
+      'timeline',
+      'notes'
+    ]) {
+      assert.ok(expanded.includes(requiredKey), `设定集导出 sections 必须包含 ${requiredKey}`);
+    }
+  });
 });

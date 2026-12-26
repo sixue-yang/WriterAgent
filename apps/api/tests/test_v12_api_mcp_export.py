@@ -838,3 +838,92 @@ def test_dsh_lightweight_workspace_update_s03_priority_and_t05_upload_filenames(
     )
     assert r_style.status_code == 200
     assert r_style.json()["name"] == "冷硬侦探风样章"
+
+
+def test_v12_integration_openapi_contract_regressions():
+    """Stage 3 integration regressions: relationship description/bidirectional, camelCase resolve-sync, AUD-04 force."""
+    client = TestClient(app)
+    pid = client.post("/api/projects", json={"name": "契约回归书"}).json()["project"]["id"]
+    c1 = client.post(f"/api/projects/{pid}/characters", json={"name": "林栖", "storyRole": "protagonist"}).json()
+    c2 = client.post(f"/api/projects/{pid}/characters", json={"name": "苏晚", "storyRole": "supporting"}).json()
+
+    # 1) Relationship persists description, bidirectional=False, and tension/strength
+    r_rel = client.post(
+        f"/api/projects/{pid}/relationships",
+        json={
+            "characterIdA": c1["id"],
+            "characterIdB": c2["id"],
+            "relType": "暗恋",
+            "relLabel": "暗恋",
+            "description": "暗中守护多年",
+            "tension": 5,
+            "bidirectional": False,
+        },
+    )
+    assert r_rel.status_code == 200
+    rel = r_rel.json()
+    assert rel["description"] == "暗中守护多年"
+    assert rel["bidirectional"] is False
+    assert rel["tension"] == 5 and rel["strength"] == 5
+
+    rels = client.get(f"/api/projects/{pid}/relationships").json()
+    assert len(rels) == 1
+    assert rels[0]["description"] == "暗中守护多年"
+    assert rels[0]["bidirectional"] is False
+
+    # 2) Foreshadowing resolve-sync returns camelCase event fields
+    ch = client.post(
+        f"/api/projects/{pid}/chapters",
+        json={"title": "第1章", "content": "正文。" * 250},
+    ).json()
+    fore = client.post(
+        f"/api/projects/{pid}/foreshadows",
+        json={"code": "F9", "title": "旧怀表", "layer": "mid", "status": "planted"},
+    ).json()
+    deps.workspace_service().replace_foreshadowing_events(
+        ch["id"],
+        pid,
+        [{"chapter_order": 1, "action": "resolved", "description": "F9 旧怀表 揭晓"}],
+        sync_to_ledger=True,
+    )
+    ev = client.get(f"/api/projects/{pid}/foreshadowing").json()["events"][0]
+    r_sync = client.post(
+        f"/api/projects/{pid}/foreshadowing-events/{ev['id']}/resolve-sync",
+        json={"action": "mark_advancing", "foreshadowId": fore["id"]},
+    )
+    assert r_sync.status_code == 200
+    sync_body = r_sync.json()
+    assert sync_body["event"]["syncStatus"] == "synced"
+    assert sync_body["event"]["foreshadowId"] == fore["id"]
+    assert sync_body["foreshadow"]["status"] == "advancing"
+
+    # 3) AUD-04: /apply honors force=True on word-count drop guard AND /rollback honors forceOverwrite/force_overwrite/force
+    r_cand = client.post(
+        f"/api/projects/{pid}/chapters/{ch['id']}/patch-segment",
+        json={
+            "mode": "paragraph_index",
+            "paragraphIndex": 1,
+            "replacementText": "极短新稿。",
+            "reason": "drop-test",
+            "applyMode": "candidate",
+        },
+    )
+    assert r_cand.status_code == 200
+    cand_id = r_cand.json()["revision"]["id"]
+    r_drop_blocked = client.post(f"/api/projects/{pid}/revisions/{cand_id}/apply", json={})
+    assert r_drop_blocked.status_code == 409
+    assert r_drop_blocked.json()["code"] == "WORD_COUNT_DROP_GUARD"
+
+    r_drop_force = client.post(f"/api/projects/{pid}/revisions/{cand_id}/apply", json={"force": True})
+    assert r_drop_force.status_code == 200
+    assert r_drop_force.json()["revision"]["status"] == "applied"
+
+    # Edit after apply -> rollback without force returns 409 REVISION_CONFLICT, with force_overwrite succeeds
+    client.patch(f"/api/projects/{pid}/chapters/{ch['id']}", json={"content": "人工二次修改正文。"})
+    r_rb_conflict = client.post(f"/api/projects/{pid}/revisions/{cand_id}/rollback", json={})
+    assert r_rb_conflict.status_code == 409
+    assert r_rb_conflict.json()["code"] == "REVISION_CONFLICT"
+
+    r_rb_force = client.post(f"/api/projects/{pid}/revisions/{cand_id}/rollback", json={"force_overwrite": True})
+    assert r_rb_force.status_code == 200
+    assert r_rb_force.json()["revision"]["status"] == "rolled_back"
