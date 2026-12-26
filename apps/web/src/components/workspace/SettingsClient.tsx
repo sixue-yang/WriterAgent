@@ -69,9 +69,13 @@ export function SettingsClient() {
       });
     }
     clearSettingsFocusSection();
+  }, [settingsFocusSection, clearSettingsFocusSection]);
+
+  useEffect(() => {
+    if (!highlightedSection) return;
     const timer = setTimeout(() => setHighlightedSection(null), 3200);
     return () => clearTimeout(timer);
-  }, [settingsFocusSection, clearSettingsFocusSection]);
+  }, [highlightedSection]);
 
   useEffect(() => {
     if (!workspace?.project) return;

@@ -206,7 +206,7 @@ class PlagiarismGuard:
         matched_ngram_positions: set[int] = set()
         # Track maximal intervals (start_c, end_c) -> (ref_idx, length)
         best_spans: dict[tuple[int, int], tuple[int, int]] = {}
-        visited_diagonals: set[tuple[int, int]] = set()
+        visited_diag_end: dict[tuple[int, int], int] = {}
 
         for i in range(n - _NGRAM_SIZE + 1):
             ng = masked_cand[i : i + _NGRAM_SIZE]
@@ -219,7 +219,7 @@ class PlagiarismGuard:
             matched_ngram_positions.add(i)
             for ref_idx, r_pos in postings:
                 diag = (ref_idx, i - r_pos)
-                if diag in visited_diagonals:
+                if visited_diag_end.get(diag, -1) > i:
                     continue
                 ref_norm = prepared_refs[ref_idx]["norm"]
                 r_len = len(ref_norm)
@@ -233,7 +233,8 @@ class PlagiarismGuard:
                 while rc < n and rr < r_len and masked_cand[rc] == ref_norm[rr] and masked_cand[rc] != "\x01":
                     rc += 1
                     rr += 1
-                visited_diagonals.add(diag)
+                if rc > visited_diag_end.get(diag, -1):
+                    visited_diag_end[diag] = rc
                 span_norm = masked_cand[lc:rc]
                 span_len = rc - lc
                 if span_len < _NGRAM_SIZE or _is_idiom_only_match(span_norm):

@@ -773,7 +773,7 @@ export function ImportTxtWizardModal({ open, onClose }: Props) {
                 重新选文件
               </button>
             ) : (
-              <span className="text-[11px] text-ink-muted">仅在本机 SQLite 事务入库，零云端上传</span>
+              <span className="text-[11px] text-ink-muted">仅在本机安全事务入库，零云端上传</span>
             )}
 
             <div className="flex items-center gap-2">

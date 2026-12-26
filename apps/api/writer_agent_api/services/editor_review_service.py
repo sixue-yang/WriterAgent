@@ -339,6 +339,8 @@ class EditorReviewService:
                 sev = "warning"
             if dim == "ooc" and sev == "critical":
                 has_critical_ooc = True
+                if "ooc" in dims_out:
+                    dims_out["ooc"]["hasCriticalOoc"] = True
             try:
                 p_idx = int(raw_a.get("paragraphIndex") or 1)
             except (TypeError, ValueError):

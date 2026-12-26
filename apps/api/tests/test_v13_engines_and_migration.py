@@ -17,6 +17,7 @@ import io
 import json
 import sqlite3
 import time
+import zipfile
 from pathlib import Path
 
 import docx
@@ -65,7 +66,9 @@ from apps.api.writer_agent_api.services.source_extract_service import (
     SourceTextTooShortError,
     UploadInvalidTypeError,
     UploadTooLargeError,
+    parse_source_bytes,
 )
+from apps.api.writer_agent_api.services.txt_import_service import ImportEncodingUnsupportedError
 from apps.api.writer_agent_api.services.stats_service import StatsService
 from apps.api.writer_agent_api.services.style_service import StyleService
 from apps.api.writer_agent_api.services.summary_service import ChapterSummarizer
@@ -569,3 +572,210 @@ def test_demo_seed_and_local_stats_privacy(tmp_path: Path):
     stats.clear_local_stats()
     assert stats.get_local_stats(days=7).today_words == 0
     assert ws.get_project(user_proj.id).name == "真实新书"
+
+
+def test_rev_r1_blocker_plagiarism_same_diagonal_after_single_char_substitution():
+    """REV-R1 #1 [BLOCKER]: 9-char prefix + 1-char equal-length sub + 29-char copy on same diagonal must hit high."""
+    pg = PlagiarismGuard()
+    prefix_9 = "夜雨砸在锈蚀的铁门"
+    tail_29 = "提着生锈煤油灯穿过潮湿窄巷直奔码头废弃仓库底层的暗格铜锁处"
+    assert len(prefix_9) == 9 and len(tail_29) == 29
+    ref_text = f"{prefix_9}他{tail_29}"
+    cand_text = f"{prefix_9}她{tail_29}"
+    report = pg.check(
+        cand_text,
+        [{"sourceType": "style", "sourceName": "标杆原文", "text": ref_text}],
+    )
+    assert report["level"] == "high"
+    assert report["maxConsecutiveChars"] >= 29
+    assert any(tail_29 in m["matchedText"] for m in report["matches"])
+
+
+def test_rev_r1_major_docx_zip_bomb_and_corrupt_guard():
+    """REV-R1 #2 [MAJOR]: corrupt .docx -> 400 IMPORT_ENCODING_UNSUPPORTED; >50MB or >500 entries -> 413 UPLOAD_TOO_LARGE."""
+    # Corrupt / non-ZIP bytes
+    with pytest.raises(ImportEncodingUnsupportedError) as bad_exc:
+        parse_source_bytes("broken.docx", b"not-a-valid-zip-archive-bytes")
+    assert bad_exc.value.status_code == 400
+    assert bad_exc.value.code == "IMPORT_ENCODING_UNSUPPORTED"
+
+    # Over 50 MB uncompressed payload (highly compressible zeros -> tiny ZIP, huge file_size)
+    bomb_buf = io.BytesIO()
+    with zipfile.ZipFile(bomb_buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("word/document.xml", b"0" * (51 * 1024 * 1024))
+    assert len(bomb_buf.getvalue()) < 1024 * 1024
+    with pytest.raises(UploadTooLargeError) as size_exc:
+        parse_source_bytes("bomb.docx", bomb_buf.getvalue())
+    assert size_exc.value.status_code == 413
+    assert size_exc.value.code == "UPLOAD_TOO_LARGE"
+
+    # Over 500 archive entries
+    many_buf = io.BytesIO()
+    with zipfile.ZipFile(many_buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        for idx in range(505):
+            zf.writestr(f"part_{idx}.xml", b"<p/>")
+    with pytest.raises(UploadTooLargeError) as count_exc:
+        parse_source_bytes("many_entries.docx", many_buf.getvalue())
+    assert count_exc.value.status_code == 413
+    assert count_exc.value.code == "UPLOAD_TOO_LARGE"
+
+
+def test_rev_r1_major_avoid_ai_words_list_normalization_and_fallback_commit_zero_llm(tmp_path: Path):
+    """REV-R1 #3 [MAJOR]: list avoidAiWords normalizes cleanly & fallback preview commit makes 0 extra LLM calls."""
+    sample_text = (
+        "夜雨敲打锈蚀铁门，潮湿的铁锈味沿着墙缝漫进走廊，林栖停在台阶前按住发颤的指节，听着远处码头传来低沉的汽笛余声。\n\n"
+        "「账本早就不在阁楼里了。」顾沉倚着阴影低笑，声音像钝锯刮过生锈的铁皮，手里的铜钥匙在指尖慢悠悠转了半圈。\n\n"
+        "林栖反手扣住腰间短刀，盯着窗台上倒扣的铜印反问：「那你为何亲自守在暗道口？三年前沉船的名单，你比谁都清楚。」\n\n"
+        "屋内的冷光猛地一暗，早已停走的挂钟指针竟倒退了两格，阁楼上同时响起推窗声，一道暗红水痕顺着地板砖缝悄然渗出。"
+    )
+    # Part A: LLM returns list-typed avoidAiWords -> clean '、'-joined string in preview & materials.db
+    llm_list = _RecordingLLM(
+        replies=[
+            json.dumps(
+                [
+                    {
+                        "tempId": "ext-1",
+                        "category": "环境渲染",
+                        "text": "夜雨敲打锈蚀铁门，铁锈味漫进走廊。",
+                        "usage": "用具体气味和声音侧面烘托压迫感",
+                        "avoidAiWords": ["眼神微冷", "空气凝固"],
+                        "painPoints": ["场景空"],
+                        "qualityScore": 86,
+                        "copyRisk": "low",
+                    }
+                ],
+                ensure_ascii=False,
+            ),
+            json.dumps({"toneSummary": "冷峻短句", "rhythmRules": ["短句收尾"]}, ensure_ascii=False),
+        ]
+    )
+    ws, ms, ss, ff, pg, wf, diff, stats = _make_stack(tmp_path / "list_case", llm_list)
+    ext = SourceExtractService(ss, ms, workspace=ws, llm=llm_list, feature_flags=ff, stats_service=stats)
+    prev = ext.preview(text_content=sample_text, mode="llm", extract_style=True, extract_materials=True)
+    ext1 = next(it for it in prev.material_items if it.temp_id == "ext-1")
+    assert ext1.avoid_ai_words == "眼神微冷、空气凝固"
+    assert "[" not in ext1.avoid_ai_words and "'" not in ext1.avoid_ai_words
+
+    comm = ext.commit(
+        SourceExtractCommitRequest(
+            previewId=prev.preview_id,
+            extractStyle=False,
+            extractMaterials=True,
+            items=[
+                SourceExtractCommitItem(
+                    tempId=ext1.temp_id,
+                    selected=True,
+                    category=ext1.category,
+                    text=ext1.text,
+                    usage=ext1.usage,
+                    painPoints=ext1.pain_points,
+                    avoidAiWords=["眼神微冷", "空气凝固"],  # type: ignore[arg-type]
+                )
+            ],
+        )
+    )
+    assert comm.material_library is not None
+    stored_avoid = ms.conn.execute(
+        "SELECT avoid_ai_words FROM materials WHERE library_id = ?",
+        (comm.material_library.id,),
+    ).fetchone()[0]
+    assert stored_avoid == "眼神微冷、空气凝固"
+
+    # Also verify direct MaterialLibraryService.create_extracted_library with list avoidAiWords
+    direct_lib = ms.create_extracted_library(
+        name="直写归一化验证",
+        items=[
+            {
+                "category": "神态心理",
+                "text": "他指节抵着桌沿慢慢收紧，呼吸却放得很轻。",
+                "usage": "动作替代情绪词",
+                "avoidAiWords": ["眼神微冷", "空气凝固"],
+            }
+        ],
+    )
+    direct_avoid = ms.conn.execute(
+        "SELECT avoid_ai_words FROM materials WHERE library_id = ?",
+        (direct_lib.id,),
+    ).fetchone()[0]
+    assert direct_avoid == "眼神微冷、空气凝固"
+
+    # Part B: LLM preview failure fallback -> commit() must NOT call LLM again (0 extra calls)
+    class _CountingFailingLLM(_FailingLLM):
+        def __init__(self) -> None:
+            self.calls: list[list[dict]] = []
+
+        def chat(self, messages, *, temperature: float = 0.7, max_tokens: int | None = None) -> LLMResponse:
+            self.calls.append(list(messages))
+            return super().chat(messages, temperature=temperature, max_tokens=max_tokens)
+
+    llm_fail = _CountingFailingLLM()
+    ws2, ms2, ss2, ff2, pg2, wf2, diff2, stats2 = _make_stack(tmp_path / "fallback_case", llm_fail)
+    ext2 = SourceExtractService(ss2, ms2, workspace=ws2, llm=llm_fail, feature_flags=ff2, stats_service=stats2)
+    prev_fb = ext2.preview(text_content=sample_text, mode="llm", extract_style=True, extract_materials=True)
+    assert prev_fb.llm_fallback_suggested is True
+    calls_before_commit = len(llm_fail.calls)
+    comm_fb = ext2.commit(
+        SourceExtractCommitRequest(
+            previewId=prev_fb.preview_id,
+            extractStyle=True,
+            extractMaterials=True,
+            items=[
+                SourceExtractCommitItem(
+                    tempId=it.temp_id,
+                    selected=it.selected,
+                    category=it.category,
+                    text=it.text,
+                    usage=it.usage,
+                )
+                for it in prev_fb.material_items[:2]
+            ],
+        )
+    )
+    assert comm_fb.ok is True and comm_fb.style_profile is not None
+    assert len(llm_fail.calls) == calls_before_commit
+
+
+def test_rev_r1_minor_editor_review_syncs_has_critical_ooc_flag_from_annotations(tmp_path: Path):
+    """REV-R1 #6 [MINOR]: critical OOC annotation must sync dimensions.ooc.hasCriticalOoc = True even if LLM omits it."""
+    review_json = json.dumps(
+        {
+            "overallScore": 88,
+            "summary": "发现致命 OOC 批注。",
+            "dimensions": {
+                "ooc": {"score": 78, "comment": "语气偏离", "hasCriticalOoc": False},
+                "pacing_payoff": {"score": 85, "comment": "节奏尚可"},
+                "density_bloat": {"score": 84, "comment": "密度正常"},
+                "ending_hook": {"score": 82, "comment": "钩子尚可"},
+            },
+            "annotations": [
+                {
+                    "id": "ann-ooc-crit",
+                    "dimension": "ooc",
+                    "severity": "critical",
+                    "paragraphIndex": 1,
+                    "issueTitle": "违反主角核心底线",
+                    "diagnosis": "主角直接背叛了自己立下的誓言",
+                    "actionableAdvice": "改为克制试探而非直接妥协",
+                }
+            ],
+        },
+        ensure_ascii=False,
+    )
+    llm = _RecordingLLM(replies=[review_json])
+    ws, ms, ss, ff, pg, wf, diff, stats = _make_stack(tmp_path, llm)
+    er = EditorReviewService(ws, llm, workflow_service=wf, diff_service=diff, style_service=ss, feature_flags=ff, stats_service=stats)
+    proj = ws.create_project("OOC同步标记测试").project
+    ch = ws.create_chapter(
+        proj.id,
+        "第 1 章 试探",
+        content="雨夜的灯塔里非常安静，旧电台发出沙沙响声，他握紧手里的缺齿铜钥匙等待午夜到来。" * 9,
+        record_stats=False,
+    )
+    res = er.run_review(proj.id, ch.id, chapter_tag="regular")
+    assert res.review is not None
+    assert res.review.overall_score <= 65
+    assert res.review.dimensions["ooc"].has_critical_ooc is True
+    # Also verify persisted GET response reflects hasCriticalOoc == True
+    latest = er.get_latest_review(proj.id, ch.id)
+    assert latest.review is not None
+    assert latest.review.dimensions["ooc"].has_critical_ooc is True

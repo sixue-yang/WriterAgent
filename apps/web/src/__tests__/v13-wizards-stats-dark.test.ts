@@ -429,5 +429,20 @@ describe('WT-4 v1.3: M3-2 创作参数、M3-4 去黑话/示例书/窄屏抽屉�
     assert.deepEqual(extractMod.normalizeAvoidAiWords(''), []);
     assert.equal(extractMod.serializeAvoidAiWords(['眼神坚定', '嘴角勾起']), '眼神坚定、嘴角勾起');
     assert.equal(extractMod.serializeAvoidAiWords(' 眼神坚定 '), '眼神坚定');
+
+    // REV-R1 #4 [MINOR]: ImportTxtWizardModal 零 SQLite 工程黑话（C-77）
+    const importTxtSrc = fs.readFileSync(
+      path.join(SRC_ROOT, 'components', 'home', 'ImportTxtWizardModal.tsx'),
+      'utf8'
+    );
+    assert.equal(/\bSQLite\b/i.test(importTxtSrc), false);
+    assert.ok(importTxtSrc.includes('仅在本机安全事务入库，零云端上传'));
+
+    // REV-R1 #5 [MINOR]: SettingsClient 3.2s 高亮清除定时器拆至独立 [highlightedSection] effect
+    const settingsSrc = fs.readFileSync(
+      path.join(SRC_ROOT, 'components', 'workspace', 'SettingsClient.tsx'),
+      'utf8'
+    );
+    assert.ok(settingsSrc.includes('}, [highlightedSection]);'));
   });
 });

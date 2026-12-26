@@ -18,6 +18,7 @@ import re
 import threading
 import time
 import uuid
+import zipfile
 from collections import Counter
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -35,6 +36,7 @@ from ..schemas import (
 from .material_library_service import (
     STANDARD_MATERIAL_CATEGORIES,
     MaterialLibraryService,
+    normalize_avoid_ai_words,
     validate_material_category,
 )
 from .style_service import (
@@ -51,6 +53,8 @@ from .txt_import_service import ImportEncodingUnsupportedError, decode_txt_bytes
 logger = logging.getLogger(__name__)
 
 MAX_UPLOAD_BYTES = 10 * 1024 * 1024
+MAX_DOCX_ENTRIES = 500
+MAX_DOCX_UNCOMPRESSED_BYTES = 50 * 1024 * 1024
 MIN_SOURCE_CHARS = 150
 MAX_COMMIT_ITEMS = 80
 MAX_LLM_CANDIDATES = 40
@@ -158,6 +162,20 @@ def parse_source_bytes(filename: str, raw_bytes: bytes) -> tuple[str, str]:
 
     if ext in (".txt", ".md"):
         return decode_txt_bytes(raw_bytes)
+
+    # .docx ZIP bomb & structure guard before passing to python-docx
+    try:
+        with zipfile.ZipFile(io.BytesIO(raw_bytes)) as zf:
+            infos = zf.infolist()
+            if len(infos) > MAX_DOCX_ENTRIES:
+                raise UploadTooLargeError("Word 文档内部结构过于复杂（超出 500 条目安全上限），请另存为纯文本后上传。")
+            total_uncompressed = sum(max(0, int(info.file_size)) for info in infos)
+            if total_uncompressed > MAX_DOCX_UNCOMPRESSED_BYTES:
+                raise UploadTooLargeError("Word 文档解压后体积超过 50 MB 安全上限，请拆分后上传。")
+    except UploadTooLargeError:
+        raise
+    except (zipfile.BadZipFile, zipfile.LargeZipFile, ValueError, OSError) as exc:
+        raise ImportEncodingUnsupportedError("无法解析该 Word 文档（.docx），请确认为标准未加密文档后重试。") from exc
 
     # .docx pure paragraph text extraction (ignores macros/embedded binaries)
     try:
@@ -268,6 +286,7 @@ class _ExtractPreviewSession:
     raw_text: str
     style_preview: dict[str, Any] | None
     items: list[SourceExtractItemPreview] = field(default_factory=list)
+    llm_fallback_suggested: bool = False
 
 
 class SourceExtractService:
@@ -375,7 +394,8 @@ class SourceExtractService:
                     usage = str(row.get("usage") or "").strip()
                     if usage:
                         target.usage = usage[:120]
-                    avoid_ai = str(row.get("avoidAiWords") or row.get("avoid_ai_words") or "").strip()
+                    raw_avoid = row.get("avoidAiWords") if row.get("avoidAiWords") is not None else row.get("avoid_ai_words")
+                    avoid_ai = normalize_avoid_ai_words(raw_avoid)
                     if avoid_ai:
                         target.avoid_ai_words = avoid_ai[:80]
                     pts = row.get("painPoints") or row.get("pain_points")
@@ -451,6 +471,8 @@ class SourceExtractService:
                 llm=self._llm,
                 use_llm=(clean_mode == "llm" and not llm_fallback_suggested),
             )
+            if clean_mode == "llm" and str(const.get("sourceMode") or "") == "deterministic":
+                llm_fallback_suggested = True
             style_preview = {
                 "name": src_name,
                 "sourceWork": (source_work or "").strip() or src_name,
@@ -474,6 +496,7 @@ class SourceExtractService:
                 raw_text=raw_text,
                 style_preview=style_preview,
                 items=items,
+                llm_fallback_suggested=llm_fallback_suggested,
             )
 
         if self._stats is not None:
@@ -537,7 +560,7 @@ class SourceExtractService:
                         "text": it.text.strip(),
                         "usage": it.usage.strip(),
                         "painPoints": list(it.pain_points or []),
-                        "avoidAiWords": it.avoid_ai_words.strip(),
+                        "avoidAiWords": normalize_avoid_ai_words(it.avoid_ai_words),
                         "qualityScore": orig.quality_score if orig else 60,
                         "copyRisk": orig.copy_risk if orig else "medium",
                     }
@@ -552,7 +575,7 @@ class SourceExtractService:
                 source_work=session.source_work,
                 project_id=request.project_id,
                 bind_to_project=bool(request.project_id and request.auto_bind_to_project),
-                use_llm=(session.mode == "llm"),
+                use_llm=(session.mode == "llm" and not session.llm_fallback_suggested),
             )
 
         material_library = None

@@ -128,6 +128,15 @@ CATEGORY_HINTS: dict[str, str] = {
 TOKEN_PATTERN = re.compile(r"[\u4e00-\u9fffA-Za-z0-9]+")
 
 
+def normalize_avoid_ai_words(value: Any) -> str:
+    """Normalize LLM/JSON avoidAiWords (str or list/tuple) into clean '、'-joined text."""
+    if value is None:
+        return ""
+    if isinstance(value, (list, tuple)):
+        return "、".join(s for item in value if (s := str(item or "").strip()))
+    return str(value).strip()
+
+
 def _normalize_text(text: str) -> str:
     return re.sub(r"\s+", "", text or "")
 
@@ -341,7 +350,7 @@ class MaterialLibraryService(ThreadLocalSQLiteMixin):
                                 category,
                                 str(item.get("subcategory") or ""),
                                 str(item.get("usage") or ""),
-                                str(item.get("avoidAIWords") or ""),
+                                normalize_avoid_ai_words(item.get("avoidAIWords") or item.get("avoidAiWords") or item.get("avoid_ai_words")),
                                 json.dumps(examples, ensure_ascii=False),
                                 normalized,
                                 _quality_score(item, duplicate_count),
@@ -762,7 +771,9 @@ class MaterialLibraryService(ThreadLocalSQLiteMixin):
                     if not normalized:
                         continue
                     usage = str(item.get("usage") or "").strip()
-                    avoid_ai = str(item.get("avoidAiWords") or item.get("avoid_ai_words") or "").strip()
+                    avoid_ai = normalize_avoid_ai_words(
+                        item.get("avoidAiWords") if item.get("avoidAiWords") is not None else item.get("avoid_ai_words")
+                    )
                     pain_points = item.get("painPoints") or item.get("pain_points") or []
                     if not isinstance(pain_points, list):
                         pain_points = []
