@@ -21,6 +21,7 @@ import {
 import { useWorkspaceStore } from '@/stores/workspace-store';
 import { useToast } from '@/components/ui/toast';
 import { useConfirmDanger } from '@/components/ui/confirm-dialog';
+import { formatChapterDisplayTitle } from '@/components/chapter-tree/ChapterTreeByVolume';
 import {
   RevisionDiffPanel,
   RevisionProvenanceCard,
@@ -237,7 +238,7 @@ export function RevisionsClient() {
               <option value="">全部章节</option>
               {chapters.map((chapter) => (
                 <option key={chapter.id} value={chapter.id}>
-                  第 {chapter.chapterOrder} 章 · {chapter.title}
+                  第 {chapter.chapterOrder} 章 · {formatChapterDisplayTitle(chapter.title)}
                 </option>
               ))}
             </select>
@@ -342,7 +343,7 @@ export function RevisionsClient() {
                       </span>
                       <span className="text-[13px] font-semibold text-ink">
                         {chapter
-                          ? `第 ${chapter.chapterOrder} 章 · ${chapter.title}`
+                          ? `第 ${chapter.chapterOrder} 章 · ${formatChapterDisplayTitle(chapter.title)}`
                           : '未关联章节'}
                       </span>
                       {targetLocked && (

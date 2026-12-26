@@ -1411,6 +1411,7 @@ class WorkspaceService:
                 messages=messages,
                 hasMoreMessages=has_more_messages,
                 messagesBeforeCursor=messages_before_cursor,
+                conversations=self.list_conversations(project_id),
                 agentRuns=self.list_agent_runs(project_id),
                 revisions=recent_revisions,
             )

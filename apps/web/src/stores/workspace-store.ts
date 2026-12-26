@@ -91,6 +91,8 @@ type WorkspaceStore = {
 
   /** v1.2 多会话管理契约（RFC §5.3，供 WT-4 ContextChatPanel 消费） */
   conversations: ConversationSummary[];
+  conversationsProjectId?: string | null;
+  targetProjectId?: string | null;
   refreshConversations: (projectId: string) => Promise<void>;
   switchConversation: (projectId: string, conversationId: string) => Promise<void>;
 
@@ -244,6 +246,8 @@ export const useWorkspaceStore = create<WorkspaceStore>((set, get) => {
       chapterLoadingId: null,
       chapterLoadError: null,
       conversations: [],
+      conversationsProjectId: null,
+      targetProjectId: projectId || null,
       context: {
         ...state.context,
         projectId,
@@ -478,13 +482,18 @@ export const useWorkspaceStore = create<WorkspaceStore>((set, get) => {
     },
 
     conversations: [],
+    conversationsProjectId: null,
+    targetProjectId: null,
     refreshConversations: async (projectId) => {
       if (!projectId) return;
       const seq = ++conversationsSeq;
       try {
         const list = await listConversations(projectId);
-        if (seq !== conversationsSeq || get().context.projectId !== projectId) return;
-        set({ conversations: list });
+        const st = get();
+        const liveTarget =
+          st.targetProjectId || st.workspace?.project.id || st.context.projectId;
+        if (seq !== conversationsSeq || (liveTarget && liveTarget !== projectId)) return;
+        set({ conversations: list, conversationsProjectId: projectId });
       } catch {
         // 保持旧列表，由调用方按需展示错误
       }
@@ -656,12 +665,17 @@ export const useWorkspaceStore = create<WorkspaceStore>((set, get) => {
 
     hydrateWorkspace: async (projectId = get().context.projectId) => {
       const seq = ++hydrateSeq;
-      set({ isWorkspaceLoading: true, workspaceError: undefined });
+      set({
+        isWorkspaceLoading: true,
+        workspaceError: undefined,
+        targetProjectId: projectId || null
+      });
       if (!projectId) {
         try {
           const projects = await getProjects();
           if (seq !== hydrateSeq) return;
           if (projects.length > 0) {
+            set({ targetProjectId: projects[0].id });
             const workspace = await getWorkspace(projects[0].id);
             if (seq !== hydrateSeq) return;
             get().applyWorkspace(workspace);
@@ -694,6 +708,7 @@ export const useWorkspaceStore = create<WorkspaceStore>((set, get) => {
           const fallbackProjectId =
             projects.find((project) => project.id !== projectId)?.id ?? projects[0]?.id;
           if (fallbackProjectId) {
+            set({ targetProjectId: fallbackProjectId });
             const workspace = await getWorkspace(fallbackProjectId);
             if (seq !== hydrateSeq) return;
             get().applyWorkspace(workspace);
@@ -756,6 +771,11 @@ export const useWorkspaceStore = create<WorkspaceStore>((set, get) => {
               ...(preferredChapterId ? { chapterId: preferredChapterId } : {})
             };
         const syncedActiveChapter = resolveActiveChapter(workspace, mergedContext.chapterId, baseCache);
+        const nextConversations = Array.isArray(workspace.conversations)
+          ? workspace.conversations
+          : sameProject || s.conversationsProjectId === workspace.project.id
+            ? s.conversations
+            : [];
         return {
           workspace: {
             ...workspace,
@@ -763,10 +783,12 @@ export const useWorkspaceStore = create<WorkspaceStore>((set, get) => {
             context: mergedContext
           },
           context: mergedContext,
+          targetProjectId: workspace.project.id,
           chapterContentCache: baseCache,
           chapterLoadError: sameProject ? s.chapterLoadError : null,
           chapterLoadingId: sameProject ? s.chapterLoadingId : null,
-          conversations: sameProject ? s.conversations : [],
+          conversations: nextConversations,
+          conversationsProjectId: workspace.project.id,
           materialLibraries: workspace.materialLibraries.map((library) =>
             toMaterialSummary(library, workspace.project.id)
           ),

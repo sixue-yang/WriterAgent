@@ -30,6 +30,20 @@ const statusDotClass: Record<ChapterSummary['status'], string> = {
   locked: 'bg-locked'
 };
 
+const DUPLICATE_CHAPTER_PREFIX_RE =
+  /^第\s*[0-9一二三四五六七八九十百千两]+\s*章[\s：:·\-—]*/;
+
+/**
+ * 5B-P2-7：展示层剥离重复「第 N 章」前缀（仅用于旁侧已有章节序号徽标的目录/列表展示，严禁改写数据库原标题）。
+ * 若剥离后为空（如纯「第一章」），安全回退原标题。
+ */
+export function formatChapterDisplayTitle(title: string): string {
+  const raw = (title || '').trim();
+  if (!raw) return '';
+  const stripped = raw.replace(DUPLICATE_CHAPTER_PREFIX_RE, '').trim();
+  return stripped || raw;
+}
+
 /** AC-16：新建章节默认归入当前激活章节所属分卷（未分卷或无激活章则返回 null）。 */
 export function resolveDefaultVolumeIdForNewChapter(
   chapters: ReadonlyArray<Pick<ChapterSummary, 'id' | 'volumeId'>>,
@@ -219,7 +233,7 @@ export function ChapterTreeByVolume({
         <div className="min-w-0 flex-1">
           <div className="text-[11px] text-ink-muted">第 {chapter.chapterOrder} 章</div>
           <div className={['truncate text-[12.5px]', active ? 'font-medium text-ink' : 'text-ink-secondary'].join(' ')}>
-            {chapter.title}
+            {formatChapterDisplayTitle(chapter.title)}
           </div>
         </div>
         <span className="shrink-0 text-[11px] text-ink-muted">

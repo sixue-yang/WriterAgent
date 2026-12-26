@@ -1395,9 +1395,7 @@ export function ContextChatPanel({ projectId }: { projectId: string }) {
   );
 
   const activeConversationTitle = useMemo(() => {
-    const wsConvs = (
-      projectWorkspace as unknown as { conversations?: ConversationSummary[] } | undefined
-    )?.conversations;
+    const wsConvs = projectWorkspace?.conversations;
     return resolveActiveConversationTitle({
       activeConversationId,
       conversations,

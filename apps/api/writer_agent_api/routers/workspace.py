@@ -325,10 +325,16 @@ def generate_chapter_stream(
     require_llm_configured(llm_client())
     goal = payload.user_goal or ""
     after_id = payload.after_chapter_id
+    target_id = payload.target_chapter_id
 
     def event_gen():
         try:
-            for delta in creation.generate_chapter_stream(project_id, after_id, goal):
+            for delta in creation.generate_chapter_stream(
+                project_id,
+                after_id,
+                goal,
+                target_chapter_id=target_id,
+            ):
                 yield f"data: {json.dumps({'delta': delta}, ensure_ascii=False)}\n\n"
             yield f"data: {json.dumps({'done': True})}\n\n"
         except LlmError as e:

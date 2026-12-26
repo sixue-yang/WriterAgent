@@ -669,6 +669,76 @@ describe('WT-3 v1.3: Diff 防洗稿护栏、主编审稿三段门槛与 G-02 字
       'utf8'
     );
     assert.ok(diffSrc.includes('guard.disabled || guard.guardDisabled'));
+    // QA-R1 P2-4 & P2-5: keyRules 可选链防护 + 溯源卡展开限高内滚
+    assert.ok(diffSrc.includes('(styleProfile.keyRules?.length ?? 0) > 0'));
+    assert.ok(diffSrc.includes('max-h-[32vh]') && diffSrc.includes('overflow-y-auto'));
+  });
+
+  it('QA-R1 P1-1: 多会话冷启动竞态不丢弃、首帧直写 workspace.conversations 与同项目保活', async () => {
+    const storeMod = (await import(
+      pathToFileURL(path.join(SRC_ROOT, 'stores', 'workspace-store.ts')).href
+    )) as typeof import('@/stores/workspace-store');
+
+    const origFetch = globalThis.fetch;
+    const convList = [
+      { id: 'conv-1', projectId: 'proj-cold', title: '主线推演', messageCount: 6, createdAt: '2026-12-26T00:00:00Z', updatedAt: '2026-12-26T01:00:00Z' },
+      { id: 'conv-2', projectId: 'proj-cold', title: '人设打磨', messageCount: 2, createdAt: '2026-12-26T02:00:00Z', updatedAt: '2026-12-26T02:30:00Z' }
+    ];
+    try {
+      globalThis.fetch = (async () =>
+        new Response(JSON.stringify(convList), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' }
+        })) as typeof fetch;
+
+      // 场景 1：冷启动时 refreshConversations 早于 applyWorkspace 返回（context.projectId 仍为空）绝不丢弃
+      storeMod.useWorkspaceStore.setState({
+        workspace: undefined,
+        context: { projectId: '', activePanel: 'dashboard', selectedParagraphIds: [], activeMaterialLibraryIds: [] },
+        conversations: [],
+        conversationsProjectId: null,
+        targetProjectId: 'proj-cold'
+      });
+      await storeMod.useWorkspaceStore.getState().refreshConversations('proj-cold');
+      assert.equal(storeMod.useWorkspaceStore.getState().conversations.length, 2);
+
+      // 场景 2：随后 applyWorkspace（即使未携带 conversations 字段）同项目绝不置空已拉取会话
+      const baseWs = {
+        projects: [],
+        project: { id: 'proj-cold', name: '冷启动测试书', genre: '悬疑', state: '连载中', storyCore: '', chapterCount: 0, wordCount: 0, updatedLabel: '刚刚', updatedAt: '2026-12-26T00:00:00Z' },
+        chapters: [],
+        activeChapter: null,
+        storyAssets: [],
+        materialLibraries: [],
+        availableMaterialLibraries: [],
+        context: { projectId: 'proj-cold', activePanel: 'dashboard' as const, selectedParagraphIds: [], activeMaterialLibraryIds: [] },
+        messages: [],
+        agentRuns: [],
+        revisions: []
+      };
+      storeMod.useWorkspaceStore.getState().applyWorkspace(baseWs);
+      assert.equal(storeMod.useWorkspaceStore.getState().conversations.length, 2);
+
+      // 场景 3：带 workspace.conversations 时首帧直接写入
+      storeMod.useWorkspaceStore.getState().applyWorkspace({
+        ...baseWs,
+        project: { ...baseWs.project, id: 'proj-next' },
+        context: { ...baseWs.context, projectId: 'proj-next' },
+        conversations: [{ ...convList[0], id: 'conv-next', projectId: 'proj-next', title: '新书首帧会话' }]
+      });
+      assert.equal(storeMod.useWorkspaceStore.getState().conversations.length, 1);
+      assert.equal(storeMod.useWorkspaceStore.getState().conversations[0].title, '新书首帧会话');
+
+      // 场景 4：跨项目切换且新工作区无 conversations 字段时清空旧项目会话
+      storeMod.useWorkspaceStore.getState().applyWorkspace({
+        ...baseWs,
+        project: { ...baseWs.project, id: 'proj-other' },
+        context: { ...baseWs.context, projectId: 'proj-other' }
+      });
+      assert.equal(storeMod.useWorkspaceStore.getState().conversations.length, 0);
+    } finally {
+      globalThis.fetch = origFetch;
+    }
   });
 
   it('ChapterEditorClient G-02 目标字数进度微条（>130% 超长警示）与 3 档润色力度选项', () => {

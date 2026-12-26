@@ -651,7 +651,7 @@ export function RevisionProvenanceCard({
       {expanded && (
         <div
           className={[
-            'space-y-2 border-t border-border bg-card/70 px-3.5 py-2.5 text-xs leading-5',
+            'max-h-[32vh] space-y-2 overflow-y-auto border-t border-border bg-card/70 px-3.5 py-2.5 text-xs leading-5',
             compact ? 'text-[11.5px]' : ''
           ].join(' ')}
         >
@@ -660,9 +660,9 @@ export function RevisionProvenanceCard({
             {styleProfile ? (
               <>
                 <span className="font-medium text-accent">{styleProfile.name}</span>
-                {styleProfile.keyRules.length > 0 && (
+                {(styleProfile.keyRules?.length ?? 0) > 0 && (
                   <span className="text-ink-muted">
-                    （{styleProfile.keyRules.slice(0, 3).join(' · ')}）
+                    （{(styleProfile.keyRules ?? []).slice(0, 3).join(' · ')}）
                   </span>
                 )}
               </>

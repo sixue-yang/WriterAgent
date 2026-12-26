@@ -79,6 +79,42 @@ def diagnose_messages(paragraph: str, user_goal: str) -> list[ChatMessage]:
     ]
 
 
+DIAGNOSE_BATCH_SYSTEM = """你是中文网文正文诊断专家，擅长识别"AI 味"和写作短板。
+
+对输入的多段正文逐段做结构化诊断，仅输出一个 JSON 数组，每个元素对应一个输入段落，字段如下：
+- paragraphId: 严格原样保留输入段落的 paragraphId（如 "p1"）
+- scene: 场景类型，从 [对话, 战斗, 揭秘, 日常, 心理, 其他] 选一个
+- function: 叙事功能，从 [推进, 反转, 解释, 铺垫, 抒情, 其他] 选一个
+- emotion: 本段主导情绪（短语，如"震惊与压抑"）
+- pacing: 节奏，从 [快, 中, 慢] 选一个
+- problems: 问题标签数组，从下列中按需选取（可多个，不要编造列表外的值）：
+  ["AI味重", "情绪直白", "动作单薄", "场景空", "节奏平", "转折生硬", "对话干", "爽点不足"]
+- materialQuery: 给素材检索用的中文关键词串（30 字内）
+- rewriteGoal: 一句话修订目标（针对本段最关键的问题）
+
+数组长度必须与输入段落数一致，严禁遗漏段落。只输出纯 JSON 数组，不要任何解释或 Markdown 围栏。"""
+
+
+def diagnose_batch_messages(
+    paragraphs: list[tuple[str, str]], user_goal: str
+) -> list[ChatMessage]:
+    payload = [
+        {"paragraphId": pid, "text": para}
+        for pid, para in paragraphs
+    ]
+    return [
+        {"role": "system", "content": DIAGNOSE_BATCH_SYSTEM},
+        {
+            "role": "user",
+            "content": (
+                f"用户本次目标：{user_goal or '降低 AI 味，增强吸引力'}\n"
+                f"待诊断段落 JSON（共 {len(payload)} 段）：\n"
+                f"{json.dumps(payload, ensure_ascii=False)}"
+            ),
+        },
+    ]
+
+
 # ─── 修订 prompt ─────────────────────────────────────────
 
 REVISE_SYSTEM = """你是中文网文修订专家。根据诊断结论与可用素材，重写给定正文段落。
@@ -397,6 +433,8 @@ SUMMARIZE_CHAPTER_SYSTEM = """你是网文章节摘要专家。为给定章节�
   "characterStateChanges": [
     {
       "name": "角色名",
+      "currentLocation": "本章结束时角色所在具体地点（有移动或明确落脚点时必填）",
+      "currentStatus": "本章后角色最新状态/伤势/情绪或处境变化（有变化时必填）",
       "currentGoal": "本章后新目标",
       "resource": "本章后资源变化",
       "relationshipChange": "本章后关系变化",
@@ -407,7 +445,7 @@ SUMMARIZE_CHAPTER_SYSTEM = """你是网文章节摘要专家。为给定章节�
 }
 要求：keyEvents 3-5 条因果关键节点；charactersPresent 只列真实出场的；
 foreshadowingProgress 只列本章新埋或回收的；
-characterStateChanges 只列出本章状态发生实质改变的角色（目标/关系/秘密/资源有变化的）。只输出 JSON。"""
+characterStateChanges 只列出本章状态发生实质改变的角色（地点/状态/伤势/目标/关系/秘密/资源有变化的，务必明确填写 currentLocation 与 currentStatus）。只输出纯 JSON 对象，禁止 Markdown 代码围栏与解释文字。"""
 
 
 def summarize_chapter_messages(chapter_title: str, chapter_text: str, recent_summaries_text: str) -> list[ChatMessage]:

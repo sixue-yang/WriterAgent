@@ -767,3 +767,129 @@ def test_v13_integration_contract_regression_avoid_ai_words_and_g04_pydantic():
         assert (req.chapter_tag or req.chapter_pacing_role or req.pacing_role) == "transition"
         base_req = WritingParamsUpdateRequest.model_validate({key: "volume_finale"})
         assert (base_req.chapter_tag or base_req.chapter_pacing_role or base_req.pacing_role) == "volume_finale"
+
+
+def test_qa_r1_p1_workspace_lightweight_conversations_and_100ch_budget(monkeypatch: pytest.MonkeyPatch):
+    """QA-R1 [BUG-V13-5A-01 | P1]: GET /api/workspace includes lightweight conversations (no bodies) & 100ch < 120KB."""
+    monkeypatch.setenv("WRITER_AGENT_LLM_MODE", "stub")
+    client = TestClient(app)
+    pid = client.post("/api/projects", json={"name": "百章会话首屏测试", "genre": "都市悬疑"}).json()["project"]["id"]
+    ws = deps.workspace_service()
+    c1 = ws.create_conversation(pid, title="主线构思会话")
+    c2 = ws.create_conversation(pid, title="人设推演会话")
+    ws.add_message(pid, c1.id, "user", "这是一段较长的会话正文，严禁出现在 conversations 元数据里。" * 5)
+    for i in range(1, 101):
+        ws.create_chapter(
+            pid,
+            f"第 {i} 章 雾港夜行",
+            chapter_order=i,
+            content=("海雾漫过石阶与锈蚀铁门，林栖按紧腰间短刀。" * 80),
+            record_stats=False,
+        )
+
+    r_ws = client.get("/api/workspace", params={"project_id": pid, "include_chapter_content": "false"})
+    assert r_ws.status_code == 200
+    assert len(r_ws.content) < 120 * 1024
+    data = r_ws.json()
+    convs = data.get("conversations")
+    assert isinstance(convs, list) and len(convs) >= 2
+    titles = {c["title"] for c in convs}
+    assert {"主线构思会话", "人设推演会话"} <= titles
+    for c in convs:
+        assert "messages" not in c and "content" not in c
+
+
+def test_qa_r1_p1_p2_style_anchor_stream_target_outline_and_knowledge_query(monkeypatch: pytest.MonkeyPatch):
+    """QA-R1 [5B-01 P1 + 5B-P2-1/2/3]: REST style_anchor DI, stream target_chapter_id, outline infoRelease/chapterId, v1.2 knowledge-query."""
+    from writer_agent_api.llm import BaseLLMClient, LLMResponse
+    from writer_agent_api.schemas import GenerateOutlineRequest
+    from writer_agent_api.services.creation_service import CreationService
+    from writer_agent_api.knowledge.store import RealKnowledgeStore
+
+    monkeypatch.setenv("WRITER_AGENT_LLM_MODE", "stub")
+    client = TestClient(app)
+    pid = client.post("/api/projects", json={"name": "创作链联调书", "genre": "都市悬疑"}).json()["project"]["id"]
+
+    # P1-2: Bind style profile and verify POST /api/projects/{pid}/context-preview includes style_anchor
+    style_prof = deps.style_service().extract_profile(
+        name="冷峻悬疑风",
+        sample_text=SAMPLE_PROSE,
+        source_work="雾港样本",
+        project_id=pid,
+        bind_to_project=True,
+        use_llm=False,
+    )
+    assert style_prof["id"]
+    r_prev = client.post(f"/api/projects/{pid}/context-preview", json={"userGoal": "夜雨暗道对峙"})
+    assert r_prev.status_code == 200
+    sections = r_prev.json()["sections"]
+    style_sec = next((s for s in sections if s["key"] == "style_anchor"), None)
+    assert style_sec is not None and "冷峻悬疑风" in style_sec["text"]
+
+    # P2-1 & P2-2: generate-outline normalizes string infoRelease & sets chapterId; stream uses target_chapter_id
+    class _FakeCreationLLM(BaseLLMClient):
+        is_real = True
+        is_stub = False
+
+        def __init__(self) -> None:
+            self.last_stream_messages: list[dict] = []
+            self.last_query_messages: list[dict] = []
+
+        def chat(self, messages, *, temperature: float = 0.7, max_tokens: int | None = None) -> LLMResponse:
+            if "缺齿铜印" in messages[-1]["content"]:
+                self.last_query_messages = list(messages)
+                return LLMResponse(text="铜印属于雾港商会暗印，由林栖保管。")
+            return LLMResponse(
+                text=json.dumps(
+                    [
+                        {
+                            "chapter": 1,
+                            "title": "第 1 章 暗道铜印",
+                            "chapterFunction": "建立开篇危机",
+                            "infoRelease": "揭露铜印暗记；交代沉船名单失踪",
+                            "participants": "林栖；顾沉",
+                        }
+                    ],
+                    ensure_ascii=False,
+                )
+            )
+
+        def stream(self, messages, *, temperature: float = 0.7, max_tokens: int | None = None):
+            self.last_stream_messages = list(messages)
+            yield "夜雨落满铁门。"
+
+    fake_llm = _FakeCreationLLM()
+    ws = deps.workspace_service()
+    ks = RealKnowledgeStore(ws, llm=fake_llm)
+    creator = CreationService(ws, ks, fake_llm, style_service=deps.style_service())
+
+    out_res = creator.generate_outline(GenerateOutlineRequest(projectId=pid, targetCount=1))
+    assert out_res.source == "llm" and len(out_res.outline) == 1
+    item0 = out_res.outline[0]
+    assert item0.chapter_id is not None
+    assert item0.key_events == ["揭露铜印暗记", "交代沉船名单失踪"]
+
+    # Set chapter-specific writing_params override on created chapter & stream with target_chapter_id
+    ws.update_chapter_writing_params(pid, item0.chapter_id, {"povCharacterName": "顾沉", "targetWordsPerChapter": 4200})
+    chunks = list(creator.generate_chapter_stream(pid, None, "推进对峙", target_chapter_id=item0.chapter_id))
+    assert "".join(chunks) == "夜雨落满铁门。"
+    stream_prompt = "\n".join(m["content"] for m in fake_llm.last_stream_messages)
+    assert "建立开篇危机" in stream_prompt
+    assert "顾沉" in stream_prompt
+    assert "冷峻悬疑风" in stream_prompt
+
+    # P2-3: RealKnowledgeStore.query reads v1.2 structured tables (characters, relationships, lore, foreshadows)
+    ws.upsert_character(pid, "c-lin", {"name": "林栖", "storyRole": "protagonist", "bottomLine": "绝不出卖同伴"})
+    ws.upsert_character(pid, "c-gu", {"name": "顾沉", "storyRole": "antagonist"})
+    ws.upsert_relationship(pid, "rel-1", {"characterIdA": "c-lin", "characterIdB": "c-gu", "relType": "enemy", "relLabel": "旧敌", "description": "三年前码头决裂"})
+    ws.upsert_lore_entry(pid, "lore-1", {"category": "item", "name": "缺齿铜印", "summary": "雾港商会暗印信物", "isCoreRule": True})
+    ws.upsert_foreshadow(pid, "fs-1", {"code": "F009", "title": "沉船暗账", "status": "planted", "surfaceTrace": "泛黄收据", "truePointer": "指向会长"})
+    ws.save_chapter_summary(item0.chapter_id, pid, "林栖在暗道发现缺齿铜印与旧账线索。", ["发现铜印"], ["林栖"], [], 320)
+    ans = asyncio.run(ks.query(pid, "缺齿铜印和沉船暗账是什么？"))
+    assert "铜印" in ans.text
+    query_prompt = "\n".join(m["content"] for m in fake_llm.last_query_messages)
+    assert "缺齿铜印" in query_prompt
+    assert "沉船暗账" in query_prompt
+    assert "三年前码头决裂" in query_prompt
+    assert "绝不出卖同伴" in query_prompt
+    assert "林栖在暗道发现缺齿铜印与旧账线索" in query_prompt

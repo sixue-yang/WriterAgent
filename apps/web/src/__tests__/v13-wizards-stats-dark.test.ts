@@ -362,7 +362,7 @@ describe('WT-4 v1.3: M3-2 创作参数、M3-4 去黑话/示例书/窄屏抽屉�
     assert.ok(chatSrc.includes('bg-bubble-user'));
   });
 
-  it('WritingStatsPanel（C-80~82）、FeatureFlagsPanel（6 项开关 C-83~85）与 v1.2 P2（ExportModal / ForeshadowBoard）', () => {
+  it('WritingStatsPanel（C-80~82）、FeatureFlagsPanel（6 项开关 C-83~85）与 v1.2 P2（ExportModal / ForeshadowBoard）', async () => {
     assert.ok(statsMod.STATS_PRIVACY_BANNER_COPY.includes('零云端上传'));
     assert.ok(statsMod.STATS_TODAY_TOOLTIP_COPY.includes('导入旧稿与体验示例书不计入'));
     assert.equal(statsMod.STATS_CLEAR_CONFIRM_TITLE, '清空全部本地创作统计？');
@@ -444,5 +444,17 @@ describe('WT-4 v1.3: M3-2 创作参数、M3-4 去黑话/示例书/窄屏抽屉�
       'utf8'
     );
     assert.ok(settingsSrc.includes('}, [highlightedSection]);'));
+
+    // QA-R1 [5B-P2-7]: formatChapterDisplayTitle 展示层去重「第 N 章」前缀与空回退
+    const treeMod = (await import(
+      pathToFileURL(path.join(SRC_ROOT, 'components', 'chapter-tree', 'ChapterTreeByVolume.tsx')).href
+    )) as typeof import('@/components/chapter-tree/ChapterTreeByVolume');
+    assert.equal(treeMod.formatChapterDisplayTitle('第一章 雾夜归来'), '雾夜归来');
+    assert.equal(treeMod.formatChapterDisplayTitle('第 12 章：断钥'), '断钥');
+    assert.equal(treeMod.formatChapterDisplayTitle('第二十三章·暗道'), '暗道');
+    assert.equal(treeMod.formatChapterDisplayTitle('第3章-决战'), '决战');
+    assert.equal(treeMod.formatChapterDisplayTitle('第一章'), '第一章');
+    assert.equal(treeMod.formatChapterDisplayTitle('第 5 章 '), '第 5 章');
+    assert.equal(treeMod.formatChapterDisplayTitle('序章 沉船'), '序章 沉船');
   });
 });

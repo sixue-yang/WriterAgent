@@ -144,8 +144,13 @@ def workflow_service() -> WorkflowService:
 
 @lru_cache(maxsize=1)
 def creation_service() -> CreationService:
-    """创作链服务单例。"""
-    return CreationService(workspace_service(), knowledge_store(), llm_client())
+    """创作链服务单例（注入 style_service，与 MCP get_writing_brief 统一 style_anchor 真相源）。"""
+    return CreationService(
+        workspace_service(),
+        knowledge_store(),
+        llm_client(),
+        style_service=style_service(),
+    )
 
 
 @lru_cache(maxsize=1)

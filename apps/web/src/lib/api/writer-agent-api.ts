@@ -587,6 +587,7 @@ export type ChapterSummary = {
 
 export type OutlineItem = {
   chapter: number | null;
+  chapterId?: string | null;
   title: string;
   summary: string;
   keyEvents: string[];

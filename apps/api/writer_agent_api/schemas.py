@@ -347,6 +347,7 @@ class WorkspaceResponse(BaseModel):
     messages: list[ConversationMessageResponse] = Field(default_factory=list)
     has_more_messages: bool = Field(default=False, alias="hasMoreMessages")
     messages_before_cursor: str | None = Field(default=None, alias="messagesBeforeCursor")
+    conversations: list[ConversationSummaryResponse] = Field(default_factory=list)
     agent_runs: list[AgentRunResponse] = Field(default_factory=list, alias="agentRuns")
     revisions: list[RevisionRecordResponse] = Field(default_factory=list)
 
@@ -546,6 +547,7 @@ class GenerateOutlineRequest(BaseModel):
 
 class OutlineItem(BaseModel):
     chapter: int | None = None
+    chapter_id: str | None = Field(default=None, alias="chapterId")
     title: str = ""
     summary: str = ""
     key_events: list[str] = Field(default_factory=list, alias="keyEvents")
@@ -1112,6 +1114,9 @@ class ConversationSummaryResponse(BaseModel):
     updated_at: str = Field(default="", alias="updatedAt")
 
     model_config = {"populate_by_name": True}
+
+
+WorkspaceResponse.model_rebuild()
 
 
 class ConversationCreateRequest(BaseModel):

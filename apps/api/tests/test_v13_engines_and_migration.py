@@ -779,3 +779,107 @@ def test_rev_r1_minor_editor_review_syncs_has_critical_ooc_flag_from_annotations
     latest = er.get_latest_review(proj.id, ch.id)
     assert latest.review is not None
     assert latest.review.dimensions["ooc"].has_critical_ooc is True
+
+
+def test_qa_r1_p1_batched_diagnosis_and_malformed_fallback():
+    """QA-R1 [BUG-V13-5B-02 | P1]: 20-paragraph diagnosis batches to <=2 LLM calls & malformed JSON falls back safely."""
+    from apps.api.writer_agent_api.schemas import DiagnoseRequest
+
+    paragraphs = [f"第{i}段，林栖站在潮湿的雾港铁门前，心中非常压抑，气氛显得很诡异。" for i in range(1, 21)]
+    source_text = "\n\n".join(paragraphs)
+
+    class _BatchDiagLLM(BaseLLMClient):
+        is_real = True
+        is_stub = False
+
+        def __init__(self, malformed: bool = False) -> None:
+            self.calls: list[list[dict]] = []
+            self.malformed = malformed
+
+        def chat(self, messages, *, temperature: float = 0.7, max_tokens: int | None = None) -> LLMResponse:
+            self.calls.append(list(messages))
+            if self.malformed:
+                return LLMResponse(text="not valid json {{{ broken response")
+            user_msg = messages[-1]["content"]
+            start = user_msg.find("[")
+            items = json.loads(user_msg[start:])
+            out = [
+                {
+                    "paragraphId": it["paragraphId"],
+                    "scene": "揭秘",
+                    "function": "推进",
+                    "emotion": "紧绷",
+                    "pacing": "中",
+                    "problems": ["AI味重", "情绪直白"],
+                    "materialQuery": f"雨夜 压抑 {it['paragraphId']}",
+                    "rewriteGoal": f"改写 {it['paragraphId']}",
+                }
+                for it in items
+            ]
+            return LLMResponse(text=json.dumps(out, ensure_ascii=False))
+
+    llm_ok = _BatchDiagLLM(malformed=False)
+    diag_svc = DiagnosisService(llm_ok)
+    res = diag_svc.diagnose(
+        DiagnoseRequest(projectId="p1", chapterId="c1", sourceText=source_text, userGoal="去AI味")
+    )
+    assert len(llm_ok.calls) <= 2
+    assert len(res.paragraphs) == 20
+    assert [p.paragraph_id for p in res.paragraphs] == [f"p{i}" for i in range(1, 21)]
+    assert res.paragraphs[0].rewrite_goal == "改写 p1"
+    assert res.paragraphs[19].rewrite_goal == "改写 p20"
+
+    # Malformed batch JSON must NOT raise and must return valid rule-diagnosed items for all 20 paragraphs
+    llm_bad = _BatchDiagLLM(malformed=True)
+    diag_bad = DiagnosisService(llm_bad)
+    res_bad = diag_bad.diagnose(
+        DiagnoseRequest(projectId="p1", chapterId="c1", sourceText=source_text, userGoal="去AI味")
+    )
+    assert len(llm_bad.calls) <= 2
+    assert len(res_bad.paragraphs) == 20
+    assert all(p.problems and p.need_categories for p in res_bad.paragraphs)
+
+
+def test_qa_r1_p2_summary_json_retry_and_location_status_prompt(tmp_path: Path):
+    """QA-R1 [5B-P2-4 & 5B-P2-5]: 1-time strict JSON retry recovers bad round 1; prompt asks for currentLocation/currentStatus."""
+    from apps.api.writer_agent_api.knowledge.store import apply_character_state_changes
+    from apps.api.writer_agent_api.llm.prompts import SUMMARIZE_CHAPTER_SYSTEM
+
+    assert "currentLocation" in SUMMARIZE_CHAPTER_SYSTEM
+    assert "currentStatus" in SUMMARIZE_CHAPTER_SYSTEM
+
+    good_json = json.dumps(
+        {
+            "summary": "林栖潜入废旧灯塔拿到账本，左臂被暗箭擦伤。",
+            "keyEvents": ["潜入灯塔", "夺回账本"],
+            "charactersPresent": ["林栖"],
+            "foreshadowingProgress": [],
+            "characterStateChanges": [
+                {
+                    "name": "林栖",
+                    "currentLocation": "雾港废旧灯塔顶层",
+                    "currentStatus": "左臂轻伤，高度戒备",
+                    "currentGoal": "核对账本名单",
+                }
+            ],
+        },
+        ensure_ascii=False,
+    )
+    llm_retry = _RecordingLLM(replies=["```json\n{broken json without closing", good_json])
+    ws, ms, ss, ff, pg, wf, diff, stats = _make_stack(tmp_path, llm_retry)
+    proj = ws.create_project("摘要重试测试").project
+    ws.upsert_character(proj.id, "char-lin", {"name": "林栖", "storyRole": "protagonist"})
+    ch = ws.create_chapter(proj.id, "第 1 章 潜入", content="林栖攀上废旧灯塔顶层，左臂被擦伤。", record_stats=False)
+
+    summarizer = ChapterSummarizer(ws, llm_retry)
+    result = summarizer.summarize_via_llm_only(proj.id, ch.title, ch.content)
+    assert result is not None
+    assert len(llm_retry.calls) == 2
+    assert "废旧灯塔" in result["summary"]
+
+    count = apply_character_state_changes(ws, proj.id, ch.id, result["characterStateChanges"])
+    assert count == 1
+    states = ws.get_effective_character_states_before(proj.id, target_chapter_order=None)
+    lin_state = next(s for s in states if s["characterId"] == "char-lin")
+    assert lin_state["currentLocation"] == "雾港废旧灯塔顶层"
+    assert lin_state["currentStatus"] == "左臂轻伤，高度戒备"

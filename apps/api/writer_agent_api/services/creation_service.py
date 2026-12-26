@@ -11,10 +11,11 @@
 from __future__ import annotations
 
 import asyncio
-import logging
-from collections.abc import Coroutine
 import json
-from collections.abc import Iterator
+import logging
+import re
+from collections.abc import Coroutine, Iterator
+from typing import Any
 
 from ..knowledge import ChapterIntent, KnowledgeStore, WritingContext
 from ..llm import BaseLLMClient, LlmError, require_llm_configured
@@ -104,17 +105,32 @@ class CreationService:
         workspace,
         knowledge: KnowledgeStore,
         llm: BaseLLMClient | None = None,
+        *,
+        style_service: Any = None,
     ) -> None:
         self.workspace = workspace
         self.knowledge = knowledge
         self._llm = llm
+        self.style_service = style_service
+
+    @staticmethod
+    def _normalize_str_list(value: Any) -> list[str]:
+        if value is None:
+            return []
+        if isinstance(value, str):
+            parts = [s.strip() for s in re.split(r"[;\n；]+", value) if s.strip()]
+            return parts
+        if isinstance(value, (list, tuple)):
+            return [s for item in value if (s := str(item or "").strip())]
+        s = str(value).strip()
+        return [s] if s else []
 
     def _assemble_ctx(
         self, project_id: str, after_chapter_id: str | None, goal: str
     ) -> WritingContext:
         """组装创作上下文：优先走 P0.5 build_context_blocks，失败降级到旧 assemble_context。"""
         try:
-            # P0.5: 新上下文装配（读 characters 表 + character_states + 阶段执行规约）
+            # P0.5: 新上下文装配（读 characters 表 + character_states + 阶段执行规约 + style_anchor）
             from ..knowledge.context_blocks import build_context_blocks
             phase = ""
             try:
@@ -127,6 +143,7 @@ class CreationService:
                 current_phase=phase,
                 token_budget=6000,
                 scene_query=goal,
+                style_service=self.style_service,
             )
             return WritingContext(
                 sections={b.id: b.text for b in assembly.blocks},
@@ -288,10 +305,13 @@ class CreationService:
         project_id: str,
         after_chapter_id: str | None,
         user_goal: str,
+        *,
+        target_chapter_id: str | None = None,
     ) -> Iterator[str]:
         """流式生成下一章正文，逐块 yield 文本 delta。不落库（由前端拿到全文后落库）。"""
         require_llm_configured(self._llm)
-        context_text = self._assemble(project_id, after_chapter_id, user_goal)
+        context_chapter_id = target_chapter_id or after_chapter_id
+        context_text = self._assemble(project_id, context_chapter_id, user_goal)
         if self._llm is None or not getattr(self._llm, "is_real", False):
             yield "（尚未配置模型 API Key，请先在「模型与 API」完成配置后重试。）"
             return
@@ -444,30 +464,32 @@ class CreationService:
                 # 1) 创建 chapter 空壳（draft），拿 chapter_id 作章纲 FK
                 ch = self.workspace.create_chapter(project_id, title, chapter_order=chapter_num)
                 # 2) upsert 章纲 13 字段（participants 必填非空，spike 用 name 占位，P0.6 解析为 characterId）
-                participants = it.get("participants") or []
-                if not isinstance(participants, list):
-                    participants = []
+                participants = self._normalize_str_list(it.get("participants"))
+                info_release = self._normalize_str_list(it.get("infoRelease"))
+                scene_sequence = self._normalize_str_list(it.get("sceneSequence"))
+                foreshadow_actions = self._normalize_str_list(it.get("foreshadowActions"))
                 self.workspace.upsert_chapter_outline(project_id, ch.id, {
                     "chapterFunction": it.get("chapterFunction") or "",
                     "protagonistGoal": it.get("protagonistGoal") or "",
                     "externalObstacle": it.get("externalObstacle") or "",
                     "internalObstacle": it.get("internalObstacle") or "",
-                    "sceneSequence": it.get("sceneSequence") or [],
-                    "infoRelease": it.get("infoRelease") or [],
+                    "sceneSequence": scene_sequence,
+                    "infoRelease": info_release,
                     "payoffBeat": it.get("payoffBeat") or "",
-                    "foreshadowActions": it.get("foreshadowActions") or [],
+                    "foreshadowActions": foreshadow_actions,
                     "chapterEndHook": it.get("chapterEndHook") or "",
                     "stateChange": it.get("stateChange") or "",
                     "participants": participants,
                     "status": "draft",
                 })
-                # OutlineItem 给前端列表展示（扁平兼容旧契约）
+                # OutlineItem 给前端列表展示（扁平兼容旧契约，并回传真实 chapterId）
                 items.append(
                     OutlineItem(
                         chapter=chapter_num,
+                        chapterId=ch.id,
                         title=title,
                         summary=str(it.get("summary") or it.get("chapterFunction") or ""),
-                        key_events=[str(e) for e in (it.get("infoRelease") or [])],
+                        key_events=info_release,
                     )
                 )
 

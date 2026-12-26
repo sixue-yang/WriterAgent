@@ -488,17 +488,120 @@ class RealKnowledgeStore:
             )
             return ExtractResult(updated=False, notes=f"提取失败：{e}")
 
+    def _build_structured_query_context(self, project_id: str, question: str, base_text: str) -> str:
+        """5B-P2-3: 聚合 v1.2 结构化表（角色/状态/关系/词条/伏笔/时间线/全量摘要/便签），供 knowledge-query 检索。"""
+        parts: list[str] = [base_text] if (base_text or "").strip() else []
+        q_lower = (question or "").lower()
+
+        try:
+            chars = self._ws.list_characters(project_id) or []
+            states = self._ws.get_effective_character_states_before(project_id, target_chapter_order=None) or []
+            st_by_cid = {str(s.get("characterId") or ""): s for s in states}
+            if chars:
+                c_lines: list[str] = []
+                for c in chars[:30]:
+                    cid = str(c.get("id") or "")
+                    st = st_by_cid.get(cid) or {}
+                    aliases = "、".join(str(a) for a in (c.get("aliases") or []) if str(a).strip())
+                    alias_str = f"（别名：{aliases}）" if aliases else ""
+                    state_bits = [
+                        f"地点={st.get('currentLocation')}" if st.get("currentLocation") else "",
+                        f"状态={st.get('currentStatus')}" if st.get("currentStatus") else "",
+                        f"目标={st.get('currentGoal')}" if st.get("currentGoal") else "",
+                        f"秘密={st.get('currentSecret')}" if st.get("currentSecret") else "",
+                        "已退场/死亡" if st.get("isDeceased") else "",
+                    ]
+                    state_txt = "；".join(b for b in state_bits if b)
+                    desc = c.get("primaryFunction") or c.get("externalGoal") or c.get("bottomLine") or ""
+                    c_lines.append(
+                        f"- {c.get('name', '?')}{alias_str} [{c.get('storyRole', '')}]：{desc}"
+                        + (f"｜当前：{state_txt}" if state_txt else "")
+                    )
+                parts.append("【角色档案与最新状态】\n" + "\n".join(c_lines))
+        except Exception:
+            logger.debug("query: failed reading characters/states", exc_info=True)
+
+        try:
+            rels = self._ws.list_relationships(project_id) or []
+            if rels:
+                chars_map = {str(c.get("id") or ""): str(c.get("name") or "") for c in (self._ws.list_characters(project_id) or [])}
+                r_lines = [
+                    f"- {chars_map.get(str(r.get('characterIdA') or r.get('sourceCharacterId') or ''), r.get('characterIdA') or r.get('sourceCharacterId'))} → "
+                    f"{chars_map.get(str(r.get('characterIdB') or r.get('targetCharacterId') or ''), r.get('characterIdB') or r.get('targetCharacterId'))}"
+                    f"（{r.get('relLabel') or r.get('relType') or r.get('relationType', '')}）：{r.get('description', '')}"
+                    for r in rels[:30]
+                ]
+                parts.append("【人物关系】\n" + "\n".join(r_lines))
+        except Exception:
+            logger.debug("query: failed reading relationships", exc_info=True)
+
+        try:
+            lores = self._ws.list_lore_entries(project_id, limit=80) or []
+            if lores:
+                def _lore_score(e: dict) -> tuple[int, int]:
+                    name = str(e.get("name") or "").lower()
+                    aliases = [str(a).lower() for a in (e.get("aliases") or [])]
+                    hit = int(bool(q_lower and ((name and name in q_lower) or any(a and a in q_lower for a in aliases))))
+                    return (hit, int(bool(e.get("isCoreRule"))))
+                ordered_lores = sorted(lores, key=_lore_score, reverse=True)[:30]
+                l_lines = [
+                    f"- [{e.get('category', 'other')}] {e.get('name', '')}"
+                    + (f"（{'、'.join(e.get('aliases') or [])}）" if e.get("aliases") else "")
+                    + f"：{e.get('summary') or ''} {str(e.get('detail') or '')[:180]}".rstrip()
+                    for e in ordered_lores
+                ]
+                parts.append("【世界观词条百科】\n" + "\n".join(l_lines))
+        except Exception:
+            logger.debug("query: failed reading lore_entries", exc_info=True)
+
+        try:
+            fshows = self._ws.list_foreshadows(project_id) or []
+            if fshows:
+                f_lines = [
+                    f"- [{f.get('status', 'planted')}] {f.get('code', '')} {f.get('title', '')}："
+                    f"表象={f.get('surfaceTrace', '')}；真相={f.get('truePointer', '')}"
+                    for f in fshows[:30]
+                ]
+                parts.append("【伏笔台账】\n" + "\n".join(f_lines))
+        except Exception:
+            logger.debug("query: failed reading foreshadows", exc_info=True)
+
+        try:
+            events = self._ws.list_timeline_events(project_id) or []
+            if events:
+                t_lines: list[str] = []
+                for e in events[-20:]:
+                    when = e.get("storyTime") or f"第{e.get('chapterOrder', '?')}章"
+                    t_lines.append(f"- [{when}] {e.get('title', '')}：{e.get('description', '')}")
+                parts.append("【时间线节点】\n" + "\n".join(t_lines))
+        except Exception:
+            logger.debug("query: failed reading timeline_events", exc_info=True)
+
+        try:
+            sums = self._ws.list_chapter_summaries(project_id) or []
+            if sums:
+                s_lines = [
+                    f"- 第{s.get('chapter_order', '?')}章：{s.get('summary', '')}"
+                    for s in sums[-15:]
+                ]
+                parts.append("【全书章节摘要索引】\n" + "\n".join(s_lines))
+        except Exception:
+            logger.debug("query: failed reading chapter_summaries", exc_info=True)
+
+        return "\n\n".join(p for p in parts if p)
+
     async def query(self, project_id: str, question: str) -> Answer:
-        """自然语言查询：装配项目知识 + LLM 回答。"""
+        """自然语言查询：装配项目基础与 v1.2 全量结构化知识 + LLM 回答。"""
         require_llm_configured(self._llm)
         if not self._llm or not getattr(self._llm, "is_real", False):
             return Answer(text="（知识查询需要 LLM，当前不可用）")
         try:
             ctx = await self.assemble_context(project_id, None)
+            full_context = self._build_structured_query_context(project_id, question, ctx.text)
             from ..llm.prompts import knowledge_query_messages
 
             resp = self._llm.chat(
-                knowledge_query_messages(ctx.text, question),
+                knowledge_query_messages(full_context, question),
                 temperature=0.3,
             )
             return Answer(text=(resp.text or "").strip() or "（无回答）")

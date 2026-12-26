@@ -39,6 +39,7 @@ import { TimelinePanel } from '@/components/asset-hierarchy/TimelinePanel';
 import { VolumeOutlineEditor } from '@/components/asset-hierarchy/VolumeOutlineEditor';
 import {
   ChapterTreeByVolume,
+  formatChapterDisplayTitle,
   resolveDefaultVolumeIdForNewChapter
 } from '@/components/chapter-tree/ChapterTreeByVolume';
 import { CharacterStatePanel } from '@/components/chapter-tree/CharacterStatePanel';
@@ -1678,7 +1679,7 @@ function ChapterStatusStrip({
                 className="group flex items-center gap-2 rounded-lg border border-border bg-card px-2.5 py-1.5"
               >
                 <span className="flex-1 truncate text-[12px] text-ink" title={ch.title}>
-                  第 {ch.chapterOrder} 章 · {ch.title}
+                  第 {ch.chapterOrder} 章 · {formatChapterDisplayTitle(ch.title)}
                 </span>
                 <div className="relative">
                   <button

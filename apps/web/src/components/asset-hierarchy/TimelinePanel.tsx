@@ -27,6 +27,7 @@ import { useWorkspaceStore } from '@/stores/workspace-store';
 import { useToast } from '@/components/ui/toast';
 import { useConfirm, useConfirmDanger } from '@/components/ui/confirm-dialog';
 import { Field, inputCls } from './CharacterEditDrawer';
+import { formatChapterDisplayTitle } from '@/components/chapter-tree/ChapterTreeByVolume';
 import { parseCommaList } from './LoreEntriesPanel';
 import type { CharacterCard, ChapterSummary, TimelineEvent } from '@/types/workspace';
 
@@ -572,7 +573,7 @@ export function TimelinePanel({ projectId, selectedId, onSelect }: Props) {
                     <option value="">背景史（不绑定具体章节）</option>
                     {chapters.map((ch) => (
                       <option key={ch.id} value={ch.id}>
-                        第 {ch.chapterOrder} 章 · {ch.title}
+                        第 {ch.chapterOrder} 章 · {formatChapterDisplayTitle(ch.title)}
                       </option>
                     ))}
                   </select>

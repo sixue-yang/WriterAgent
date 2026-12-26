@@ -170,6 +170,7 @@ export interface WorkspaceSnapshot {
   messages: ChatMessage[];
   hasMoreMessages?: boolean;
   messagesBeforeCursor?: string | null;
+  conversations?: ConversationSummary[];
   agentRuns: AgentRunSummary[];
   revisions: RevisionRecordSummary[];
 }
@@ -544,7 +545,7 @@ export interface PlagiarismGuardReport {
 export interface RevisionProvenanceStyle {
   id: string;
   name: string;
-  keyRules: string[];
+  keyRules?: string[];
 }
 
 /** 溯源卡命中文笔素材条目摘要。 */

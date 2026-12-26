@@ -30,6 +30,7 @@ import { useWorkspaceStore } from '@/stores/workspace-store';
 import { useToast } from '@/components/ui/toast';
 import { useConfirm, useConfirmDanger } from '@/components/ui/confirm-dialog';
 import { Field, inputCls } from './CharacterEditDrawer';
+import { formatChapterDisplayTitle } from '@/components/chapter-tree/ChapterTreeByVolume';
 import type {
   ChapterSummary,
   Foreshadow,
@@ -1063,7 +1064,7 @@ export function ForeshadowBoard({ projectId, selectedId, onSelect }: Props) {
                     <option value="">暂未指定</option>
                     {chapters.map((ch) => (
                       <option key={ch.id} value={ch.id}>
-                        第{ch.chapterOrder}章 {ch.title}
+                        第{ch.chapterOrder}章 {formatChapterDisplayTitle(ch.title)}
                       </option>
                     ))}
                   </select>
@@ -1077,7 +1078,7 @@ export function ForeshadowBoard({ projectId, selectedId, onSelect }: Props) {
                     <option value="">暂未指定</option>
                     {chapters.map((ch) => (
                       <option key={ch.id} value={ch.id}>
-                        第{ch.chapterOrder}章 {ch.title}
+                        第{ch.chapterOrder}章 {formatChapterDisplayTitle(ch.title)}
                       </option>
                     ))}
                   </select>
@@ -1091,7 +1092,7 @@ export function ForeshadowBoard({ projectId, selectedId, onSelect }: Props) {
                     <option value="">尚未回收</option>
                     {chapters.map((ch) => (
                       <option key={ch.id} value={ch.id}>
-                        第{ch.chapterOrder}章 {ch.title}
+                        第{ch.chapterOrder}章 {formatChapterDisplayTitle(ch.title)}
                       </option>
                     ))}
                   </select>
