@@ -18,6 +18,7 @@ import {
   ShieldCheck,
   Sparkles,
   Trash2,
+  Upload,
   X
 } from 'lucide-react';
 import {
@@ -37,9 +38,10 @@ import { useToast } from '@/components/ui/toast';
 import { useConfirmDanger } from '@/components/ui/confirm-dialog';
 import { ModelApiSettingsModal } from '@/components/settings/ModelApiSettingsPanel';
 import { ExportModal } from '@/components/export/ExportModal';
+import { ImportTxtWizardModal } from '@/components/home/ImportTxtWizardModal';
 
 export const BOOKSHELF_PRIVACY_FOOTER_COPY =
-  '数据保存在本机，支持随时导出 TXT / Markdown 或接入外部 MCP 客户端';
+  '数据保存在本机，支持随时导出 TXT / Markdown / Word 及设定集备份，或接入外部 MCP 客户端';
 
 const GENRE_PRESETS = ['都市悬疑', '玄幻修仙', '科幻末世', '历史权谋', '现实情感', '轻小说'];
 
@@ -52,6 +54,7 @@ export function BookshelfHome() {
 
   const [apiModalOpen, setApiModalOpen] = useState(false);
   const [exportTarget, setExportTarget] = useState<ProjectSummary | null>(null);
+  const [importTxtOpen, setImportTxtOpen] = useState(false);
 
   const [projects, setProjects] = useState<ProjectSummary[]>([]);
   const [loadingProjects, setLoadingProjects] = useState(true);
@@ -353,14 +356,26 @@ export function BookshelfHome() {
                   {projects.length} 部作品 · 选择一部继续共创
                 </p>
               </div>
-              <button
-                type="button"
-                onClick={handleToggleCreate}
-                className="inline-flex items-center gap-1.5 rounded-xl bg-ink px-3.5 py-2 text-xs font-medium text-white transition hover:bg-[#292524]"
-              >
-                {createOpen ? <X size={13} /> : <Plus size={13} />}
-                {createOpen ? '收起新建' : '开一本新书'}
-              </button>
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => setImportTxtOpen(true)}
+                  disabled={backendError}
+                  title={backendError ? '本地后端服务未连接，请先启动后端服务' : '上传已有 .txt 旧稿并自动分卷分章开书'}
+                  className="inline-flex items-center gap-1.5 whitespace-nowrap rounded-xl border border-border-strong bg-card px-3.5 py-2 text-xs font-medium text-ink-secondary transition hover:bg-sunken hover:text-ink disabled:cursor-not-allowed disabled:opacity-45"
+                >
+                  <Upload size={13} className="text-accent" />
+                  导入旧稿开书
+                </button>
+                <button
+                  type="button"
+                  onClick={handleToggleCreate}
+                  className="inline-flex items-center gap-1.5 whitespace-nowrap rounded-xl bg-ink px-3.5 py-2 text-xs font-medium text-white transition hover:bg-[#292524]"
+                >
+                  {createOpen ? <X size={13} /> : <Plus size={13} />}
+                  {createOpen ? '收起新建' : '开一本新书'}
+                </button>
+              </div>
             </div>
 
             <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
@@ -391,7 +406,7 @@ export function BookshelfHome() {
                             setExportTarget(p);
                           }}
                           aria-label="导出整书"
-                          title="导出整书（TXT / MD）"
+                          title="导出整书或设定集（TXT / MD / Word）"
                           className="shrink-0 rounded-lg p-1.5 text-ink-muted transition hover:bg-accent-soft hover:text-accent"
                         >
                           <Download size={13} />
@@ -564,32 +579,48 @@ export function BookshelfHome() {
                 </div>
               )}
 
-              <div className="flex items-center justify-end gap-2.5 pt-2">
-                {projects.length > 0 && (
+              <div className="flex flex-wrap items-center justify-between gap-2.5 pt-2">
+                {projects.length === 0 ? (
                   <button
                     type="button"
-                    onClick={() => setCreateOpen(false)}
-                    className="rounded-xl border border-border bg-card px-4 py-2.5 text-xs font-medium text-ink-secondary transition hover:bg-sunken hover:text-ink"
+                    onClick={() => setImportTxtOpen(true)}
+                    disabled={backendError}
+                    title={backendError ? '本地后端服务未连接，请先启动后端服务' : '上传已有 .txt 存稿自动分章开书'}
+                    className="inline-flex items-center gap-1.5 text-xs font-medium text-accent transition hover:underline disabled:cursor-not-allowed disabled:opacity-45"
                   >
-                    取消
+                    <Upload size={13} />
+                    或导入已有 .txt 存稿开书
                   </button>
+                ) : (
+                  <span />
                 )}
-                <button
-                  type="submit"
-                  disabled={creating || backendError}
-                  title={
-                    backendError
-                      ? '本地后端服务未连接，请先启动后端服务'
-                      : creating
-                        ? '正在创建新书…'
-                        : '创建并进入工作台'
-                  }
-                  className="inline-flex items-center gap-1.5 rounded-xl bg-ink px-5 py-2.5 text-xs font-medium text-white shadow-sm transition hover:bg-[#292524] disabled:cursor-not-allowed disabled:opacity-45"
-                >
-                  {creating ? <Loader2 size={13} className="animate-spin" /> : null}
-                  <span>创建并进入工作台</span>
-                  <ArrowRight size={13} />
-                </button>
+                <div className="flex items-center gap-2.5">
+                  {projects.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => setCreateOpen(false)}
+                      className="rounded-xl border border-border bg-card px-4 py-2.5 text-xs font-medium text-ink-secondary transition hover:bg-sunken hover:text-ink"
+                    >
+                      取消
+                    </button>
+                  )}
+                  <button
+                    type="submit"
+                    disabled={creating || backendError}
+                    title={
+                      backendError
+                        ? '本地后端服务未连接，请先启动后端服务'
+                        : creating
+                          ? '正在创建新书…'
+                          : '创建并进入工作台'
+                    }
+                    className="inline-flex items-center gap-1.5 rounded-xl bg-ink px-5 py-2.5 text-xs font-medium text-white shadow-sm transition hover:bg-[#292524] disabled:cursor-not-allowed disabled:opacity-45"
+                  >
+                    {creating ? <Loader2 size={13} className="animate-spin" /> : null}
+                    <span>创建并进入工作台</span>
+                    <ArrowRight size={13} />
+                  </button>
+                </div>
               </div>
             </form>
           </section>
@@ -642,6 +673,8 @@ export function BookshelfHome() {
         projectName={exportTarget?.name ?? ''}
         onClose={() => setExportTarget(null)}
       />
+
+      <ImportTxtWizardModal open={importTxtOpen} onClose={() => setImportTxtOpen(false)} />
     </div>
   );
 }

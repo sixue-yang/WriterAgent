@@ -28,6 +28,12 @@ import {
 import { useWorkspaceStore } from '@/stores/workspace-store';
 import { useToast } from '@/components/ui/toast';
 import { useConfirmDanger } from '@/components/ui/confirm-dialog';
+import {
+  ESCAPE_PRIORITY,
+  handleGlobalModalEscape,
+  isConfirmDialogOpen,
+  useModalEscape
+} from '@/lib/modal-escape-stack';
 
 const PROTOCOL_OPTIONS: Array<{ value: LlmProtocol; label: string }> = [
   { value: 'deepseek-official', label: 'DeepSeek 官方协议' },
@@ -528,37 +534,7 @@ export function ModelApiSettingsPanel({
   );
 }
 
-/**
- * 检测更高层级的 ConfirmDialog（z-[10000]）是否正处于打开态，
- * 以便全局业务弹窗（z-[300]）在捕获阶段对 Esc 让行而不吞掉确认弹窗的键盘关闭。
- */
-export function isConfirmDialogOpen(): boolean {
-  if (typeof document === 'undefined') return false;
-  return Boolean(
-    document.querySelector('[role="dialog"][aria-labelledby="confirm-dialog-title"]') ||
-      document.querySelector('[role="alertdialog"][aria-modal="true"]') ||
-      document.getElementById('confirm-dialog-title')
-  );
-}
-
-/**
- * 全局业务弹窗（z-[300]）捕获阶段 Escape 处理工具：
- * - ConfirmDialog（z-[10000]）打开时直接让行，返回 false；
- * - 否则拦截事件（preventDefault + stopPropagation + stopImmediatePropagation）避免穿透到底层 DrawerShell（z-[200]）。
- */
-export function handleGlobalModalEscape(
-  event: Pick<KeyboardEvent, 'key' | 'preventDefault' | 'stopPropagation' | 'stopImmediatePropagation'>,
-  onClose: () => void,
-  canClose = true
-): boolean {
-  if (event.key !== 'Escape') return false;
-  if (isConfirmDialogOpen()) return false;
-  event.preventDefault();
-  event.stopPropagation();
-  event.stopImmediatePropagation();
-  if (canClose) onClose();
-  return true;
-}
+export { isConfirmDialogOpen, handleGlobalModalEscape };
 
 export function ModelApiSettingsModal({
   open,
@@ -567,19 +543,10 @@ export function ModelApiSettingsModal({
   open: boolean;
   onClose: () => void;
 }) {
-  useEffect(() => {
-    if (!open) return;
-    function onKeyDown(event: KeyboardEvent) {
-      if (event.key !== 'Escape') return;
-      if (isConfirmDialogOpen()) return;
-      event.preventDefault();
-      event.stopPropagation();
-      event.stopImmediatePropagation();
-      onClose();
-    }
-    window.addEventListener('keydown', onKeyDown, true);
-    return () => window.removeEventListener('keydown', onKeyDown, true);
-  }, [open, onClose]);
+  useModalEscape(open, onClose, {
+    id: 'llm-settings-modal',
+    priority: ESCAPE_PRIORITY.MODAL
+  });
 
   if (!open) return null;
 

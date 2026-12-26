@@ -13,6 +13,8 @@ type Props = {
   characterId: string;
 };
 
+export const ALIASES_INPUT_PLACEHOLDER = '例如：林小栖，雾港幽灵（中英文逗号均可分隔）';
+
 const ROLE_OPTIONS: Array<{ value: CharacterCard['storyRole']; label: string }> = [
   { value: 'protagonist', label: '主角' },
   { value: 'deuteragonist', label: '重要配角' },
@@ -52,6 +54,26 @@ const DEEP_STRING_FIELD_META: ReadonlyArray<{
 ];
 
 /**
+ * AC-20：将用户自由键入的别名草稿字符串（支持中英文逗号 `，` / `,`、顿号 `、` 与空格）
+ * 规范化拆分为去重非空字符串数组；仅在失焦或保存时调用，输入过程绝不吞字。
+ */
+export function parseAliasesText(raw: string): string[] {
+  const seen = new Set<string>();
+  const result: string[] = [];
+  for (const part of (raw || '').split(/[,，、]/)) {
+    const trimmed = part.trim();
+    if (!trimmed || seen.has(trimmed)) continue;
+    seen.add(trimmed);
+    result.push(trimmed);
+  }
+  return result;
+}
+
+export function formatAliasesText(aliases?: ReadonlyArray<string>): string {
+  return (aliases ?? []).filter((s) => s.trim().length > 0).join('，');
+}
+
+/**
  * 仅在加载完成或保存成功后采集一次“已填深层字段”快照，
  * 确保用户输入过程中所有深层字段的父容器与 DOM 节点位置绝对稳定，彻底根治输入 1 字即失焦。
  */
@@ -69,12 +91,12 @@ export function computeInitialFilledKeys(character: CharacterCard): Set<string> 
   return filled;
 }
 
-/** 暖白纸感角色卡编辑器（深层字段快照分区稳定渲染，输入全程不失焦）。 */
+/** 暖白纸感角色卡编辑器（深层字段快照分区稳定渲染 + 别名独立草稿不吞逗号）。 */
 export function CharacterEditDrawer({ projectId, characterId }: Props) {
   const { show } = useToast();
   const hydrateWorkspace = useWorkspaceStore((state) => state.hydrateWorkspace);
   const [character, setCharacter] = useState<CharacterCard | null>(null);
-  const [aliasesDraft, setAliasesDraft] = useState('');
+  const [aliasesText, setAliasesText] = useState('');
   const [initialFilledKeys, setInitialFilledKeys] = useState<Set<string>>(() => new Set());
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState<string | null>(null);
@@ -90,7 +112,7 @@ export function CharacterEditDrawer({ projectId, characterId }: Props) {
     try {
       const c = await getCharacter(projectId, characterId);
       setCharacter(c);
-      setAliasesDraft((c.aliases ?? []).join(', '));
+      setAliasesText(formatAliasesText(c.aliases));
       setInitialFilledKeys(computeInitialFilledKeys(c));
     } catch (e) {
       const msg = getReadableErrorMessage(e);
@@ -112,7 +134,7 @@ export function CharacterEditDrawer({ projectId, characterId }: Props) {
       .then((c) => {
         if (!active) return;
         setCharacter(c);
-        setAliasesDraft((c.aliases ?? []).join(', '));
+        setAliasesText(formatAliasesText(c.aliases));
         setInitialFilledKeys(computeInitialFilledKeys(c));
       })
       .catch((e) => {
@@ -135,22 +157,29 @@ export function CharacterEditDrawer({ projectId, characterId }: Props) {
     setDirty(true);
   }
 
+  /** AC-20：输入过程仅更新受控字符串状态，严禁实时 split/trim 吞逗号。 */
   function handleAliasesChange(raw: string) {
-    setAliasesDraft(raw);
-    const parsed = raw
-      .split(/[,，]/)
-      .map((s) => s.trim())
-      .filter(Boolean);
-    patch('aliases', parsed);
+    setAliasesText(raw);
+    setDirty(true);
+  }
+
+  function handleAliasesBlur() {
+    const parsed = parseAliasesText(aliasesText);
+    setCharacter((prev) => (prev ? { ...prev, aliases: parsed } : prev));
   }
 
   async function handleSave() {
     if (!character || saving) return;
     setSaving(true);
     try {
-      const updated = await updateCharacter(projectId, characterId, character);
+      const parsedAliases = parseAliasesText(aliasesText);
+      const payload: CharacterCard = {
+        ...character,
+        aliases: parsedAliases
+      };
+      const updated = await updateCharacter(projectId, characterId, payload);
       setCharacter(updated);
-      setAliasesDraft((updated.aliases ?? []).join(', '));
+      setAliasesText(formatAliasesText(updated.aliases));
       setInitialFilledKeys(computeInitialFilledKeys(updated));
       setDirty(false);
       await hydrateWorkspace(projectId);
@@ -203,9 +232,10 @@ export function CharacterEditDrawer({ projectId, characterId }: Props) {
   const collapsibleDeepFields = DEEP_STRING_FIELD_META.filter((f) => !initialFilledKeys.has(f.key));
 
   // 统计当前实际已填数量用于展示进度，不触发容器迁移
+  const liveAliasesCount = parseAliasesText(aliasesText).length;
   const liveFilledCount =
     DEEP_STRING_FIELD_META.filter((f) => Boolean((character[f.key] ?? '').trim())).length +
-    ((character.aliases ?? []).length > 0 ? 1 : 0);
+    (liveAliasesCount > 0 ? 1 : 0);
   const totalDeepCount = DEEP_STRING_FIELD_META.length + 1;
 
   const hasCurrentRoleOption = ROLE_OPTIONS.some((opt) => opt.value === character.storyRole);
@@ -219,7 +249,7 @@ export function CharacterEditDrawer({ projectId, characterId }: Props) {
         </div>
         <button
           type="button"
-          onClick={handleSave}
+          onClick={() => void handleSave()}
           disabled={!dirty || saving}
           title={saving ? '正在保存角色卡…' : !dirty ? '暂无未保存修改' : '保存角色卡修改'}
           className="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-xl bg-ink px-3.5 py-1.5 text-xs font-medium text-white transition hover:bg-[#292524] disabled:cursor-not-allowed disabled:opacity-45"
@@ -230,7 +260,7 @@ export function CharacterEditDrawer({ projectId, characterId }: Props) {
       </header>
       <div className="min-h-0 flex-1 overflow-auto p-6">
         <div className="mx-auto max-w-[680px] space-y-5 rounded-2xl border border-border bg-card p-6 shadow-[0_1px_3px_rgba(28,25,23,0.03)]">
-          <div className="grid grid-cols-2 gap-4">
+          <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
             <Field label="姓名">
               <input value={character.name} onChange={(e) => patch('name', e.target.value)} className={inputCls} />
             </Field>
@@ -249,7 +279,7 @@ export function CharacterEditDrawer({ projectId, characterId }: Props) {
               </select>
             </Field>
           </div>
-          <div className="grid grid-cols-2 gap-4">
+          <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
             <Field label="阵营">
               <input value={character.faction ?? ''} onChange={(e) => patch('faction', e.target.value)} className={inputCls} />
             </Field>
@@ -272,8 +302,10 @@ export function CharacterEditDrawer({ projectId, characterId }: Props) {
                 <div className="sm:col-span-2">
                   <Field label="别名（逗号分隔）">
                     <input
-                      value={aliasesDraft}
+                      value={aliasesText}
                       onChange={(e) => handleAliasesChange(e.target.value)}
+                      onBlur={handleAliasesBlur}
+                      placeholder={ALIASES_INPUT_PLACEHOLDER}
                       className={inputCls}
                     />
                   </Field>
@@ -311,9 +343,10 @@ export function CharacterEditDrawer({ projectId, characterId }: Props) {
                     <div className="sm:col-span-2">
                       <Field label="别名（逗号分隔）">
                         <input
-                          value={aliasesDraft}
+                          value={aliasesText}
                           onChange={(e) => handleAliasesChange(e.target.value)}
-                          placeholder="多个别名请用逗号分隔"
+                          onBlur={handleAliasesBlur}
+                          placeholder={ALIASES_INPUT_PLACEHOLDER}
                           className={inputCls}
                         />
                       </Field>
