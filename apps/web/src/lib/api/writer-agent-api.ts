@@ -1,28 +1,44 @@
 import type {
   ChapterMemorySyncStatus,
   ChapterOutline,
+  ChapterPacingRole,
   ChapterSummary as WorkspaceChapterSummary,
   CharacterCard,
   CharacterRelationship,
   CharacterState,
-  ChatMessage,
   ChatMessagesPage,
   ConversationSummary,
+  EditorReviewGetResponse,
+  EditorReviewRunResponse,
+  FeatureFlags,
+  FeatureFlagsUpdatePayload,
   Foreshadow,
   ForeshadowSyncAction,
   ForeshadowingEventRecord,
+  LocalStatsResponse,
   LoreEntry,
   MemorySyncStatus,
+  PlagiarismLevel,
+  PlagiarismMatch,
+  PolishIntensity,
   RevisionDiffResponse,
+  RevisionProvenance,
   RevisionRecordSummary,
   RevisionsPageResponse,
+  SourceExtractCommitPayload,
+  SourceExtractCommitResponse,
+  SourceExtractMode,
+  SourceExtractPreviewResponse,
   StoryAssetSummary,
   TimelineEvent,
   TxtImportCommitPayload,
   TxtImportPreviewResponse,
   Volume,
   WorkspaceContext,
-  WorkspaceSnapshot
+  WorkspaceSnapshot,
+  WritingParams,
+  WritingParamsOverride,
+  WritingParamsResponse
 } from '@/types/workspace';
 
 const API_BASE = process.env.NEXT_PUBLIC_WRITER_AGENT_API ?? 'http://127.0.0.1:8000';
@@ -116,6 +132,9 @@ export type MaterialSample = {
   examples: string[];
   score: number;
   copyRisk: string;
+  isStarred?: boolean;
+  painPoints?: string[];
+  sourceType?: string;
 };
 
 export type ReviseResponse = {
@@ -220,7 +239,7 @@ function extractValidationHint(detail: unknown): string {
 }
 
 /**
- * 统一将后端结构化错误码与 HTTP 状态映射为 OPS v1.2 核定的人话提示文案（全站 27 项锁定错误码）。
+ * 统一将后端结构化错误码与 HTTP 状态映射为 OPS v1.3 核定的人话提示文案（全站 34 项锁定错误码）。
  * 严禁向用户暴露 `/api/... failed: <status>`、`422`/`500` 或底层堆栈。
  */
 export function mapApiErrorMessage(opts: {
@@ -252,6 +271,9 @@ export function mapApiErrorMessage(opts: {
       return '仅支持导出 txt、md、docx 或设定集格式';
     case 'UPLOAD_INVALID_TYPE':
     case 'UPLOAD_TYPE_INVALID':
+      if (path?.includes('/extract-from-source')) {
+        return '仅支持上传 .txt、.md 或 .docx 标杆原文文件';
+      }
       if (path?.includes('/styles/')) {
         return '仅支持上传 .txt 或 .md 样章文件';
       }
@@ -282,9 +304,13 @@ export function mapApiErrorMessage(opts: {
     case 'WORD_COUNT_DROP_GUARD':
       return '新稿字数比原文少了超过 40%，为防误覆已转为待审修订稿';
     case 'REVISION_CONFLICT':
-      return path?.includes('/rollback')
-        ? '应用该修订后你又手动修改过正文，回滚将覆盖这些新改动'
-        : '正文在生成修订稿后已被修改，无法自动精准替换';
+      if (path?.includes('/rollback')) {
+        return '应用该修订后你又手动修改过正文，回滚将覆盖这些新改动';
+      }
+      if (path?.includes('/polish-annotation')) {
+        return '正文已改动导致原段落位置变化，请重新审稿后再精修';
+      }
+      return '正文在生成修订稿后已被修改，无法自动精准替换';
     case 'REVISION_INVALID_STATE':
       return '这条修订记录状态已更新，当前无法重复执行该操作';
     case 'REVISION_ROLLBACK_UNAVAILABLE':
@@ -305,6 +331,22 @@ export function mapApiErrorMessage(opts: {
       return '单次导入不能超过 2000 章，建议按分卷拆分成多个文件导入';
     case 'IMPORT_PREVIEW_EXPIRED':
       return '本次导入预览已过期，请重新选择文件生成预览';
+
+    // ── v1.3 新增锁定错误码（7 项，逐字对齐 ARCH RFC v1.1.0 §3.1 与 OPS v1.0.0 §3.2）──
+    case 'SOURCE_TEXT_TOO_SHORT':
+      return '参考原文不足 150 字，请上传或粘贴更完整的样章片段后再提炼';
+    case 'EXTRACT_PREVIEW_EXPIRED':
+      return '本次提炼预览已过期，请重新上传原文生成预览';
+    case 'MATERIAL_INVALID_CATEGORY':
+      return '素材分类无效，请从六大标准文笔分类中重新选择';
+    case 'WRITING_PARAMS_INVALID':
+      return '创作参数设置无效，请重新选择叙事视角或平台节奏';
+    case 'CHAPTER_TOO_SHORT_FOR_REVIEW':
+      return '当前章节不足 100 字，先多写几段再请主编审稿吧';
+    case 'EDITOR_REVIEW_ANNOTATION_NOT_FOUND':
+      return '未找到对应的审稿批注，请刷新审稿单后重试';
+    case 'FEATURE_DISABLED':
+      return '该功能已在设置中被关闭，如需使用请先前往开启';
 
     // ── 通用网络 / 超时 / 内部兜底 ──
     case 'NETWORK_ERROR':
@@ -667,7 +709,13 @@ export async function runFusionRevision(
   userGoal: string,
   libraryIds: string[],
   context: WorkspaceContext,
-  opts?: { contextBefore?: string; contextAfter?: string }
+  opts?: {
+    contextBefore?: string;
+    contextAfter?: string;
+    polishIntensity?: PolishIntensity;
+    styleProfileId?: string;
+    reviewAdvice?: string;
+  }
 ) {
   return postJson<FusionWorkflowResponse>('/api/workflows/fusion-revision', {
     projectId: context.projectId,
@@ -678,7 +726,10 @@ export async function runFusionRevision(
     libraryIds,
     context,
     ...(opts?.contextBefore ? { contextBefore: opts.contextBefore } : {}),
-    ...(opts?.contextAfter ? { contextAfter: opts.contextAfter } : {})
+    ...(opts?.contextAfter ? { contextAfter: opts.contextAfter } : {}),
+    ...(opts?.polishIntensity ? { polishIntensity: opts.polishIntensity } : {}),
+    ...(opts?.styleProfileId ? { styleProfileId: opts.styleProfileId } : {}),
+    ...(opts?.reviewAdvice ? { reviewAdvice: opts.reviewAdvice } : {})
   });
 }
 
@@ -1340,6 +1391,15 @@ export function normalizeRevisionDiffResponse(raw: RevisionDiffResponse): Revisi
       hunk.op ??
       (oldParagraphs.length === 0 ? 'insert' : newParagraphs.length === 0 ? 'delete' : 'replace');
 
+    const rawPlagiarismLevel = (hunk.plagiarismLevel ?? h.plagiarism_level) as PlagiarismLevel | undefined;
+    const rawPlagiarismMatches = (
+      Array.isArray(hunk.plagiarismMatches)
+        ? hunk.plagiarismMatches
+        : Array.isArray(h.plagiarism_matches)
+          ? h.plagiarism_matches
+          : undefined
+    ) as PlagiarismMatch[] | undefined;
+
     return {
       ...hunk,
       id: hunk.id || `hunk-${idx + 1}`,
@@ -1357,7 +1417,9 @@ export function normalizeRevisionDiffResponse(raw: RevisionDiffResponse): Revisi
       originalText: oldText,
       revisedText: newText,
       contextBefore: Array.isArray(hunk.contextBefore) ? hunk.contextBefore : [],
-      contextAfter: Array.isArray(hunk.contextAfter) ? hunk.contextAfter : []
+      contextAfter: Array.isArray(hunk.contextAfter) ? hunk.contextAfter : [],
+      ...(rawPlagiarismLevel ? { plagiarismLevel: rawPlagiarismLevel } : {}),
+      ...(rawPlagiarismMatches ? { plagiarismMatches: rawPlagiarismMatches } : {})
     };
   });
 
@@ -1368,6 +1430,12 @@ export function normalizeRevisionDiffResponse(raw: RevisionDiffResponse): Revisi
       : typeof rawStats.hunkCount === 'number'
         ? rawStats.hunkCount
         : normalizedHunks.length;
+  const provenance = (raw.provenance ?? rawRecord.provenance ?? null) as RevisionProvenance | null;
+  const polishIntensity = (
+    raw.polishIntensity ??
+    rawRecord.polish_intensity ??
+    provenance?.polishIntensity
+  ) as PolishIntensity | undefined;
 
   return {
     ...raw,
@@ -1376,6 +1444,8 @@ export function normalizeRevisionDiffResponse(raw: RevisionDiffResponse): Revisi
     paragraphsAfter,
     originalParagraphs: paragraphsBefore,
     revisedParagraphs: paragraphsAfter,
+    ...(polishIntensity ? { polishIntensity } : {}),
+    ...(provenance !== null ? { provenance } : {}),
     stats: {
       ...rawStats,
       originalChars: Number(rawStats.originalChars ?? 0),
@@ -1589,15 +1659,27 @@ export type ProjectStyleBinding = {
 export type DeAiScanResult = {
   deAiScore: number;
   styleMatchScore: number | null;
-  plagiarismRisk: 'none' | 'low' | 'high';
+  plagiarismRisk: 'none' | 'safe' | 'low' | 'medium' | 'high';
   boundProfileId: string | null;
   boundProfileName: string | null;
   draftFingerprint: StyleFingerprint;
   targetFingerprint: StyleFingerprint | null;
-  aiHits: Array<{ pattern: string; count: number; advice: string; weight: number }>;
+  aiHits: Array<{
+    pattern: string;
+    count: number;
+    advice: string;
+    weight: number;
+    tier?: 1 | 2 | 3;
+    densityPer1k?: number;
+    exempt?: boolean;
+  }>;
   styleDeviations: Array<{ metric: string; draft: string; target: string; advice: string }>;
   plagiarismMatches: Array<{ paragraphIndex: number; snippet: string; sceneType: string }>;
   hotspotParagraphs: Array<{ index: number; preview: string; text: string; severity: number; reasons: string[] }>;
+  /** v1.3 每千字归一化扩展字段（向后兼容） */
+  effectiveChars?: number;
+  weightedDensityPer1k?: number;
+  scoringVersion?: string;
 };
 
 export async function listStyleProfiles(): Promise<StyleProfileSummary[]> {
@@ -1999,7 +2081,179 @@ export function downloadLocalTextExport(
   return { filename };
 }
 
-// ─── OPS v1.2 §5 本地隐私优先轻量事件 Hook（17 项事件白名单，纯本地记录，绝不外传任何网络请求）───
+// ─── v1.3 WT-3 / WT-4 共享 API 契约（RFC §3.2 & §5.3：原文双提炼/避重/网文参数/主编审稿/示例书/统计/开关）───
+
+export async function previewSourceExtraction(payload: {
+  file?: File;
+  textContent?: string;
+  mode?: SourceExtractMode;
+  extractStyle?: boolean;
+  extractMaterials?: boolean;
+  name?: string;
+  sourceWork?: string;
+  projectId?: string;
+}): Promise<SourceExtractPreviewResponse> {
+  const form = new FormData();
+  if (payload.file) form.append('file', payload.file);
+  if (typeof payload.textContent === 'string' && payload.textContent.length > 0) {
+    form.append('textContent', payload.textContent);
+  }
+  form.append('mode', payload.mode ?? 'rule');
+  form.append('extractStyle', String(payload.extractStyle ?? true));
+  form.append('extractMaterials', String(payload.extractMaterials ?? true));
+  if (payload.name) form.append('name', payload.name);
+  if (payload.sourceWork) form.append('sourceWork', payload.sourceWork);
+  if (payload.projectId) form.append('projectId', payload.projectId);
+
+  const path = '/api/materials/extract-from-source/preview';
+  const response = await apiFetch(path, {
+    method: 'POST',
+    body: form
+  });
+  if (!response.ok) throw await readApiError(response, path);
+  return (await response.json()) as SourceExtractPreviewResponse;
+}
+
+export async function commitSourceExtraction(
+  payload: SourceExtractCommitPayload
+): Promise<SourceExtractCommitResponse> {
+  return postJson<SourceExtractCommitResponse>('/api/materials/extract-from-source/commit', payload);
+}
+
+export async function toggleMaterialStar(
+  itemId: string,
+  starred: boolean
+): Promise<{ id: string; isStarred: boolean }> {
+  return patchJson<{ id: string; isStarred: boolean }>(
+    '/api/materials/items/' + encodeURIComponent(itemId) + '/star',
+    { starred }
+  );
+}
+
+export async function rewriteRevisionPlagiarism(
+  projectId: string,
+  revisionId: string,
+  opts?: { hunkIds?: string[] }
+): Promise<{ revision: RevisionRecordSummary; diff: RevisionDiffResponse }> {
+  const res = await postJson<{ revision: RevisionRecordSummary; diff: RevisionDiffResponse }>(
+    PROJECT_BASE(projectId) +
+      '/revisions/' +
+      encodeURIComponent(revisionId) +
+      '/rewrite-plagiarism',
+    opts?.hunkIds && opts.hunkIds.length > 0 ? { hunkIds: opts.hunkIds } : {}
+  );
+  return {
+    ...res,
+    diff: normalizeRevisionDiffResponse(res.diff)
+  };
+}
+
+export async function getWritingParams(
+  projectId: string,
+  chapterId?: string
+): Promise<WritingParamsResponse> {
+  const params = new URLSearchParams();
+  if (chapterId) params.set('chapterId', chapterId);
+  const qs = params.toString();
+  return getJson<WritingParamsResponse>(
+    PROJECT_BASE(projectId) + '/writing-params' + (qs ? '?' + qs : '')
+  );
+}
+
+export async function updateBookWritingParams(
+  projectId: string,
+  payload: Partial<WritingParams>
+): Promise<WritingParamsResponse> {
+  return putJson<WritingParamsResponse>(PROJECT_BASE(projectId) + '/writing-params', payload);
+}
+
+export async function updateChapterWritingParams(
+  projectId: string,
+  chapterId: string,
+  payload: WritingParamsOverride | null
+): Promise<WritingParamsResponse> {
+  return putJson<WritingParamsResponse>(
+    PROJECT_BASE(projectId) + '/chapters/' + encodeURIComponent(chapterId) + '/writing-params',
+    payload ?? {}
+  );
+}
+
+export async function getEditorReview(
+  projectId: string,
+  chapterId: string
+): Promise<EditorReviewGetResponse> {
+  return getJson<EditorReviewGetResponse>(
+    PROJECT_BASE(projectId) + '/chapters/' + encodeURIComponent(chapterId) + '/editor-review'
+  );
+}
+
+export async function runEditorReview(
+  projectId: string,
+  chapterId: string,
+  opts?: { chapterTag?: ChapterPacingRole; chapterPacingRole?: ChapterPacingRole }
+): Promise<EditorReviewRunResponse> {
+  const tag = opts?.chapterTag ?? opts?.chapterPacingRole;
+  return postJson<EditorReviewRunResponse>(
+    PROJECT_BASE(projectId) + '/chapters/' + encodeURIComponent(chapterId) + '/editor-review',
+    tag ? { chapterTag: tag } : {}
+  );
+}
+
+export async function polishEditorReviewAnnotation(
+  projectId: string,
+  chapterId: string,
+  payload: { reviewId: string; annotationId: string; polishIntensity?: PolishIntensity }
+): Promise<{ revision: RevisionRecordSummary; diff: RevisionDiffResponse }> {
+  const res = await postJson<{ revision: RevisionRecordSummary; diff: RevisionDiffResponse }>(
+    PROJECT_BASE(projectId) +
+      '/chapters/' +
+      encodeURIComponent(chapterId) +
+      '/editor-review/polish-annotation',
+    {
+      reviewId: payload.reviewId,
+      annotationId: payload.annotationId,
+      polishIntensity: payload.polishIntensity ?? 'medium'
+    }
+  );
+  return {
+    ...res,
+    diff: normalizeRevisionDiffResponse(res.diff)
+  };
+}
+
+export async function seedDemoProject(): Promise<WorkspaceSnapshot> {
+  return postJson<WorkspaceSnapshot>('/api/projects/seed-demo', {});
+}
+
+export async function getLocalStats(opts?: {
+  days?: 7 | 30;
+  projectId?: string;
+}): Promise<LocalStatsResponse> {
+  const params = new URLSearchParams();
+  if (opts?.days) params.set('days', String(opts.days));
+  if (opts?.projectId) params.set('projectId', opts.projectId);
+  const qs = params.toString();
+  return getJson<LocalStatsResponse>('/api/stats/local' + (qs ? '?' + qs : ''));
+}
+
+export async function clearLocalStats(): Promise<{ status: string }> {
+  const path = '/api/stats/local';
+  const response = await apiFetch(path, { method: 'DELETE' });
+  if (!response.ok) throw await readApiError(response, path);
+  return (await response.json()) as { status: string };
+}
+
+export async function getFeatureFlags(): Promise<FeatureFlags> {
+  return getJson<FeatureFlags>('/api/settings/feature-flags');
+}
+
+export async function updateFeatureFlags(
+  patch: FeatureFlagsUpdatePayload
+): Promise<FeatureFlags> {
+  return putJson<FeatureFlags>('/api/settings/feature-flags', patch);
+}
+
+// ─── OPS v1.3 §5 本地隐私优先轻量事件 Hook（26 项事件白名单，纯本地记录，绝不外传任何网络请求）───
 
 export type LocalEventPayloads = {
   // ── v1.1 既有 10 项（含 2 项 v1.2 枚举扩展）──
@@ -2010,7 +2264,7 @@ export type LocalEventPayloads = {
     key_source: string;
   };
   llm_unconfigured_blocked: {
-    feature: 'summary' | 'consistency' | 'qa' | 'diagnose' | 'fusion' | 'style';
+    feature: 'summary' | 'consistency' | 'qa' | 'diagnose' | 'fusion' | 'style' | 'editor_review';
     entry_action_clicked?: boolean;
   };
   llm_protocol_unsupported: {
@@ -2114,6 +2368,58 @@ export type LocalEventPayloads = {
     action: 'created' | 'switched' | 'renamed' | 'deleted';
     message_count?: number;
   };
+
+  // ── v1.3 新增 9 项本地隐私事件（OPS v1.0.0 §5.2 逐字对齐，全站累计 26 项）──
+  source_extract_previewed: {
+    file_ext: 'txt' | 'md' | 'docx' | 'paste';
+    mode: 'rule' | 'llm';
+    char_count: number;
+    item_count: number;
+    noise_count: number;
+    fallback_suggested: boolean;
+  };
+  source_extract_committed: {
+    extract_style: boolean;
+    extract_materials: boolean;
+    selected_items: number;
+    bound_to_project: boolean;
+  };
+  plagiarism_guard_triggered: {
+    level: 'safe' | 'medium' | 'high';
+    max_consecutive_chars: number;
+    auto_rewritten: boolean;
+    threshold_chars: number;
+  };
+  editor_review_completed: {
+    overall_score: number;
+    annotation_count: number;
+    critical_count: number;
+    latency_ms: number;
+  };
+  editor_review_annotation_polished: {
+    dimension: 'ooc' | 'pacing_payoff' | 'density_bloat' | 'ending_hook' | string;
+    polish_intensity: 'light' | 'medium' | 'deep';
+  };
+  writing_params_updated: {
+    scope: 'book' | 'chapter';
+    pov_mode: string;
+    platform_pacing: string;
+    target_words: number;
+    golden_three_guard: boolean;
+  };
+  demo_project_seeded: {
+    ok: boolean;
+    existing_project_count: number;
+  };
+  feature_flags_updated: {
+    changed_keys_count: number;
+    auto_memory_sync: boolean;
+    plagiarism_guard: boolean;
+    word_count_drop_guard: boolean;
+  };
+  local_stats_cleared: {
+    ok: boolean;
+  };
 };
 
 export type LocalEventName = keyof LocalEventPayloads;
@@ -2165,7 +2471,44 @@ const ALLOWED_KEYS_BY_EVENT: Record<LocalEventName, ReadonlyArray<string>> = {
     'total_chars',
     'error_code'
   ],
-  conversation_action: ['action', 'message_count']
+  conversation_action: ['action', 'message_count'],
+  source_extract_previewed: [
+    'file_ext',
+    'mode',
+    'char_count',
+    'item_count',
+    'noise_count',
+    'fallback_suggested'
+  ],
+  source_extract_committed: [
+    'extract_style',
+    'extract_materials',
+    'selected_items',
+    'bound_to_project'
+  ],
+  plagiarism_guard_triggered: [
+    'level',
+    'max_consecutive_chars',
+    'auto_rewritten',
+    'threshold_chars'
+  ],
+  editor_review_completed: ['overall_score', 'annotation_count', 'critical_count', 'latency_ms'],
+  editor_review_annotation_polished: ['dimension', 'polish_intensity'],
+  writing_params_updated: [
+    'scope',
+    'pov_mode',
+    'platform_pacing',
+    'target_words',
+    'golden_three_guard'
+  ],
+  demo_project_seeded: ['ok', 'existing_project_count'],
+  feature_flags_updated: [
+    'changed_keys_count',
+    'auto_memory_sync',
+    'plagiarism_guard',
+    'word_count_drop_guard'
+  ],
+  local_stats_cleared: ['ok']
 };
 
 /**

@@ -12,6 +12,12 @@ const config: Config = {
         card: 'var(--card)',
         sunken: 'var(--sunken)',
         track: 'var(--track)',
+        'bubble-user': 'var(--bubble-user)',
+        'btn-primary': {
+          DEFAULT: 'var(--btn-primary-bg)',
+          hover: 'var(--btn-primary-hover)',
+          fg: 'var(--btn-primary-fg)'
+        },
         ink: {
           DEFAULT: 'var(--ink)',
           secondary: 'var(--ink-secondary)',

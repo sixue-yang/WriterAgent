@@ -85,7 +85,7 @@ export function AssetsOverview({ projectId, onSelect }: Props) {
                 true
               )
             }
-            className="inline-flex items-center gap-1.5 rounded-xl border border-accent-border bg-accent-soft px-3 py-1.5 text-xs font-medium text-accent transition hover:bg-[#F3DFD3]"
+            className="inline-flex items-center gap-1.5 rounded-xl border border-accent-border bg-accent-soft px-3 py-1.5 text-xs font-medium text-accent transition hover:bg-accent-soft/80"
           >
             <Sparkles size={12} />
             看看关键缺口

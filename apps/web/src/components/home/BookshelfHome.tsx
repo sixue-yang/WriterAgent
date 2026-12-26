@@ -6,10 +6,16 @@ import { FormEvent, useCallback, useEffect, useRef, useState } from 'react';
 import {
   AlertTriangle,
   ArrowRight,
+  BarChart3,
   BookOpen,
+  Check,
   CheckCircle2,
+  ChevronDown,
+  ChevronUp,
+  Copy,
   Download,
   Feather,
+  HelpCircle,
   KeyRound,
   Layers3,
   Loader2,
@@ -25,10 +31,12 @@ import {
   bindProjectStyle,
   createProject,
   deleteProject,
+  emitLocalEvent,
   fetchChatStatus,
   getProjects,
   getReadableErrorMessage,
   listStyleProfiles,
+  seedDemoProject,
   type ChatStatusResponse,
   type StyleProfileSummary
 } from '@/lib/api/writer-agent-api';
@@ -36,12 +44,39 @@ import { useWorkspaceStore } from '@/stores/workspace-store';
 import type { ProjectSummary } from '@/types/workspace';
 import { useToast } from '@/components/ui/toast';
 import { useConfirmDanger } from '@/components/ui/confirm-dialog';
+import { ThemeToggle } from '@/components/ui/ThemeToggle';
 import { ModelApiSettingsModal } from '@/components/settings/ModelApiSettingsPanel';
 import { ExportModal } from '@/components/export/ExportModal';
 import { ImportTxtWizardModal } from '@/components/home/ImportTxtWizardModal';
 
+export const BOOKSHELF_SUBTITLE_COPY = '中文长篇 AI 共创工作台';
 export const BOOKSHELF_PRIVACY_FOOTER_COPY =
   '数据保存在本机，支持随时导出 TXT / Markdown / Word 及设定集备份，或接入外部 MCP 客户端';
+export const BOOKSHELF_ENV_GUIDE_TITLE_COPY = '配置模型 API Key 后即可开启 AI 共创';
+export const BOOKSHELF_SEED_DEMO_BUTTON_COPY = '加载体验示例书';
+export const BOOKSHELF_SEED_DEMO_HINT_COPY =
+  '免配 API Key，立即体验去 AI 味体检、红绿 Diff 与 Word 导出';
+export const BOOKSHELF_SEED_DEMO_TOAST_COPY =
+  '已加载《雾港回声（体验版）》，现在可以直接体验体检与 Diff 精修';
+
+export const BOOKSHELF_API_GUIDE_STEPS: ReadonlyArray<string> = [
+  '1. 前往 DeepSeek、硅基流动或 OpenAI 开放平台注册并创建 API Key（也可使用本机 Ollama 免密运行）；',
+  '2. 点击「立即配置 API」粘贴密钥并拉取模型；',
+  '3. 密钥仅保存在你的本机电脑中，不会上传至任何第三方服务器。'
+];
+
+const DEV_DIAGNOSTIC_COMMANDS: ReadonlyArray<{ id: string; label: string; command: string }> = [
+  {
+    id: 'backend',
+    label: '启动本地 API 服务',
+    command: 'uv run uvicorn apps.api.writer_agent_api.main:app --host 127.0.0.1 --port 8000'
+  },
+  {
+    id: 'agent-runtime',
+    label: '安装对话引擎运行依赖（需 Node.js >= 24）',
+    command: 'cd apps/dsh && npm install'
+  }
+];
 
 const GENRE_PRESETS = ['都市悬疑', '玄幻修仙', '科幻末世', '历史权谋', '现实情感', '轻小说'];
 
@@ -70,7 +105,11 @@ export function BookshelfHome() {
   const [storyCore, setStoryCore] = useState('');
   const [selectedStyleId, setSelectedStyleId] = useState('');
   const [creating, setCreating] = useState(false);
+  const [seedingDemo, setSeedingDemo] = useState(false);
   const [deletingId, setDeletingId] = useState<string | null>(null);
+  const [keyGuideOpen, setKeyGuideOpen] = useState(false);
+  const [devDiagOpen, setDevDiagOpen] = useState(false);
+  const [copiedCmdId, setCopiedCmdId] = useState<string | null>(null);
 
   const setupBannerRef = useRef<HTMLDivElement | null>(null);
   const nameInputRef = useRef<HTMLInputElement | null>(null);
@@ -186,6 +225,41 @@ export function BookshelfHome() {
     }
   }
 
+  async function handleSeedDemo() {
+    if (seedingDemo || backendError) return;
+    setSeedingDemo(true);
+    try {
+      const ws = await seedDemoProject();
+      emitLocalEvent('demo_project_seeded', {
+        ok: true,
+        existing_project_count: projects.length
+      });
+      applyWorkspace(ws);
+      show(BOOKSHELF_SEED_DEMO_TOAST_COPY, { type: 'success' });
+      router.push(`/projects/${ws.project.id}`);
+    } catch (err) {
+      emitLocalEvent('demo_project_seeded', {
+        ok: false,
+        existing_project_count: projects.length
+      });
+      show(getReadableErrorMessage(err), { type: 'error' });
+    } finally {
+      setSeedingDemo(false);
+    }
+  }
+
+  async function handleCopyCommand(id: string, command: string) {
+    try {
+      if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(command);
+        setCopiedCmdId(id);
+        setTimeout(() => setCopiedCmdId((prev) => (prev === id ? null : prev)), 1800);
+      }
+    } catch {
+      show('复制失败，请手动选中命令复制', { type: 'warning' });
+    }
+  }
+
   function handleOpenProject(pid: string) {
     setProject(pid);
     router.push(`/projects/${pid}`);
@@ -214,12 +288,12 @@ export function BookshelfHome() {
           <div className="min-w-0 leading-tight">
             <div className="text-[14px] font-semibold tracking-tight text-ink">WriterAgent</div>
             <div className="hidden text-[11px] text-ink-muted sm:block">
-              DeepSeek Harness · MCP 创作工作台
+              {BOOKSHELF_SUBTITLE_COPY}
             </div>
           </div>
         </div>
 
-        <div className="flex shrink-0 items-center gap-2.5">
+        <div className="flex shrink-0 items-center gap-2">
           <button
             type="button"
             onClick={() => setApiModalOpen(true)}
@@ -227,9 +301,9 @@ export function BookshelfHome() {
             className={[
               'inline-flex items-center gap-1.5 rounded-full border px-3 py-1 text-[11px] font-medium transition',
               envReady
-                ? 'border-success-border bg-success-soft text-success hover:bg-[#DCF1E5]'
+                ? 'border-success-border bg-success-soft text-success hover:bg-success-soft/80'
                 : backendError || showSetupBanner
-                  ? 'border-danger-border bg-danger-soft text-danger-ink hover:bg-[#FCE6EA]'
+                  ? 'border-danger-border bg-danger-soft text-danger-ink hover:bg-danger-soft/80'
                   : 'border-border bg-card text-ink-muted'
             ].join(' ')}
           >
@@ -240,11 +314,13 @@ export function BookshelfHome() {
               ].join(' ')}
             />
             {envReady
-              ? `DeepSeek Harness · ${status?.model || 'deepseek-chat'} 就绪`
+              ? `${status?.model || 'deepseek-chat'} 已就绪`
               : showSetupBanner
-                ? '需要完成环境配置'
-                : '正在检测环境…'}
+                ? '待配置模型 API'
+                : '正在检测服务…'}
           </button>
+
+          <ThemeToggle />
 
           <button
             type="button"
@@ -254,6 +330,14 @@ export function BookshelfHome() {
             <KeyRound size={13} className="text-accent" />
             <span>模型与 API</span>
           </button>
+
+          <Link
+            href="/stats"
+            className="inline-flex items-center gap-1.5 whitespace-nowrap rounded-xl border border-border bg-card px-3 py-1.5 text-xs font-medium text-ink-secondary shadow-[0_1px_2px_rgba(28,25,23,0.03)] transition hover:bg-parchment hover:text-ink"
+          >
+            <BarChart3 size={13} className="text-accent" />
+            <span>创作统计</span>
+          </Link>
 
           <Link
             href="/import-board"
@@ -266,82 +350,104 @@ export function BookshelfHome() {
       </header>
 
       <main className="mx-auto max-w-[960px] space-y-8 px-6 py-10">
-        {/* 安装后环境自检提示（仅在未就绪或后端未连通时出现） */}
+        {/* 面向作者的自然中文环境引导卡（OPS C-77 / C-78：默认零工程黑话，开发者排查折叠） */}
         {showSetupBanner && (
           <div
             ref={setupBannerRef}
-            className="rounded-2xl border border-warn-border bg-warn-soft p-5 shadow-[0_1px_3px_rgba(28,25,23,0.03)]"
+            className="space-y-3 rounded-2xl border border-warn-border bg-warn-soft p-5 shadow-[0_1px_3px_rgba(28,25,23,0.03)]"
           >
             <div className="flex flex-wrap items-start justify-between gap-3">
-              <div className="flex items-start gap-2.5">
+              <div className="flex min-w-0 flex-1 items-start gap-2.5">
                 <AlertTriangle size={17} className="mt-0.5 shrink-0 text-warn" />
-                <div>
+                <div className="min-w-0">
                   <h2 className="text-[14px] font-semibold text-warn-ink">
-                    启动前还有以下配置待完成
+                    {backendError
+                      ? '暂无法连接本地写作服务'
+                      : BOOKSHELF_ENV_GUIDE_TITLE_COPY}
                   </h2>
-                  <ul className="mt-2 space-y-1.5 text-[12.5px] leading-5 text-[#78350F]">
-                    {backendError && (
-                      <li>
-                        · {backendErrorMsg || '暂无法连接本地服务，请确认已启动 WriterAgent 后端'}（默认{' '}
-                        <code className="rounded bg-card/80 px-1.5 py-0.5 font-mono text-[11px]">
-                          http://127.0.0.1:8000
-                        </code>
-                        ），可运行{' '}
-                        <code className="rounded bg-card/80 px-1.5 py-0.5 font-mono text-[11px]">
-                          uv run uvicorn apps.api.writer_agent_api.main:app --host 127.0.0.1 --port 8000
-                        </code>
-                      </li>
-                    )}
-                    {status && !status.dshReady && (
-                      <li>
-                        · DeepSeek Harness 运行时未安装，请进入{' '}
-                        <code className="rounded bg-card/80 px-1.5 py-0.5 font-mono text-[11px]">
-                          apps/dsh
-                        </code>{' '}
-                        执行{' '}
-                        <code className="rounded bg-card/80 px-1.5 py-0.5 font-mono text-[11px]">
-                          npm install
-                        </code>
-                        （需 Node.js &gt;= 24）
-                      </li>
-                    )}
-                    {status && !status.configured && (
-                      <li>
-                        · 尚未检测到 API Key，可点击「立即配置 API 与模型」，或在{' '}
-                        <code className="rounded bg-card/80 px-1.5 py-0.5 font-mono text-[11px]">
-                          .env
-                        </code>{' '}
-                        中设置{' '}
-                        <code className="rounded bg-card/80 px-1.5 py-0.5 font-mono text-[11px]">
-                          DEEPSEEK_API_KEY=sk-...
-                        </code>
-                      </li>
-                    )}
-                  </ul>
+                  <p className="mt-1 text-[12.5px] leading-5 text-warn-ink/90">
+                    {backendError
+                      ? backendErrorMsg || '请先确认本地写作服务已启动，恢复后点击「重新检测」。'
+                      : '配置好模型密钥即可开启 AI 续写、双引擎精修与主编审稿；未配置前也可用「加载体验示例书」与 0-Token 体检。'}
+                  </p>
                 </div>
               </div>
-              <div className="flex shrink-0 items-center gap-2">
+              <div className="flex shrink-0 flex-wrap items-center gap-2">
                 {!backendError && (
                   <button
                     type="button"
                     onClick={() => setApiModalOpen(true)}
-                    className="inline-flex items-center gap-1.5 rounded-xl bg-ink px-3 py-1.5 text-xs font-medium text-white transition hover:bg-[#292524]"
+                    className="inline-flex items-center gap-1.5 whitespace-nowrap rounded-xl bg-btn-primary px-3 py-1.5 text-xs font-medium text-btn-primary-fg transition hover:bg-btn-primary-hover"
                   >
                     <KeyRound size={12} />
-                    立即配置 API 与模型
+                    立即配置 API
                   </button>
                 )}
                 <button
                   type="button"
+                  onClick={() => setKeyGuideOpen((v) => !v)}
+                  className="inline-flex items-center gap-1 whitespace-nowrap rounded-xl border border-warn-border bg-card px-3 py-1.5 text-xs font-medium text-warn-ink transition hover:bg-sunken"
+                >
+                  <HelpCircle size={12} />
+                  如何获取 API Key？
+                  {keyGuideOpen ? <ChevronUp size={12} /> : <ChevronDown size={12} />}
+                </button>
+                <button
+                  type="button"
                   onClick={() => void loadAll()}
                   disabled={checkingEnv}
-                  title={checkingEnv ? '正在重新检测本地服务…' : '重新检测后端与模型配置状态'}
-                  className="inline-flex items-center gap-1.5 rounded-xl border border-warn-border bg-card px-3 py-1.5 text-xs font-medium text-warn-ink transition hover:bg-[#FAF0D7] disabled:cursor-not-allowed disabled:opacity-50"
+                  title={checkingEnv ? '正在重新检测本地服务…' : '重新检测服务与模型配置状态'}
+                  className="inline-flex items-center gap-1.5 whitespace-nowrap rounded-xl border border-warn-border bg-card px-3 py-1.5 text-xs font-medium text-warn-ink transition hover:bg-sunken disabled:cursor-not-allowed disabled:opacity-50"
                 >
                   <RefreshCw size={12} className={checkingEnv ? 'animate-spin' : ''} />
                   重新检测
                 </button>
               </div>
+            </div>
+
+            {keyGuideOpen && (
+              <div className="space-y-1 rounded-xl border border-warn-border/70 bg-card/90 px-4 py-3 text-xs leading-5 text-ink-secondary">
+                {BOOKSHELF_API_GUIDE_STEPS.map((line) => (
+                  <p key={line}>{line}</p>
+                ))}
+              </div>
+            )}
+
+            <div className="border-t border-warn-border/60 pt-2">
+              <button
+                type="button"
+                onClick={() => setDevDiagOpen((v) => !v)}
+                className="inline-flex items-center gap-1 text-[11px] font-medium text-ink-muted transition hover:text-ink"
+              >
+                <span>环境排查详情（开发者）</span>
+                {devDiagOpen ? <ChevronUp size={12} /> : <ChevronDown size={12} />}
+              </button>
+
+              {devDiagOpen && (
+                <div className="mt-2 space-y-2 rounded-xl border border-border bg-card p-3">
+                  {DEV_DIAGNOSTIC_COMMANDS.map((item) => (
+                    <div
+                      key={item.id}
+                      className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border bg-paper px-3 py-2"
+                    >
+                      <div className="min-w-0 flex-1">
+                        <div className="text-[11px] text-ink-muted">{item.label}</div>
+                        <code className="mt-0.5 block break-all font-mono text-[11px] text-ink">
+                          {item.command}
+                        </code>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => void handleCopyCommand(item.id, item.command)}
+                        className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-lg border border-border bg-card px-2.5 py-1 text-[11px] font-medium text-ink-secondary transition hover:bg-sunken hover:text-ink"
+                      >
+                        {copiedCmdId === item.id ? <Check size={11} /> : <Copy size={11} />}
+                        {copiedCmdId === item.id ? '已复制' : '复制'}
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              )}
             </div>
           </div>
         )}
@@ -370,7 +476,7 @@ export function BookshelfHome() {
                 <button
                   type="button"
                   onClick={handleToggleCreate}
-                  className="inline-flex items-center gap-1.5 whitespace-nowrap rounded-xl bg-ink px-3.5 py-2 text-xs font-medium text-white transition hover:bg-[#292524]"
+                  className="inline-flex items-center gap-1.5 whitespace-nowrap rounded-xl bg-btn-primary px-3.5 py-2 text-xs font-medium text-btn-primary-fg transition hover:bg-btn-primary-hover"
                 >
                   {createOpen ? <X size={13} /> : <Plus size={13} />}
                   {createOpen ? '收起新建' : '开一本新书'}
@@ -579,18 +685,42 @@ export function BookshelfHome() {
                 </div>
               )}
 
-              <div className="flex flex-wrap items-center justify-between gap-2.5 pt-2">
+              <div className="flex flex-wrap items-center justify-between gap-3 pt-2">
                 {projects.length === 0 ? (
-                  <button
-                    type="button"
-                    onClick={() => setImportTxtOpen(true)}
-                    disabled={backendError}
-                    title={backendError ? '本地后端服务未连接，请先启动后端服务' : '上传已有 .txt 存稿自动分章开书'}
-                    className="inline-flex items-center gap-1.5 text-xs font-medium text-accent transition hover:underline disabled:cursor-not-allowed disabled:opacity-45"
-                  >
-                    <Upload size={13} />
-                    或导入已有 .txt 存稿开书
-                  </button>
+                  <div className="flex flex-wrap items-center gap-3">
+                    <button
+                      type="button"
+                      onClick={() => void handleSeedDemo()}
+                      disabled={seedingDemo || backendError}
+                      title={
+                        backendError
+                          ? '本地后端服务未连接，请先启动后端服务'
+                          : BOOKSHELF_SEED_DEMO_HINT_COPY
+                      }
+                      className="inline-flex items-center gap-1.5 whitespace-nowrap rounded-xl border border-accent-border bg-accent-soft px-3.5 py-2 text-xs font-medium text-accent transition hover:bg-accent-soft/80 disabled:cursor-not-allowed disabled:opacity-45"
+                    >
+                      {seedingDemo ? (
+                        <Loader2 size={13} className="animate-spin" />
+                      ) : (
+                        <Sparkles size={13} />
+                      )}
+                      <span>{seedingDemo ? '正在准备体验示例书…' : BOOKSHELF_SEED_DEMO_BUTTON_COPY}</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setImportTxtOpen(true)}
+                      disabled={backendError}
+                      title={
+                        backendError
+                          ? '本地后端服务未连接，请先启动后端服务'
+                          : '上传已有 .txt 存稿自动分章开书'
+                      }
+                      className="inline-flex items-center gap-1.5 whitespace-nowrap text-xs font-medium text-ink-secondary transition hover:text-accent hover:underline disabled:cursor-not-allowed disabled:opacity-45"
+                    >
+                      <Upload size={13} />
+                      导入已有 .txt 存稿开书
+                    </button>
+                  </div>
                 ) : (
                   <span />
                 )}
@@ -614,7 +744,7 @@ export function BookshelfHome() {
                           ? '正在创建新书…'
                           : '创建并进入工作台'
                     }
-                    className="inline-flex items-center gap-1.5 rounded-xl bg-ink px-5 py-2.5 text-xs font-medium text-white shadow-sm transition hover:bg-[#292524] disabled:cursor-not-allowed disabled:opacity-45"
+                    className="inline-flex items-center gap-1.5 rounded-xl bg-btn-primary px-5 py-2.5 text-xs font-medium text-btn-primary-fg shadow-sm transition hover:bg-btn-primary-hover disabled:cursor-not-allowed disabled:opacity-45"
                   >
                     {creating ? <Loader2 size={13} className="animate-spin" /> : null}
                     <span>创建并进入工作台</span>
@@ -622,6 +752,9 @@ export function BookshelfHome() {
                   </button>
                 </div>
               </div>
+              {projects.length === 0 && (
+                <p className="text-[11px] text-ink-muted">{BOOKSHELF_SEED_DEMO_HINT_COPY}</p>
+              )}
             </form>
           </section>
         )}

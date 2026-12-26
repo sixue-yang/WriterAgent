@@ -195,7 +195,7 @@ export function RelationshipModal({
 
   return (
     <div
-      className="fixed inset-0 z-[300] flex items-center justify-center bg-ink/35 p-4 backdrop-blur-[2px]"
+      className="fixed inset-0 z-[300] flex items-center justify-center bg-black/40 p-4 backdrop-blur-[2px] dark:bg-black/65"
       role="dialog"
       aria-modal="true"
       aria-labelledby="relationship-modal-title"
@@ -413,7 +413,7 @@ export function RelationshipModal({
                 type="submit"
                 disabled={!validation.valid || saving || deleting}
                 title={!validation.valid ? validation.reason : isEdit ? '保存关系修改' : '创建人物关系'}
-                className="inline-flex items-center gap-1.5 rounded-xl bg-ink px-4 py-1.5 text-xs font-medium text-white transition hover:bg-[#292524] disabled:cursor-not-allowed disabled:opacity-45"
+                className="inline-flex items-center gap-1.5 rounded-xl bg-btn-primary px-4 py-1.5 text-xs font-medium text-btn-primary-fg transition hover:bg-btn-primary-hover disabled:cursor-not-allowed disabled:opacity-45"
               >
                 {saving ? <Loader2 size={12} className="animate-spin" /> : <Save size={12} />}
                 {isEdit ? '保存修改' : '确认创建'}

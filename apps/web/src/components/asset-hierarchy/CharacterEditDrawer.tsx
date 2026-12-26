@@ -252,7 +252,7 @@ export function CharacterEditDrawer({ projectId, characterId }: Props) {
           onClick={() => void handleSave()}
           disabled={!dirty || saving}
           title={saving ? '正在保存角色卡…' : !dirty ? '暂无未保存修改' : '保存角色卡修改'}
-          className="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-xl bg-ink px-3.5 py-1.5 text-xs font-medium text-white transition hover:bg-[#292524] disabled:cursor-not-allowed disabled:opacity-45"
+          className="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-xl bg-btn-primary px-3.5 py-1.5 text-xs font-medium text-btn-primary-fg transition hover:bg-btn-primary-hover disabled:cursor-not-allowed disabled:opacity-45"
         >
           {saving ? <Loader2 size={13} className="animate-spin" /> : dirty ? <Save size={13} /> : <Check size={13} />}
           <span>{dirty ? '保存' : '已保存'}</span>

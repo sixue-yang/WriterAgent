@@ -72,6 +72,9 @@ export interface MaterialLibrarySummary {
   description?: string;
   typeCounts?: Record<string, number>;
   categoryCounts?: Record<string, number>;
+  /** v1.3 M3-1：来源模式与源书名 */
+  sourceMode?: 'import' | 'rule_extract' | 'llm_extract' | string;
+  sourceWork?: string;
 }
 
 export interface StoryAssetSummary {
@@ -127,6 +130,9 @@ export interface RevisionRecordSummary {
   sourceEngine?: 'dsh' | 'fusion' | 'manual' | string;
   anchorMeta?: Record<string, unknown>;
   updatedAt?: string;
+  /** v1.3 M3-1：润色力度与双引擎借鉴溯源/防洗稿报告 */
+  polishIntensity?: PolishIntensity;
+  provenance?: RevisionProvenance | null;
 }
 
 export type MemorySyncStatus =
@@ -395,6 +401,9 @@ export interface RevisionDiffHunk {
   contextBefore?: string[];
   contextAfter?: string[];
   defaultAccepted?: boolean;
+  /** v1.3 M3-1 B-01：单 Hunk 级防洗稿风险与命中重合明细 */
+  plagiarismLevel?: PlagiarismLevel;
+  plagiarismMatches?: PlagiarismMatch[];
 }
 
 /** Diff 字数与改动统计。 */
@@ -427,6 +436,9 @@ export interface RevisionDiffResponse {
   originalParagraphs?: string[];
   revisedParagraphs?: string[];
   stats: RevisionDiffStats;
+  /** v1.3 M3-1：润色力度与双引擎借鉴溯源/防洗稿报告 */
+  polishIntensity?: PolishIntensity;
+  provenance?: RevisionProvenance | null;
 }
 
 /** 修订历史分页响应（GET /projects/{pid}/revisions）。 */
@@ -495,4 +507,285 @@ export type WorkspaceDomain =
   | 'revisions'
   | 'character_states'
   | 'conversations'
+  | 'writing_params'
+  | 'editor_reviews'
   | string;
+
+// ===== v1.3 新增核心契约（M3-1 ~ M3-5，供 WT-3 与 WT-4 共用）=====
+
+/** M3-1 润色力度三档枚举。 */
+export type PolishIntensity = 'light' | 'medium' | 'deep';
+
+/** M3-1 单一防洗稿引擎风险分级。 */
+export type PlagiarismLevel = 'safe' | 'medium' | 'high';
+
+/** 单条防洗稿连续重合命中明细。 */
+export interface PlagiarismMatch {
+  sourceType: 'style' | 'material' | string;
+  sourceName: string;
+  matchedText: string;
+  charLen: number;
+}
+
+/** 修订级防洗稿校验报告（ARCH RFC §3.2）。 */
+export interface PlagiarismGuardReport {
+  level: PlagiarismLevel;
+  maxConsecutiveChars: number;
+  overlapRatio: number;
+  autoRewritten: boolean;
+  thresholdChars: number;
+  matches: PlagiarismMatch[];
+  disabled?: boolean;
+}
+
+/** 溯源卡生效风格包摘要。 */
+export interface RevisionProvenanceStyle {
+  id: string;
+  name: string;
+  keyRules: string[];
+}
+
+/** 溯源卡命中文笔素材条目摘要。 */
+export interface RevisionProvenanceMaterial {
+  id: string;
+  libraryName: string;
+  category: string;
+  usage: string;
+  snippetPreview: string;
+}
+
+/** 双引擎修订借鉴溯源与防洗稿审计对象（revisions.provenance_json）。 */
+export interface RevisionProvenance {
+  polishIntensity?: PolishIntensity;
+  beforeDeAiScore?: number | null;
+  afterDeAiScore?: number | null;
+  scoreDelta?: number | null;
+  resolvedCliches?: string[];
+  styleProfile?: RevisionProvenanceStyle | null;
+  usedMaterials?: RevisionProvenanceMaterial[];
+  missingEngineHint?: string | null;
+  plagiarismGuard?: PlagiarismGuardReport | null;
+}
+
+/** M3-1 6 大标准文笔分类枚举（B-02）。 */
+export type MaterialStandardCategory =
+  | '环境渲染'
+  | '动作打斗'
+  | '神态心理'
+  | '对话潜台词'
+  | '情绪张力与反转'
+  | '金句比喻';
+
+export type SourceExtractMode = 'rule' | 'llm';
+
+/** 原文双提炼 Step 2 预览素材条目。 */
+export interface SourceExtractMaterialItem {
+  tempId: string;
+  category: string;
+  text: string;
+  usage: string;
+  painPoints: string[];
+  avoidAiWords: string[];
+  qualityScore: number;
+  copyRisk: string;
+  isNoise: boolean;
+  noiseReason?: string | null;
+  selected: boolean;
+}
+
+/** 原文双提炼 Step 2 风格指纹预览。 */
+export interface SourceExtractStylePreview {
+  suggestedName?: string;
+  summary?: string;
+  exemplarCount?: number;
+  fingerprint?: Record<string, unknown>;
+  voiceConstitution?: Record<string, unknown>;
+}
+
+/** POST /api/materials/extract-from-source/preview 响应体。 */
+export interface SourceExtractPreviewResponse {
+  previewId: string;
+  mode: SourceExtractMode;
+  sourceName: string;
+  charCount: number;
+  llmCandidateCount?: number;
+  stylePreview?: SourceExtractStylePreview | null;
+  materialItems: SourceExtractMaterialItem[];
+  categoryCounts: Record<string, number>;
+  noiseCount: number;
+  llmWarning?: string | null;
+  llmFallbackSuggested?: boolean;
+}
+
+/** 原文双提炼 Step 2 入库单条提交结构。 */
+export interface SourceExtractCommitItem {
+  tempId: string;
+  selected: boolean;
+  category: string;
+  text: string;
+  usage: string;
+  painPoints?: string[];
+  avoidAiWords?: string[];
+}
+
+/** POST /api/materials/extract-from-source/commit 请求体。 */
+export interface SourceExtractCommitPayload {
+  previewId: string;
+  projectId?: string;
+  autoBindToProject?: boolean;
+  extractStyle: boolean;
+  styleName?: string;
+  extractMaterials: boolean;
+  libraryName?: string;
+  items: SourceExtractCommitItem[];
+}
+
+/** POST /api/materials/extract-from-source/commit 响应体。 */
+export interface SourceExtractCommitResponse {
+  ok: boolean;
+  styleProfile?: Record<string, unknown> | null;
+  materialLibrary?: MaterialLibrarySummary | null;
+  boundToProject: boolean;
+}
+
+/** M3-2 网文创作参数枚举。 */
+export type PovMode = 'first_person' | 'third_limited' | 'multi_pov';
+export type PlatformPacing = 'qidian_deep' | 'fanqie_fast' | 'jjwxc_emotion' | 'custom';
+export type ChapterPacingRole = 'regular' | 'transition' | 'volume_finale' | 'book_finale';
+
+/** 书级/生效网文创作参数。 */
+export interface WritingParams {
+  targetWordsPerChapter: number;
+  povMode: PovMode;
+  povCharacterName: string;
+  platformPacing: PlatformPacing;
+  goldenThreeChaptersGuard: boolean;
+  customStyleNote: string;
+  chapterPacingRole?: ChapterPacingRole;
+  chapterTag?: ChapterPacingRole;
+}
+
+/** 章级网文参数覆写（全字段可选，含 S-01 povCharacterName 与 B-05 chapterTag）。 */
+export type WritingParamsOverride = Partial<WritingParams>;
+
+/** GET/PUT writing-params 响应体。 */
+export interface WritingParamsResponse {
+  bookParams: WritingParams;
+  chapterOverride?: WritingParamsOverride | null;
+  effectiveParams: WritingParams;
+}
+
+/** M3-3 主编级四维审稿单维度与严重度枚举。 */
+export type EditorReviewDimensionKey = 'ooc' | 'pacing_payoff' | 'density_bloat' | 'ending_hook';
+export type EditorReviewSeverity = 'critical' | 'warning' | 'tip';
+
+export interface EditorReviewAnnotation {
+  id: string;
+  dimension: EditorReviewDimensionKey | string;
+  severity: EditorReviewSeverity | string;
+  paragraphIndex: number;
+  targetExcerpt?: string;
+  issueTitle: string;
+  diagnosis: string;
+  actionableAdvice: string;
+}
+
+export interface EditorReviewDimensions {
+  ooc?: number;
+  pacingPayoff?: number;
+  densityBloat?: number;
+  endingHook?: number;
+  pacing_payoff?: number;
+  density_bloat?: number;
+  ending_hook?: number;
+}
+
+export interface EditorReviewQuickMetrics {
+  wordCount: number;
+  targetWords: number;
+  targetProgressPct: number;
+  deAiScore: number;
+  hasEndingHookSignal: boolean;
+}
+
+export interface EditorReviewRecord {
+  id: string;
+  projectId: string;
+  chapterId: string;
+  chapterContentHash?: string;
+  overallScore: number;
+  dimensions: EditorReviewDimensions;
+  summary: string;
+  annotations: EditorReviewAnnotation[];
+  source?: string;
+  reviewMode?: 'full_llm' | 'quick_preview' | string;
+  chapterTag?: ChapterPacingRole;
+  createdAt: string;
+}
+
+export interface EditorReviewGetResponse {
+  review: EditorReviewRecord | null;
+  previousOverallScore: number | null;
+  contentDrifted: boolean;
+  quickMetrics: EditorReviewQuickMetrics;
+  reviewMode?: 'full_llm' | 'quick_preview' | string;
+  hint?: string | null;
+}
+
+export interface EditorReviewRunResponse {
+  reviewMode: 'full_llm' | 'quick_preview' | string;
+  review: EditorReviewRecord | null;
+  previousOverallScore?: number | null;
+  contentDrifted?: boolean;
+  quickMetrics: EditorReviewQuickMetrics;
+  hint?: string | null;
+}
+
+/** M3-5 纯本地每日码字趋势点。 */
+export interface DailyWritingStat {
+  date: string;
+  netWords: number;
+  wordsAdded: number;
+  savesCount: number;
+}
+
+/** GET /api/stats/local 响应体。 */
+export interface LocalStatsResponse {
+  days: number;
+  todayWords: number;
+  yesterdayWords: number;
+  todayDelta: number;
+  periodTotalWords: number;
+  dailySeries: DailyWritingStat[];
+  chapterTargetHitRate: number;
+  deAiAvgBefore: number | null;
+  deAiAvgAfter: number | null;
+  deAiSampleCount: number;
+  diffTotalCount: number;
+  diffAcceptRate: number;
+  diffRollbackRate: number;
+  plagiarismInterceptCount: number;
+  topMaterialCategories: Array<{ category: string; count: number }>;
+  styleUsageCount: number;
+}
+
+/** M3-5 Feature Flags 本地热开关配置（ARCH RFC §2.3）。 */
+export interface FeatureFlags {
+  autoMemorySync: boolean;
+  wordCountDropGuard: boolean;
+  wordCountDropThresholdPct: number;
+  llmDeepExtraction: boolean;
+  plagiarismGuard: boolean;
+  plagiarismAutoRewrite: boolean;
+  plagiarismMaxConsecutiveChars: number;
+  autoFollowCanvas: boolean;
+  editorReviewEnabled: boolean;
+}
+
+export type FeatureFlagsUpdatePayload = Partial<FeatureFlags>;
+
+/** M3-4 ≤1024px 窄屏互斥抽屉状态（供 WT-4 AppShell 与 WorkbenchMain 复用）。 */
+export type NarrowDrawerState = 'none' | 'chat' | 'sidebar';
+
+/** 设置页定位锚点（供 403 FEATURE_DISABLED【去功能开关】与总览【调整参数】直达）。 */
+export type SettingsFocusSection = 'api' | 'writing-params' | 'feature-flags';

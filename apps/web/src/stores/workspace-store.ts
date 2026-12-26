@@ -2,10 +2,12 @@ import { create } from 'zustand';
 import {
   fetchChatMessages,
   getChapterDetail,
+  getFeatureFlags,
   getProjects,
   getReadableErrorMessage,
   getWorkspace,
   listConversations,
+  updateFeatureFlags,
   updateWorkspaceContext
 } from '@/lib/api/writer-agent-api';
 import type {
@@ -13,11 +15,29 @@ import type {
   AssetSelection,
   ChapterSummary,
   ConversationSummary,
+  FeatureFlags,
+  FeatureFlagsUpdatePayload,
   MaterialLibrarySummary,
+  NarrowDrawerState,
+  PolishIntensity,
+  SettingsFocusSection,
   WorkbenchTab,
   WorkspaceContext,
   WorkspaceSnapshot
 } from '@/types/workspace';
+
+export const POLISH_INTENSITY_STORAGE_KEY = 'writeragent.polishIntensity';
+
+function readStoredPolishIntensity(): PolishIntensity {
+  if (typeof window === 'undefined') return 'medium';
+  try {
+    const raw = window.localStorage.getItem(POLISH_INTENSITY_STORAGE_KEY);
+    if (raw === 'light' || raw === 'medium' || raw === 'deep') return raw;
+  } catch {
+    // 忽略存储读取异常
+  }
+  return 'medium';
+}
 
 export type StudioLayout = 'split' | 'chat' | 'canvas';
 
@@ -92,6 +112,19 @@ type WorkspaceStore = {
   clearQueuedPrompt: () => void;
   canvasFocus: (CanvasFocusTarget & { seq: number }) | null;
   navigateCanvas: (target: CanvasFocusTarget) => void;
+
+  /** v1.3 WT-3 / WT-4 共享契约（RFC §5.3）：润色力度、Feature Flags 热同步、窄屏抽屉与设置区定位 */
+  polishIntensity: PolishIntensity;
+  setPolishIntensity: (intensity: PolishIntensity) => void;
+  featureFlags: FeatureFlags | null;
+  featureFlagsLoading: boolean;
+  loadFeatureFlags: (force?: boolean) => Promise<FeatureFlags | null>;
+  saveFeatureFlags: (patch: FeatureFlagsUpdatePayload) => Promise<FeatureFlags>;
+  narrowDrawer: NarrowDrawerState;
+  setNarrowDrawer: (drawer: NarrowDrawerState) => void;
+  settingsFocusSection: SettingsFocusSection | null;
+  navigateToSettingsSection: (section: SettingsFocusSection) => void;
+  clearSettingsFocusSection: () => void;
 
   hydrateWorkspace: (projectId?: string) => Promise<void>;
   applyWorkspace: (workspace: WorkspaceSnapshot) => void;
@@ -193,7 +226,8 @@ const ASSET_DOMAINS = new Set([
   'foreshadows',
   'timeline',
   'lore',
-  'character_states'
+  'character_states',
+  'writing_params'
 ]);
 
 export const useWorkspaceStore = create<WorkspaceStore>((set, get) => {
@@ -510,7 +544,67 @@ export const useWorkspaceStore = create<WorkspaceStore>((set, get) => {
       set({ studioLayout });
     },
     autoFollowCanvas: true,
-    setAutoFollowCanvas: (autoFollowCanvas) => set({ autoFollowCanvas }),
+    setAutoFollowCanvas: (autoFollowCanvas) =>
+      set((s) => ({
+        autoFollowCanvas,
+        featureFlags: s.featureFlags
+          ? { ...s.featureFlags, autoFollowCanvas }
+          : s.featureFlags
+      })),
+    polishIntensity: readStoredPolishIntensity(),
+    setPolishIntensity: (polishIntensity) => {
+      if (typeof window !== 'undefined') {
+        try {
+          window.localStorage.setItem(POLISH_INTENSITY_STORAGE_KEY, polishIntensity);
+        } catch {
+          // 忽略浏览器存储异常
+        }
+      }
+      set({ polishIntensity });
+    },
+    featureFlags: null,
+    featureFlagsLoading: false,
+    loadFeatureFlags: async (force = false) => {
+      const current = get();
+      if (!force && current.featureFlags) {
+        return current.featureFlags;
+      }
+      set({ featureFlagsLoading: true });
+      try {
+        const flags = await getFeatureFlags();
+        set({
+          featureFlags: flags,
+          featureFlagsLoading: false,
+          autoFollowCanvas:
+            typeof flags.autoFollowCanvas === 'boolean'
+              ? flags.autoFollowCanvas
+              : get().autoFollowCanvas
+        });
+        return flags;
+      } catch {
+        set({ featureFlagsLoading: false });
+        return get().featureFlags;
+      }
+    },
+    saveFeatureFlags: async (patch) => {
+      const updated = await updateFeatureFlags(patch);
+      set({
+        featureFlags: updated,
+        autoFollowCanvas:
+          typeof updated.autoFollowCanvas === 'boolean'
+            ? updated.autoFollowCanvas
+            : get().autoFollowCanvas
+      });
+      return updated;
+    },
+    narrowDrawer: 'none',
+    setNarrowDrawer: (narrowDrawer) => set({ narrowDrawer }),
+    settingsFocusSection: null,
+    navigateToSettingsSection: (section) => {
+      set({ settingsFocusSection: section });
+      get().navigateCanvas({ panel: 'settings' });
+    },
+    clearSettingsFocusSection: () => set({ settingsFocusSection: null }),
     queuedPrompt: null,
     sendPromptToAgent: (text, autoSend = true) => {
       const trimmed = text.trim();

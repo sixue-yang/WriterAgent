@@ -6,17 +6,23 @@
   --font-body: "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", Inter, system-ui, -apple-system, sans-serif;
   --font-mono: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace;
 
-  /* Light 主主题（Warm Paper，v1.1 生效） */
+  /* Light 主主题（Warm Paper 浅色暖纸，DESIGN.md v1.3.0） */
   --paper: #FBF9F5;
   --parchment: #F4F1EA;
   --card: #FFFFFF;
   --sunken: #F7F5F0;
   --track: #EFECE5;
+  --bubble-user: #E9E4DA;
 
   --ink: #1C1917;
   --ink-secondary: #57534E;
   --ink-muted: #6E6860;
   --ink-placeholder: #78716C;
+
+  /* v1.3 主按钮双主题反色 Token（彻底杜绝 .dark 下白底白字） */
+  --btn-primary-bg: #1C1917;
+  --btn-primary-hover: #292524;
+  --btn-primary-fg: #FFFFFF;
 
   --border: #E8E3D9;
   --border-strong: #DDD6C9;
@@ -45,7 +51,7 @@
   --locked-soft: #F5F3FF;
   --locked-border: #DDD6FE;
 
-  /* v1.2 红绿 Diff 语义色阶（WCAG AA ≥ 6.0:1）与段落脉冲高亮 */
+  /* v1.2/v1.3 红绿 Diff 语义色阶（WCAG AA ≥ 6.0:1）与段落脉冲高亮 */
   --diff-add-bg: #EAF6EF;
   --diff-add-strong: #C2E8D2;
   --diff-add-ink: #165B38;
@@ -54,30 +60,42 @@
   --diff-del-ink: #9F1239;
   --highlight-pulse: rgba(194, 89, 52, 0.18);
 
+  /* v1.3 滚动条与 Canvas / 图表语义色 */
+  --scrollbar-thumb: #D6CFC2;
+  --scrollbar-thumb-hover: #BDB5A6;
+  --canvas-edge: rgba(120, 113, 108, 0.35);
+  --canvas-label-bg: rgba(251, 249, 245, 0.92);
+  --chart-grid: #E8E3D9;
+
   /* 语义别名（与 tailwind.config.ts 精确对应） */
   --bg: var(--paper);
   --fg: var(--ink);
   --surface: var(--card);
 }
 
-/* Dark 预留主题（Warm Ink，v1.3 启用） */
+/* Dark 正式主题（Warm Ink 夜间墨纸，DESIGN.md v1.3.0） */
 .dark {
   --paper: #171513;
   --parchment: #1F1C19;
   --card: #24201C;
   --sunken: #2B2622;
   --track: #2F2A25;
+  --bubble-user: #312B25;
 
   --ink: #F5F2EC;
   --ink-secondary: #C7C0B6;
-  --ink-muted: #9E968B;
-  --ink-placeholder: #857D73;
+  --ink-muted: #A69E93;
+  --ink-placeholder: #948C82;
+
+  --btn-primary-bg: #F0EAE0;
+  --btn-primary-hover: #FFFFFF;
+  --btn-primary-fg: #171513;
 
   --border: #36302A;
   --border-strong: #474038;
 
-  --accent: #E07A54;
-  --accent-hover: #EB8C69;
+  --accent: #E68560;
+  --accent-hover: #F09673;
   --accent-soft: #3A241B;
   --accent-border: #63392A;
 
@@ -90,15 +108,15 @@
   --warn-soft: #332614;
   --warn-border: #5C431E;
 
-  --danger: #F43F5E;
-  --danger-hover: #E11D48;
+  --danger: #D93850;
+  --danger-hover: #E5485F;
   --danger-ink: #FDA4AF;
   --danger-soft: #38181F;
-  --danger-border: #632633;
+  --danger-border: #6B2837;
 
-  --locked: #A78BFA;
+  --locked: #C4B5FD;
   --locked-soft: #261E3B;
-  --locked-border: #473670;
+  --locked-border: #4C3A78;
 
   --diff-add-bg: #143022;
   --diff-add-strong: #1F4D35;
@@ -106,7 +124,13 @@
   --diff-del-bg: #3B171E;
   --diff-del-strong: #61222E;
   --diff-del-ink: #FDA4AF;
-  --highlight-pulse: rgba(224, 122, 84, 0.24);
+  --highlight-pulse: rgba(230, 133, 96, 0.26);
+
+  --scrollbar-thumb: #474038;
+  --scrollbar-thumb-hover: #5E564C;
+  --canvas-edge: rgba(199, 192, 182, 0.34);
+  --canvas-label-bg: rgba(23, 21, 19, 0.92);
+  --chart-grid: #36302A;
 }
 
 @layer base {
@@ -151,16 +175,26 @@
     color: var(--ink);
   }
 
+  .dark ::selection {
+    background-color: rgba(230, 133, 96, 0.26);
+    color: var(--ink);
+  }
+
   :focus-visible {
     outline: 2px solid rgba(194, 89, 52, 0.55);
     outline-offset: 2px;
   }
+
+  .dark :focus-visible {
+    outline: 2px solid rgba(230, 133, 96, 0.65);
+    outline-offset: 2px;
+  }
 }
 
-/* 温润细滚动条 */
+/* 温润细滚动条（双主题语义变量驱动） */
 * {
   scrollbar-width: thin;
-  scrollbar-color: #D6CFC2 transparent;
+  scrollbar-color: var(--scrollbar-thumb) transparent;
 }
 
 *::-webkit-scrollbar {
@@ -173,12 +207,12 @@
 }
 
 *::-webkit-scrollbar-thumb {
-  background-color: #D6CFC2;
+  background-color: var(--scrollbar-thumb);
   border-radius: 9999px;
 }
 
 *::-webkit-scrollbar-thumb:hover {
-  background-color: #BDB5A6;
+  background-color: var(--scrollbar-thumb-hover);
 }
 
 /* TipTap 纸感正文排版 */
@@ -244,7 +278,7 @@
   }
 }
 
-/* v1.2 0-Token 体检热点段落 2.5s 柔和脉冲高亮（UI-08 §2.1） */
+/* v1.2/v1.3 0-Token 体检与主编审稿热点段落 2.5s 柔和脉冲高亮 */
 @keyframes waParaHighlightPulse {
   0% {
     background-color: var(--highlight-pulse);

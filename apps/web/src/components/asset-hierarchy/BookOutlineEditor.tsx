@@ -234,7 +234,7 @@ export function BookOutlineEditor({ projectId, assetType = 'outline', assetId }:
                 <button
                   type="button"
                   onClick={() => loadAssetIntoLocal(activeAsset)}
-                  className="whitespace-nowrap rounded-lg bg-ink px-2.5 py-1 text-[11px] font-medium text-white transition hover:bg-[#292524]"
+                  className="whitespace-nowrap rounded-lg bg-btn-primary px-2.5 py-1 text-[11px] font-medium text-btn-primary-fg transition hover:bg-btn-primary-hover"
                 >
                   加载最新
                 </button>
@@ -280,7 +280,7 @@ export function BookOutlineEditor({ projectId, assetType = 'outline', assetId }:
                     onClick={() => void handleSave()}
                     disabled={saving || !isDirty}
                     title={saving ? '正在保存…' : !isDirty ? '暂无未保存修改' : '保存修改'}
-                    className="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-xl bg-ink px-3.5 py-1.5 text-xs font-medium text-white transition hover:bg-[#292524] disabled:cursor-not-allowed disabled:opacity-45"
+                    className="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-xl bg-btn-primary px-3.5 py-1.5 text-xs font-medium text-btn-primary-fg transition hover:bg-btn-primary-hover disabled:cursor-not-allowed disabled:opacity-45"
                   >
                     {saving ? <Loader2 size={13} className="animate-spin" /> : isDirty ? <Save size={13} /> : <Check size={13} />}
                     <span>{isDirty ? '保存' : '已保存'}</span>
