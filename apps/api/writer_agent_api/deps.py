@@ -9,12 +9,14 @@ from .knowledge import RealKnowledgeStore
 from .llm import DynamicLLMClient
 from .services.creation_service import CreationService
 from .services.diagnosis_service import DiagnosisService
+from .services.diff_service import DiffService
 from .services.export_service import ExportService
 from .services.gate_service import GateService
 from .services.material_library_service import MaterialLibraryService
 from .services.memory_sync_service import MemorySyncService
 from .services.revision_service import RevisionService
 from .services.summary_service import ChapterSummarizer
+from .services.txt_import_service import TxtImportService
 from .services.verify_service import ConsistencyVerifier
 from .services.workflow_service import WorkflowService
 from .services.workspace_service import WorkspaceService
@@ -140,8 +142,20 @@ def memory_sync_service() -> MemorySyncService:
 
 @lru_cache(maxsize=1)
 def export_service() -> ExportService:
-    """单章与整书 TXT/Markdown 导出服务单例。"""
-    return ExportService(workspace_service())
+    """单章、整书（TXT/MD/DOCX）、设定集（MD/JSON）与受控沙箱导出服务单例。"""
+    return ExportService(workspace_service(), runtime_root=runtime_dir())
+
+
+@lru_cache(maxsize=1)
+def diff_service() -> DiffService:
+    """段落级 Patch、红绿 Diff 计算、字数突降护栏与修订生命周期服务单例（v1.2 M2-2）。"""
+    return DiffService(workspace_service())
+
+
+@lru_cache(maxsize=1)
+def txt_import_service() -> TxtImportService:
+    """老书 .txt 自动分卷分章预览与单事务导入服务单例（v1.2 M2-4）。"""
+    return TxtImportService(workspace_service())
 
 
 def delete_project_cascade(project_id: str) -> None:

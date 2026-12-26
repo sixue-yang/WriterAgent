@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import logging
 import os
+import shutil
 import uuid
 from pathlib import Path
 
@@ -9,6 +10,7 @@ from fastapi import APIRouter, File, Form, Query, UploadFile
 from fastapi.responses import JSONResponse
 
 from ..deps import material_service, runtime_dir
+from ..services.export_service import sanitize_export_filename
 from ..schemas import (
     MaterialImportPathRequest,
     MaterialImportTextRequest,
@@ -105,6 +107,21 @@ async def save_upload_streaming(
     return tmp_path, total
 
 
+def sanitize_upload_filename(
+    raw_name: str | None,
+    *,
+    fallback_stem: str = "uploaded-file",
+    default_ext: str = "",
+) -> tuple[str, str]:
+    """Strip any directory components and sanitize illegal characters, returning (safe_filename, safe_stem)."""
+    leaf = str(raw_name or "").replace("\\", "/").split("/")[-1].strip()
+    ext = Path(leaf).suffix.lower() if leaf else default_ext
+    stem_raw = Path(leaf).stem if leaf else ""
+    safe_stem = sanitize_export_filename(stem_raw, fallback=fallback_stem)
+    safe_filename = f"{safe_stem}{ext}" if ext else safe_stem
+    return safe_filename, safe_stem
+
+
 def _coded_error(status_code: int, code: str, detail: str) -> JSONResponse:
     return JSONResponse(status_code=status_code, content={"detail": detail, "code": code})
 
@@ -193,13 +210,25 @@ async def import_upload(
     except UploadValidationError as exc:
         return exc.to_response()
 
+    safe_filename, _safe_stem = sanitize_upload_filename(
+        file.filename,
+        fallback_stem="uploaded-materials",
+        default_ext=".json",
+    )
+    staging_dir = (tmp_path.parent / f"stage-{uuid.uuid4().hex}").resolve()
+    staged_path = (staging_dir / safe_filename).resolve()
     try:
-        return material_service().import_file_path(str(tmp_path), project_id=project_id)
+        if not staged_path.is_relative_to(staging_dir) or staged_path.parent != staging_dir:
+            return _coded_error(400, "UPLOAD_INVALID_TYPE", "上传文件名包含非法路径字符。")
+        staging_dir.mkdir(parents=True, exist_ok=True)
+        shutil.move(str(tmp_path), str(staged_path))
+        return material_service().import_file_path(str(staged_path), project_id=project_id)
     except Exception as exc:
         logger.warning("Failed to parse uploaded material package", exc_info=True)
         return _coded_error(400, "MATERIAL_IMPORT_FAILED", f"素材包解析失败：{exc}")
     finally:
         tmp_path.unlink(missing_ok=True)
+        shutil.rmtree(staging_dir, ignore_errors=True)
 
 
 @router.post("/import-text", response_model=MaterialLibraryResponse, response_model_by_alias=True)

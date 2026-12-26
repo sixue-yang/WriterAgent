@@ -9,7 +9,7 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field
 
 from ..deps import style_service, workspace_service
-from .materials import UploadValidationError, save_upload_streaming
+from .materials import UploadValidationError, sanitize_upload_filename, save_upload_streaming
 
 router = APIRouter(prefix="/api/styles", tags=["styles"])
 
@@ -90,15 +90,24 @@ async def extract_upload(
 
     try:
         raw = tmp_path.read_bytes()
-        try:
-            text = raw.decode("utf-8")
-        except UnicodeDecodeError:
-            text = raw.decode("gb18030", errors="replace")
+        if raw.startswith((b"\xff\xfe", b"\xfe\xff")):
+            text = raw.decode("utf-16", errors="replace")
+        elif raw.startswith(b"\xef\xbb\xbf"):
+            text = raw.decode("utf-8-sig", errors="replace")
+        else:
+            try:
+                text = raw.decode("utf-8")
+            except UnicodeDecodeError:
+                text = raw.decode("gb18030", errors="replace")
 
-        stem = Path(file.filename or "作品样章").stem or "作品样章"
+        _safe_name, safe_stem = sanitize_upload_filename(
+            file.filename,
+            fallback_stem="作品样章",
+            default_ext=".txt",
+        )
         return style_service().extract_profile(
-            name=name.strip() or stem,
-            source_work=source_work.strip() or stem,
+            name=name.strip() or safe_stem,
+            source_work=source_work.strip() or safe_stem,
             sample_text=text,
             project_id=project_id.strip() or None,
             bind_to_project=bind_to_project,

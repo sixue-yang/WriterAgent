@@ -6,7 +6,7 @@ import sqlite3
 import uuid
 from typing import Any
 
-from fastapi import APIRouter, Body, Depends
+from fastapi import APIRouter, Body, Depends, Query
 from fastapi.responses import JSONResponse, StreamingResponse
 
 from ..deps import (
@@ -23,6 +23,7 @@ from ..deps import (
 )
 from ..llm import LlmError, require_llm_configured
 from ..services.creation_service import ChapterLockedError, CreationService, run_coro_blocking
+from ..services.workspace_service import _UNSET
 from ..schemas import (
     ChapterCreateRequest,
     ChapterReorderRequest,
@@ -33,6 +34,7 @@ from ..schemas import (
     ContextPreview,
     DiagnoseWorkflowRequest,
     DiagnoseWorkflowResponse,
+    ForeshadowEventResolveSyncRequest,
     ForeshadowingEventResponse,
     ForeshadowingTrackingResponse,
     FusionWorkflowRequest,
@@ -44,6 +46,8 @@ from ..schemas import (
     IssueModel,
     KnowledgeQueryRequest,
     KnowledgeQueryResponse,
+    LoreEntryCreateRequest,
+    LoreEntryUpsertRequest,
     MemorySyncStatusResponse,
     PhaseStatusResponse,
     ProjectCreateRequest,
@@ -52,6 +56,8 @@ from ..schemas import (
     StoryAssetCreateRequest,
     StoryAssetResponse,
     StoryAssetUpdateRequest,
+    TimelineEventCreateRequest,
+    TimelineEventUpsertRequest,
     VerifyResponse,
     WorkspaceContext,
     WorkspaceContextUpdateRequest,
@@ -83,9 +89,19 @@ def _hier_call(fn):
 
 
 @router.get("/workspace", response_model=WorkspaceResponse, response_model_by_alias=True)
-def get_workspace(project_id: str = "demo-project") -> WorkspaceResponse:
+def get_workspace(
+    project_id: str = "demo-project",
+    include_chapter_content: bool = Query(default=False),
+    includeChapterContent: bool | None = Query(default=None),
+) -> WorkspaceResponse:
+    effective_include = (
+        includeChapterContent if includeChapterContent is not None else include_chapter_content
+    )
     try:
-        return workspace_service().get_workspace(project_id)
+        return workspace_service().get_workspace(
+            project_id,
+            include_chapter_content=effective_include,
+        )
     except KeyError:
         return _not_found()  # type: ignore[return-value]
 
@@ -134,6 +150,7 @@ def create_chapter(project_id: str, request: ChapterCreateRequest) -> ChapterRes
             request.chapter_order,
             request.content,
             request.status,
+            volume_id=request.volume_id,
         )
     except KeyError:
         return _not_found()  # type: ignore[return-value]
@@ -142,6 +159,23 @@ def create_chapter(project_id: str, request: ChapterCreateRequest) -> ChapterRes
     if (chapter.content or "").strip():
         memory_sync_service().schedule(project_id, chapter.id, chapter.content)
     return chapter
+
+
+@router.get(
+    "/projects/{project_id}/chapters/{chapter_id}",
+    response_model=ChapterResponse,
+    response_model_by_alias=True,
+)
+def get_chapter_detail(project_id: str, chapter_id: str) -> ChapterResponse:
+    """按章懒加载完整正文与元数据（校验跨项目 IDOR 归属）。"""
+    try:
+        return workspace_service().get_chapter(project_id, chapter_id)
+    except KeyError:
+        logger.warning(
+            "security_guard_triggered guard=idor http_status=404 route=get_chapter project_id=%s",
+            project_id,
+        )
+        return _not_found()  # type: ignore[return-value]
 
 
 @router.post(
@@ -259,6 +293,7 @@ def update_chapter(project_id: str, chapter_id: str, request: ChapterUpdateReque
             prev_content = ws.get_chapter(project_id, chapter_id).content
         except KeyError:
             return _not_found()  # type: ignore[return-value]
+    volume_arg = request.volume_id if "volume_id" in request.model_fields_set else _UNSET
     try:
         updated = ws.update_chapter(
             project_id,
@@ -267,6 +302,7 @@ def update_chapter(project_id: str, chapter_id: str, request: ChapterUpdateReque
             request.status,
             request.title,
             request.chapter_order,
+            volume_id=volume_arg,
         )
     except KeyError:
         return _not_found()  # type: ignore[return-value]
@@ -564,12 +600,20 @@ def list_relationships(project_id: str):
 
 @router.post("/projects/{project_id}/relationships")
 def create_relationship(project_id: str, payload: dict = Body(...)):
-    return _hier_call(lambda: workspace_service().upsert_relationship(project_id, _hier_id("rel"), payload))
+    return _hier_call(
+        lambda: workspace_service().upsert_relationship(
+            project_id, _hier_id("rel"), payload, validate_constraints=True
+        )
+    )
 
 
 @router.put("/projects/{project_id}/relationships/{rel_id}")
 def update_relationship(project_id: str, rel_id: str, payload: dict = Body(...)):
-    return _hier_call(lambda: workspace_service().upsert_relationship(project_id, rel_id, payload))
+    return _hier_call(
+        lambda: workspace_service().upsert_relationship(
+            project_id, rel_id, payload, validate_constraints=True
+        )
+    )
 
 
 @router.delete("/projects/{project_id}/relationships/{rel_id}")
@@ -688,6 +732,8 @@ def _event_to_response(e: dict) -> ForeshadowingEventResponse:
         chapterOrder=e.get("chapter_order"),
         action=e.get("action", ""),
         description=e.get("description", ""),
+        foreshadowId=e.get("foreshadow_id"),
+        syncStatus=e.get("sync_status") or "pending",
     )
 
 
@@ -708,4 +754,134 @@ def get_foreshadowing(project_id: str) -> ForeshadowingTrackingResponse:
     return ForeshadowingTrackingResponse(
         events=[_event_to_response(e) for e in events],
         unresolved=[_event_to_response(e) for e in unresolved],
+    )
+
+
+# ─── v1.2 动态记忆、时间线、词条百科与伏笔审批（M2-1 / RFC §3.2 B） ────
+
+
+@router.get("/projects/{project_id}/character-states/effective")
+def list_effective_character_states(
+    project_id: str,
+    chapterOrder: int | None = Query(default=None),
+    chapter_order: int | None = Query(default=None),
+    characterIds: str | None = Query(default=None),
+    character_ids: str | None = Query(default=None),
+):
+    """返回截至第 N-1 章跨章实时回溯后的角色当前有效状态快照（隔离闪回章与死亡红标）。"""
+    effective_order = chapterOrder if chapterOrder is not None else chapter_order
+    raw_ids = characterIds if characterIds is not None else character_ids
+    parsed_ids = [item.strip() for item in (raw_ids or "").split(",") if item.strip()] or None
+    return _hier_call(
+        lambda: workspace_service().get_effective_character_states_before(
+            project_id,
+            target_chapter_order=effective_order,
+            character_ids=parsed_ids,
+        )
+    )
+
+
+@router.get("/projects/{project_id}/timeline")
+def list_timeline_events(
+    project_id: str,
+    chapterOrderMax: int | None = Query(default=None),
+    chapter_order_max: int | None = Query(default=None),
+):
+    """查询故事时间线事件列表（支持按最大章序防剧透过滤）。"""
+    effective_max = chapterOrderMax if chapterOrderMax is not None else chapter_order_max
+    return _hier_call(
+        lambda: workspace_service().list_timeline_events(project_id, chapter_order_max=effective_max)
+    )
+
+
+@router.post("/projects/{project_id}/timeline")
+def create_timeline_event(project_id: str, request: TimelineEventCreateRequest):
+    """新建故事时间线事件。"""
+    payload = request.model_dump(exclude_unset=True)
+    return _hier_call(
+        lambda: workspace_service().upsert_timeline_event(project_id, _hier_id("tl"), payload)
+    )
+
+
+@router.put("/projects/{project_id}/timeline/{event_id}")
+def update_timeline_event(project_id: str, event_id: str, request: TimelineEventUpsertRequest):
+    """更新故事时间线事件（校验跨项目 IDOR）。"""
+    payload = request.model_dump(exclude_unset=True)
+    return _hier_call(
+        lambda: workspace_service().upsert_timeline_event(project_id, event_id, payload)
+    )
+
+
+@router.delete("/projects/{project_id}/timeline/{event_id}")
+def remove_timeline_event(project_id: str, event_id: str):
+    """删除故事时间线事件（校验跨项目 IDOR）。"""
+    return _hier_call(
+        lambda: (workspace_service().delete_timeline_event(project_id, event_id), {"status": "ok"})[1]
+    )
+
+
+@router.get("/projects/{project_id}/lore")
+def list_lore_entries(
+    project_id: str,
+    category: str = Query(default=""),
+    q: str = Query(default=""),
+    coreOnly: bool | None = Query(default=None),
+    core_only: bool = Query(default=False),
+    limit: int = Query(default=50, ge=1, le=200),
+):
+    """查询或检索结构化世界词条百科（q 非空时走双路直击 + FTS5 trigram 排序）。"""
+    effective_core_only = coreOnly if coreOnly is not None else core_only
+    return _hier_call(
+        lambda: workspace_service().list_lore_entries(
+            project_id,
+            category=category,
+            query=q,
+            core_only=effective_core_only,
+            limit=limit,
+        )
+    )
+
+
+@router.post("/projects/{project_id}/lore")
+def create_lore_entry(project_id: str, request: LoreEntryCreateRequest):
+    """新建世界词条（强校验 6 项分类白名单，非法返 400 LORE_INVALID_CATEGORY，同步更新 FTS5）。"""
+    payload = request.model_dump(exclude_unset=True)
+    return _hier_call(
+        lambda: workspace_service().upsert_lore_entry(project_id, _hier_id("lore"), payload)
+    )
+
+
+@router.put("/projects/{project_id}/lore/{entry_id}")
+def update_lore_entry(project_id: str, entry_id: str, request: LoreEntryUpsertRequest):
+    """更新世界词条（校验跨项目 IDOR 与分类白名单，同步更新 FTS5）。"""
+    payload = request.model_dump(exclude_unset=True)
+    return _hier_call(
+        lambda: workspace_service().upsert_lore_entry(project_id, entry_id, payload)
+    )
+
+
+@router.delete("/projects/{project_id}/lore/{entry_id}")
+def remove_lore_entry(project_id: str, entry_id: str):
+    """删除世界词条并同步清理 FTS5 索引（校验跨项目 IDOR）。"""
+    return _hier_call(
+        lambda: (workspace_service().delete_lore_entry(project_id, entry_id), {"status": "ok"})[1]
+    )
+
+
+@router.post("/projects/{project_id}/foreshadowing-events/{event_id}/resolve-sync")
+def resolve_foreshadow_event_sync(
+    project_id: str,
+    event_id: str,
+    request: ForeshadowEventResolveSyncRequest,
+):
+    """人工审批 pending 伏笔事件（confirm_resolve / mark_advancing / link / promote / ignore）。"""
+    return _hier_call(
+        lambda: workspace_service().resolve_foreshadow_event_sync(
+            project_id,
+            event_id,
+            request.action,
+            foreshadow_id=request.foreshadow_id,
+            title=request.title,
+            layer=request.layer,
+        )
     )

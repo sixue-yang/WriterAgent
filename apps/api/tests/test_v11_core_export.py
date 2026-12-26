@@ -414,9 +414,9 @@ def test_locked_chapter_guard_all_paths_and_unlock():
     )
     assert rev_record["ok"] is True
 
-    # Verify original content untouched
+    # Verify original content untouched (v1.2 default lazy load: activeChapter carries full content)
     ws_after = client.get("/api/workspace", params={"project_id": pid}).json()
-    assert ws_after["chapters"][0]["content"] == "不可篡改的定稿正文。"
+    assert ws_after["activeChapter"]["content"] == "不可篡改的定稿正文。"
 
     # 7) Explicit unlock via PATCH /chapters/{cid} with status="revised" succeeds
     r_unlock = client.patch(f"/api/projects/{pid}/chapters/{cid}", json={"status": "revised"})
@@ -678,10 +678,14 @@ def test_cross_project_idor_isolation():
         f"/api/projects/{pid_a}/characters",
         json={"name": "林栖A", "storyRole": "protagonist"},
     ).json()
+    char_a2 = client.post(
+        f"/api/projects/{pid_a}/characters",
+        json={"name": "沈砚A", "storyRole": "deuteragonist"},
+    ).json()
     vol_a = client.post(f"/api/projects/{pid_a}/volumes", json={"title": "A的第一卷"}).json()
     rel_a = client.post(
         f"/api/projects/{pid_a}/relationships",
-        json={"characterIdA": char_a["id"], "characterIdB": char_a["id"], "relType": "镜像"},
+        json={"characterIdA": char_a["id"], "characterIdB": char_a2["id"], "relType": "搭档"},
     ).json()
     fore_a = client.post(
         f"/api/projects/{pid_a}/foreshadows",
@@ -725,11 +729,11 @@ def test_cross_project_idor_isolation():
         resp = client.request(method, path, json=body)
         assert resp.status_code == 404, f"IDOR {method} {path} returned {resp.status_code}: {resp.text}"
 
-    # Confirm Project A's character and chapter are completely intact
+    # Confirm Project A's characters and chapter are completely intact
     chars_a = client.get(f"/api/projects/{pid_a}/characters").json()
-    assert len(chars_a) == 1
-    assert chars_a[0]["name"] == "林栖A"
-    assert chars_a[0]["projectId"] == pid_a
+    assert len(chars_a) == 2
+    assert any(c["name"] == "林栖A" for c in chars_a)
+    assert all(c["projectId"] == pid_a for c in chars_a)
 
 
 # ── AC-26: Cross-DB + filesystem cascade delete ──
@@ -925,8 +929,8 @@ def test_book_and_chapter_export_txt_md_volumes_empty_and_cors():
     assert r_empty.status_code == 400
     assert r_empty.json()["code"] == "EXPORT_EMPTY_BOOK"
 
-    # Invalid format -> 400 EXPORT_INVALID_FORMAT
-    r_fmt = client.get(f"/api/projects/{empty_pid}/export", params={"format": "docx"})
+    # Invalid format -> 400 EXPORT_INVALID_FORMAT (v1.2 supports txt/md/docx; pdf remains unsupported)
+    r_fmt = client.get(f"/api/projects/{empty_pid}/export", params={"format": "pdf"})
     assert r_fmt.status_code == 400
     assert r_fmt.json()["code"] == "EXPORT_INVALID_FORMAT"
 

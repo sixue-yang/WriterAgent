@@ -74,9 +74,15 @@ FRIENDLY_TOOL_TITLES: dict[str, str] = {
     "upsert_volume": "写入/更新卷纲",
     "upsert_chapter_outline": "写入/更新章纲",
     "upsert_foreshadow": "写入/更新伏笔",
+    "upsert_timeline_event": "写入/更新故事时间线",
+    "list_timeline_events": "查询故事时间线",
+    "upsert_lore_entry": "写入/更新世界词条",
+    "search_lore_entries": "检索世界词条百科",
+    "get_effective_character_states": "回溯角色当前有效状态",
     "read_chapter": "读取章节正文与章纲",
     "save_chapter_draft": "保存章节正文草稿",
     "save_chapter_revision": "保存章节去AI味修订稿",
+    "patch_chapter_segment": "局部精修章节段落",
     "get_writing_brief": "装配写前长篇创作记忆",
     "sync_chapter_memory": "同步写后摘要与角色状态",
     "search_materials": "检索网文描写素材库",
@@ -85,6 +91,7 @@ FRIENDLY_TOOL_TITLES: dict[str, str] = {
     "extract_style_profile": "提取作品风格包",
     "get_style_guide": "读取本书风格锚点与范例",
     "scan_text_deai": "0-Token 风格与 AI 味体检",
+    "export_project": "导出书稿或设定集",
     "skill": "按需加载阶段技能",
 }
 
@@ -97,10 +104,79 @@ MUTATING_TOOLS: dict[str, str] = {
     "upsert_volume": "volume",
     "upsert_chapter_outline": "chapter_outline",
     "upsert_foreshadow": "foreshadow",
+    "upsert_timeline_event": "timeline",
+    "upsert_lore_entry": "lore",
     "save_chapter_draft": "chapter",
-    "save_chapter_revision": "chapter",
+    "save_chapter_revision": "revision",
+    "patch_chapter_segment": "revision",
     "sync_chapter_memory": "character_state",
 }
+
+TOOL_DOMAINS: dict[str, list[str]] = {
+    "create_project": ["project"],
+    "update_project_meta": ["project"],
+    "upsert_story_spec": ["story_assets"],
+    "upsert_character": ["characters"],
+    "upsert_relationship": ["relationships"],
+    "upsert_volume": ["volumes"],
+    "upsert_chapter_outline": ["chapters", "chapter_outlines"],
+    "upsert_foreshadow": ["foreshadows"],
+    "upsert_timeline_event": ["timeline"],
+    "upsert_lore_entry": ["lore"],
+    "save_chapter_draft": ["chapters"],
+    "save_chapter_revision": ["revisions"],
+    "patch_chapter_segment": ["revisions"],
+    "sync_chapter_memory": ["character_states", "foreshadows"],
+}
+
+
+def build_workspace_update_event(
+    short_name: str,
+    parsed: dict[str, Any] | None,
+    *,
+    failed: bool = False,
+) -> dict[str, Any] | None:
+    """Build a lightweight (<512B typical, <2KB max) SSE workspace_update domain event (AUD-05 / RFC §3.4)."""
+    # Special case: save_chapter_draft triggered WORD_COUNT_DROP_GUARD -> created a pending revision
+    if short_name == "save_chapter_draft" and parsed and parsed.get("code") == "WORD_COUNT_DROP_GUARD":
+        return {
+            "type": "workspace_update",
+            "kind": "revision",
+            "domains": ["revisions"],
+            "targetId": str(parsed.get("revisionId") or ""),
+            "targetTitle": "",
+        }
+    if failed:
+        return None
+    kind = MUTATING_TOOLS.get(short_name)
+    base_domains = TOOL_DOMAINS.get(short_name)
+    if not kind or not base_domains:
+        return None
+
+    domains = list(base_domains)
+    if short_name == "patch_chapter_segment":
+        if parsed and parsed.get("applied") is True:
+            kind = "chapter"
+            domains = ["chapters", "revisions"]
+        else:
+            kind = "revision"
+            domains = ["revisions"]
+    elif short_name == "save_chapter_revision":
+        if parsed and parsed.get("appliedToChapter") is True:
+            kind = "chapter"
+            domains = ["chapters", "revisions"]
+        else:
+            kind = "revision"
+            domains = ["revisions"]
+
+    target_id, target_title = _extract_tool_target(parsed)
+    return {
+        "type": "workspace_update",
+        "kind": kind,
+        "domains": domains,
+        "targetId": target_id[:120],
+        "targetTitle": target_title[:120],
+    }
 
 _CHILD_ENV_ALLOWLIST = frozenset({
     "PATH",
@@ -412,11 +488,21 @@ def _summarize_tool_result(
         return f"章纲「{parsed.get('chapterTitle', '')}」已同步", parsed
     if "foreshadow" in parsed and isinstance(parsed["foreshadow"], dict):
         return f"伏笔「{parsed['foreshadow'].get('title', '')}」已同步", parsed
+    if "timelineEvent" in parsed and isinstance(parsed["timelineEvent"], dict):
+        return f"时间线「{parsed['timelineEvent'].get('title', '')}」已同步", parsed
+    if "loreEntry" in parsed and isinstance(parsed["loreEntry"], dict):
+        return f"词条「{parsed['loreEntry'].get('name', '')}」已同步", parsed
+    if "revision" in parsed and isinstance(parsed["revision"], dict):
+        rev = parsed["revision"]
+        status_label = "已应用" if parsed.get("applied") else "已转待审修订"
+        return f"局部精修{status_label}（{rev.get('id', '')}）", parsed
     if "chapter" in parsed and isinstance(parsed["chapter"], dict):
         ch = parsed["chapter"]
         return f"《{ch.get('title', '')}》（{ch.get('wordCount', 0)} 字）", parsed
     if "revisionId" in parsed:
         return f"修订已保存（{parsed.get('wordCount', 0)} 字）", parsed
+    if "filename" in parsed and "filePath" in parsed:
+        return f"已导出 {parsed['filename']}（{parsed.get('totalChars', 0)} 字）", parsed
     if "hits" in parsed and isinstance(parsed["hits"], list):
         return f"命中 {len(parsed['hits'])} 条参考素材", parsed
     if "profile" in parsed and isinstance(parsed["profile"], dict):
@@ -468,9 +554,23 @@ def _extract_tool_target(parsed: dict[str, Any] | None) -> tuple[str, str]:
     if "foreshadow" in parsed and isinstance(parsed["foreshadow"], dict):
         f = parsed["foreshadow"]
         return str(f.get("id") or ""), str(f.get("title") or "")
+    if "timelineEvent" in parsed and isinstance(parsed["timelineEvent"], dict):
+        t = parsed["timelineEvent"]
+        return str(t.get("id") or ""), str(t.get("title") or "")
+    if "loreEntry" in parsed and isinstance(parsed["loreEntry"], dict):
+        l = parsed["loreEntry"]
+        return str(l.get("id") or ""), str(l.get("name") or "")
+    if "revision" in parsed and isinstance(parsed["revision"], dict):
+        rev = parsed["revision"]
+        ch_obj = parsed.get("chapter") if isinstance(parsed.get("chapter"), dict) else None
+        if parsed.get("applied") and ch_obj and ch_obj.get("id"):
+            return str(ch_obj.get("id") or ""), str(ch_obj.get("title") or "")
+        return str(rev.get("chapterId") or rev.get("id") or ""), ""
     if "chapter" in parsed and isinstance(parsed["chapter"], dict):
         ch = parsed["chapter"]
         return str(ch.get("id") or ""), str(ch.get("title") or "")
+    if "revisionId" in parsed:
+        return str(parsed.get("chapterId") or parsed.get("revisionId") or ""), ""
     if "asset" in parsed and isinstance(parsed["asset"], dict):
         a = parsed["asset"]
         return str(a.get("id") or ""), str(a.get("title") or "")
@@ -592,6 +692,9 @@ class DshRunner:
             lock = self._turn_locks.get(key)
             return bool(lock is not None and lock.locked())
 
+    def is_turn_active(self, project_id: str, conversation_id: str) -> bool:
+        return self.is_turn_in_progress(project_id, conversation_id)
+
     async def acquire_turn_lock(self, project_id: str, conversation_id: str) -> asyncio.Lock:
         """Non-blocking acquire of the per-conversation turn lock; raises DshTurnConflictError if busy."""
         lock = self.get_turn_lock(project_id, conversation_id)
@@ -703,31 +806,101 @@ class DshRunner:
         except Exception:
             logger.debug("Could not persist last_turn_state", exc_info=True)
 
-    def _capture_creation_state(self, project_id: str) -> dict[str, Any]:
+    def _capture_creation_state(
+        self,
+        project_id: str,
+        *,
+        active_chapter_id: str | None = None,
+    ) -> dict[str, Any]:
         proj = self._ws.get_project(project_id)
         assets = self._ws.list_story_assets(project_id)
         wb_parts = [str(a.content or "").strip() for a in assets if a.type == "worldbuilding" and str(a.content or "").strip()]
         worldbuilding = "\n".join(wb_parts)[:350]
-        chars = []
-        for c in self._ws.list_characters(project_id)[:12]:
-            chars.append(
-                {
-                    "id": str(c.get("id") or ""),
-                    "name": str(c.get("name") or "").strip(),
-                    "role": str(c.get("storyRole") or "").strip(),
-                    "func": str(c.get("primaryFunction") or "").strip()[:60],
-                    "goal": str(c.get("externalGoal") or "").strip()[:60],
-                }
-            )
+
+        # S-03: Prioritize all protagonists + active chapter outline participants before filling up to 12
+        all_chars = self._ws.list_characters(project_id)
+        participant_tokens: set[str] = set()
+        active_volume_id: str | None = None
+        if active_chapter_id:
+            try:
+                active_ch = self._ws.get_chapter(project_id, active_chapter_id)
+                active_volume_id = active_ch.volume_id
+            except KeyError:
+                active_volume_id = None
+            try:
+                outline = self._ws.get_chapter_outline(active_chapter_id, project_id=project_id)
+                if isinstance(outline, dict):
+                    for p in outline.get("participants") or []:
+                        tok = str(p or "").strip().lower()
+                        if tok:
+                            participant_tokens.add(tok)
+            except Exception:
+                logger.debug("Could not load chapter outline for S-03 priority", exc_info=True)
+
+        prioritized_chars: list[dict[str, Any]] = []
+        seen_char_ids: set[str] = set()
+
+        def _append_char(c: dict[str, Any]) -> None:
+            cid = str(c.get("id") or "")
+            if cid and cid in seen_char_ids:
+                return
+            if cid:
+                seen_char_ids.add(cid)
+            prioritized_chars.append(c)
+
+        for c in all_chars:
+            if str(c.get("storyRole") or "").strip().lower() == "protagonist":
+                _append_char(c)
+        if participant_tokens:
+            for c in all_chars:
+                cid = str(c.get("id") or "").strip().lower()
+                cname = str(c.get("name") or "").strip().lower()
+                aliases = {str(a or "").strip().lower() for a in (c.get("aliases") or []) if str(a or "").strip()}
+                if cid in participant_tokens or cname in participant_tokens or (aliases & participant_tokens):
+                    _append_char(c)
+        for c in all_chars:
+            if len(prioritized_chars) >= 12:
+                break
+            _append_char(c)
+
+        chars = [
+            {
+                "id": str(c.get("id") or ""),
+                "name": str(c.get("name") or "").strip(),
+                "role": str(c.get("storyRole") or "").strip(),
+                "func": str(c.get("primaryFunction") or "").strip()[:60],
+                "goal": str(c.get("externalGoal") or "").strip()[:60],
+            }
+            for c in prioritized_chars[:12]
+        ]
+
+        # S-03: Prioritize active chapter's volume before filling up to 8
+        all_vols = self._ws.list_volumes(project_id)
+        prioritized_vols: list[dict[str, Any]] = []
+        if active_volume_id:
+            for v in all_vols:
+                if str(v.get("id") or "") == active_volume_id:
+                    prioritized_vols.append(v)
+                    break
+        seen_vol_ids = {str(v.get("id") or "") for v in prioritized_vols}
+        for v in all_vols:
+            if len(prioritized_vols) >= 8:
+                break
+            vid = str(v.get("id") or "")
+            if vid not in seen_vol_ids:
+                prioritized_vols.append(v)
+                seen_vol_ids.add(vid)
+
         vols = [
             {
                 "id": str(v.get("id") or ""),
                 "title": str(v.get("title") or "").strip()[:60],
                 "goal": str(v.get("volumeGoal") or "").strip()[:60],
+                "isActive": bool(active_volume_id and str(v.get("id") or "") == active_volume_id),
             }
-            for v in self._ws.list_volumes(project_id)[:8]
+            for v in prioritized_vols
         ]
-        chapters = self._ws.list_chapters(project_id)
+        chapters = self._ws.list_chapters(project_id, include_content=False)
         written_cnt = sum(1 for ch in chapters if (ch.word_count or 0) > 0)
         return {
             "name": proj.name,
@@ -736,7 +909,9 @@ class DshRunner:
             "storyCore": (proj.story_core or "")[:400],
             "worldbuilding": worldbuilding,
             "characters": chars,
+            "totalCharacterCount": len(all_chars),
             "volumes": vols,
+            "totalVolumeCount": len(all_vols),
             "chapterCount": len(chapters),
             "chapterTitles": [ch.title for ch in chapters[-5:]],
             "writtenChapterCount": written_cnt,
@@ -882,8 +1057,9 @@ class DshRunner:
         conversation_id: str = "",
     ) -> str:
         lines: list[str] = ["[当前工作区上下文]"]
+        chapter_id = getattr(context, "chapter_id", None)
         try:
-            curr_state = self._capture_creation_state(project_id)
+            curr_state = self._capture_creation_state(project_id, active_chapter_id=chapter_id)
             prev_state = self._get_last_turn_state(conversation_id)
             lines.append(f"- project_id: {project_id}")
             lines.append(f"- 书名: {curr_state['name']}")
@@ -903,16 +1079,21 @@ class DshRunner:
             lines.append(f"- ② 世界观规则 [{step2_tag}]: {wb_preview}")
             if curr_state["characters"]:
                 char_bits = []
-                for c in curr_state["characters"][:8]:
+                for c in curr_state["characters"][:12]:
                     meta = "/".join(x for x in (c["role"], c["func"] or c["goal"]) if x)
                     char_bits.append(f"{c['name']}({meta})" if meta else c["name"])
-                lines.append(f"- ③ 核心角色 [已确认 · {len(curr_state['characters'])}人]: " + "、".join(char_bits))
+                total_chars_cnt = int(curr_state.get("totalCharacterCount") or len(curr_state["characters"]))
+                lines.append(f"- ③ 核心与活跃角色 [已确认 · {total_chars_cnt}人]: " + "、".join(char_bits))
             else:
                 lines.append("- ③ 核心角色 [待定]")
-            vol_cnt = len(curr_state["volumes"])
+            vol_cnt = int(curr_state.get("totalVolumeCount") or len(curr_state["volumes"]))
             ch_cnt = curr_state["chapterCount"]
             step4_tag = "已确认" if (vol_cnt > 0 or ch_cnt > 0) else "待定"
-            vol_titles = "、".join(v["title"] for v in curr_state["volumes"][:3] if v["title"])
+            vol_titles = "、".join(
+                (f"{v['title']}[当前卷]" if v.get("isActive") else v["title"])
+                for v in curr_state["volumes"][:4]
+                if v["title"]
+            )
             lines.append(
                 f"- ④ 卷纲与章纲 [{step4_tag}]: {vol_cnt} 卷"
                 + (f"（{vol_titles}）" if vol_titles else "")
@@ -965,7 +1146,7 @@ class DshRunner:
         return "\n".join(lines)
 
     def _workspace_snapshot(self, project_id: str) -> dict[str, Any]:
-        snap = self._ws.get_workspace(project_id)
+        snap = self._ws.get_workspace(project_id, include_chapter_content=False)
         return snap.model_dump(by_alias=True)
 
     async def stream_turn(
@@ -1150,7 +1331,8 @@ class DshRunner:
                         )
                         if parsed and parsed.get("ok") is False:
                             failed = True
-                        mutating_kind = MUTATING_TOOLS.get(short_name) if not failed else None
+                        update_event = build_workspace_update_event(short_name, parsed, failed=failed)
+                        mutating_kind = update_event["kind"] if update_event else None
                         target_id, target_title = _extract_tool_target(parsed)
                         yield {
                             "type": "tool_result",
@@ -1163,15 +1345,8 @@ class DshRunner:
                             "targetId": target_id,
                             "targetTitle": target_title,
                         }
-                        if mutating_kind:
-                            try:
-                                yield {
-                                    "type": "workspace_update",
-                                    "kind": mutating_kind,
-                                    "workspace": self._workspace_snapshot(project_id),
-                                }
-                            except Exception:
-                                logger.warning("Failed to build workspace snapshot after %s", short_name, exc_info=True)
+                        if update_event is not None:
+                            yield update_event
                         continue
 
                     if ev_type == "final":
