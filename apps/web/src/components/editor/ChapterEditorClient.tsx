@@ -15,6 +15,7 @@ import {
   ClipboardCheck,
   Crosshair,
   Download,
+  FileCheck2,
   FileDiff,
   FileText,
   History,
@@ -28,6 +29,7 @@ import {
   Save,
   ScanSearch,
   Send,
+  SlidersHorizontal,
   Sparkles,
   WandSparkles,
   X
@@ -39,7 +41,9 @@ import {
   emitLocalEvent,
   getChapterMemorySyncStatus,
   getChapterSummary,
+  getProjectStyleBinding,
   getReadableErrorMessage,
+  getWritingParams,
   isApiError,
   knowledgeQuery,
   listForeshadowing,
@@ -64,15 +68,94 @@ import {
   formatRevisionStatusMeta,
   splitNonEmptyParagraphs
 } from '@/components/diff/RevisionDiffPanel';
-import type { ChapterSummary, MemorySyncStatus, RevisionRecordSummary } from '@/types/workspace';
+import { EditorReviewDrawer } from '@/components/editor/EditorReviewDrawer';
+import type {
+  ChapterSummary,
+  MemorySyncStatus,
+  PolishIntensity,
+  RevisionRecordSummary,
+  WritingParams
+} from '@/types/workspace';
 
 type ChapterStatus = ChapterSummary['status'];
 type SaveStatus = 'saved' | 'dirty' | 'saving' | 'error' | 'locked';
 type AiFeature = 'summary' | 'consistency' | 'qa' | 'diagnose' | 'fusion';
 type DrawerErrorState = {
-  kind: 'unconfigured' | 'unsupported' | 'error';
+  kind: 'unconfigured' | 'unsupported' | 'feature_disabled' | 'error';
   message: string;
 };
+
+export const POLISH_INTENSITY_OPTIONS: ReadonlyArray<{
+  value: PolishIntensity;
+  label: string;
+  fullLabel: string;
+  hint: string;
+}> = [
+  {
+    value: 'light',
+    label: '轻度',
+    fullLabel: '轻度去 AI 味',
+    hint: '仅去 AI 味套话，尽量保留原句'
+  },
+  {
+    value: 'medium',
+    label: '中度',
+    fullLabel: '中度增文笔',
+    hint: '融入素材描写技法，提升画面感'
+  },
+  {
+    value: 'deep',
+    label: '深度',
+    fullLabel: '深度贴风格',
+    hint: '强对齐风格包节奏与文风（严守五条剧情事实红线）'
+  }
+];
+
+/** PMO QA 审计 G-02 锁定：编辑器目标字数进度条超长警示阈值为 > 130%（保留 30% 爆更弹性空间）。 */
+export const WORD_PROGRESS_OVER_THRESHOLD_PCT = 130;
+
+const POV_LABELS: Record<string, string> = {
+  first_person: '第一人称',
+  third_limited: '有限第三人称',
+  multi_pov: '多视角'
+};
+
+const PACING_LABELS: Record<string, string> = {
+  qidian_deep: '起点深沉铺垫',
+  fanqie_fast: '番茄快节奏',
+  jjwxc_emotion: '晋江情感流',
+  custom: '自定义节奏'
+};
+
+/** 计算编辑器顶栏目标字数进度微条语义色与悬停提示（UI-17 §4.2 · OPS C-68 · G-02）。 */
+export function computeWordProgressMeta(
+  wordCount: number,
+  params?: Partial<WritingParams> | null
+): {
+  current: number;
+  target: number;
+  pct: number;
+  clampedPct: number;
+  barColorClass: string;
+  tooltipText: string;
+} {
+  const target = Math.max(500, Number(params?.targetWordsPerChapter ?? 3000) || 3000);
+  const current = Math.max(0, wordCount);
+  const pct = Math.round((current / target) * 100);
+  const clampedPct = Math.min(100, Math.max(0, pct));
+  const barColorClass =
+    pct > WORD_PROGRESS_OVER_THRESHOLD_PCT
+      ? 'bg-warn'
+      : pct >= 90
+        ? 'bg-success'
+        : 'bg-accent/70';
+  const povLabel = POV_LABELS[params?.povMode ?? 'third_limited'] ?? '有限第三人称';
+  const pacingLabel = PACING_LABELS[params?.platformPacing ?? 'custom'] ?? '自定义节奏';
+  const overSuffix =
+    pct > WORD_PROGRESS_OVER_THRESHOLD_PCT ? ' · 已超出目标字数，注意节奏紧凑' : '';
+  const tooltipText = `目标 ${target.toLocaleString()} 字（已达 ${pct}%）· ${povLabel} · ${pacingLabel}${overSuffix}`;
+  return { current, target, pct, clampedPct, barColorClass, tooltipText };
+}
 
 export type LocalChapterDraft = {
   content: string;
@@ -425,6 +508,12 @@ export function ChapterEditorClient() {
     patchLocalChapterContent,
     revisionVersion,
     bumpRevisionVersion,
+    assetVersion,
+    polishIntensity,
+    setPolishIntensity,
+    featureFlags,
+    loadFeatureFlags,
+    navigateToSettingsSection,
     setChapter,
     setSelection,
     clearSelection,
@@ -523,6 +612,13 @@ export function ChapterEditorClient() {
   const [isForeshadowingOpen, setIsForeshadowingOpen] = useState(false);
   const [foreshadowingData, setForeshadowingData] = useState<ForeshadowingTracking | null>(null);
   const [foreshadowingLoading, setForeshadowingLoading] = useState(false);
+
+  // v1.3：网文创作参数（目标字数进度条）、绑定风格包摘要、主编审稿抽屉与复审引导
+  const [effectiveWritingParams, setEffectiveWritingParams] = useState<WritingParams | null>(null);
+  const [boundStyleName, setBoundStyleName] = useState<string | null>(null);
+  const [isReviewDrawerOpen, setIsReviewDrawerOpen] = useState(false);
+  const [reviewNeedsReCheck, setReviewNeedsReCheck] = useState(false);
+  const diffFromReviewRef = useRef(false);
 
   // Refs 用于防竞态、防抖与稳定回调
   const loadedChapterIdRef = useRef<string | null>(null);
@@ -688,6 +784,39 @@ export function ChapterEditorClient() {
     void refreshChapterRevisions();
   }, [refreshChapterRevisions, revisionVersion, workspace?.revisions]);
 
+  // v1.3：懒加载 Feature Flags、当前章节生效网文创作参数与项目绑定风格包名
+  useEffect(() => {
+    void loadFeatureFlags();
+  }, [loadFeatureFlags]);
+
+  useEffect(() => {
+    let cancelled = false;
+    if (!context.projectId) {
+      setEffectiveWritingParams(null);
+      setBoundStyleName(null);
+      return;
+    }
+    void getWritingParams(context.projectId, activeChapterId ?? undefined)
+      .then((res) => {
+        if (!cancelled) setEffectiveWritingParams(res.effectiveParams);
+      })
+      .catch(() => {
+        // 后端尚未启动或旧版本时静默回退默认 3000 字
+      });
+    void getProjectStyleBinding(context.projectId)
+      .then((binding) => {
+        if (!cancelled) {
+          setBoundStyleName(binding?.enabled ? (binding.profile?.name ?? null) : null);
+        }
+      })
+      .catch(() => {
+        if (!cancelled) setBoundStyleName(null);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [activeChapterId, assetVersion, context.projectId]);
+
   // 切章 / 空章强制同步内容，彻底消灭“有字章切空章残留上章正文”
   useEffect(() => {
     if (!editor) return;
@@ -763,6 +892,9 @@ export function ChapterEditorClient() {
       setToolsError(null);
       setDeAiScan(null);
       setDiffRevision(null);
+      setIsReviewDrawerOpen(false);
+      setReviewNeedsReCheck(false);
+      diffFromReviewRef.current = false;
       setConsistencyLoading(false);
       setQaLoading(false);
       setForeshadowingLoading(false);
@@ -892,10 +1024,21 @@ export function ChapterEditorClient() {
         });
         return { kind: 'unsupported', message: readable };
       }
+      if (code === 'FEATURE_DISABLED') {
+        showToast(readable, {
+          type: 'warning',
+          duration: 6500,
+          action: {
+            label: '去功能开关',
+            onClick: () => navigateToSettingsSection('feature-flags')
+          }
+        });
+        return { kind: 'feature_disabled', message: readable };
+      }
       showToast(readable, { type: 'error' });
       return { kind: 'error', message: readable };
     },
-    [requestOpenLlmSettings, showToast]
+    [navigateToSettingsSection, requestOpenLlmSettings, showToast]
   );
 
   const persistChapter = useCallback(
@@ -1470,11 +1613,19 @@ export function ChapterEditorClient() {
         paragraphIndex: opts.paragraphIndex,
         selectedText: opts.targetText
       });
+      const intensityMeta =
+        POLISH_INTENSITY_OPTIONS.find((opt) => opt.value === polishIntensity) ??
+        POLISH_INTENSITY_OPTIONS[1];
       const paraLabel = ctx.paragraphIndex ? `第 ${ctx.paragraphIndex} 段` : '选中片段';
       const sections: string[] = [
-        `请针对《${activeChapter.title}》(chapter_id=${activeChapter.id})的${paraLabel}做精准去 AI 味与节奏精修，并调用 patch_chapter_segment(..., apply_mode="candidate") 生成待审候选修订稿（严禁直接覆盖整章）。`,
+        `请针对《${activeChapter.title}》(chapter_id=${activeChapter.id})的${paraLabel}做精准去 AI 味与节奏精修（润色力度：${intensityMeta.fullLabel} — ${intensityMeta.hint}），并调用 patch_chapter_segment(..., apply_mode="candidate") 生成待审候选修订稿（严禁直接覆盖整章）。`,
         '【硬性约束】仅重写目标段内容，下方提供的上下文仅供衔接人称、语气与场景，严禁改动上下文任何一字。'
       ];
+      if (polishIntensity === 'deep') {
+        sections.push(
+          '【深度贴风格五禁改红线】① 禁改既定事实与时间线；② 禁改已埋伏笔与关键道具；③ 禁改角色生死、伤势与修为境界；④ 禁改当前章 POV 视角；⑤ 禁改核心对白立场与信息量。'
+        );
+      }
       if (opts.reasons && opts.reasons.length > 0) {
         sections.push(`问题诊断：${opts.reasons.join('；')}`);
       }
@@ -1487,7 +1638,7 @@ export function ChapterEditorClient() {
       }
       sendPromptToAgent(sections.join('\n\n'), true);
     },
-    [activeChapter, chapterContent, editor, isLocked, sendPromptToAgent, showToast]
+    [activeChapter, chapterContent, editor, isLocked, polishIntensity, sendPromptToAgent, showToast]
   );
 
   async function runDeAiScan() {
@@ -1535,13 +1686,15 @@ export function ChapterEditorClient() {
         context,
         {
           contextBefore: surrounding.contextBefore || undefined,
-          contextAfter: surrounding.contextAfter || undefined
+          contextAfter: surrounding.contextAfter || undefined,
+          polishIntensity
         }
       );
       applyWorkspace(result.workspace);
       bumpRevisionVersion();
       // 第二层闭环：融合生成候选稿后无缝切换至红绿 Diff 审阅抽屉（UI-08 §2.1）
       setIsToolsDrawerOpen(false);
+      diffFromReviewRef.current = false;
       if (result.revisionRecord) {
         setDiffRevision({
           ...result.revisionRecord,
@@ -1594,7 +1747,7 @@ export function ChapterEditorClient() {
               onClick={() => void handleQuickCreateFirstChapter()}
               disabled={isBusy || !context.projectId}
               title={!context.projectId ? '请先选择或新建作品' : undefined}
-              className="inline-flex items-center gap-1.5 rounded-xl bg-ink px-4 py-2 text-xs font-medium text-white transition hover:bg-[#292524] disabled:cursor-not-allowed disabled:opacity-45"
+              className="inline-flex items-center gap-1.5 rounded-xl bg-btn-primary px-4 py-2 text-xs font-medium text-btn-primary-fg transition hover:bg-btn-primary-hover disabled:cursor-not-allowed disabled:opacity-45"
             >
               {isBusy ? <Loader2 size={13} className="animate-spin" /> : <Plus size={13} />}
               新建第 1 章
@@ -1609,7 +1762,7 @@ export function ChapterEditorClient() {
               }
               disabled={!context.projectId}
               title={!context.projectId ? '请先选择或新建作品' : undefined}
-              className="inline-flex items-center gap-1.5 rounded-xl border border-accent-border bg-accent-soft px-4 py-2 text-xs font-medium text-accent transition hover:bg-[#F3DFD3] disabled:cursor-not-allowed disabled:opacity-45"
+              className="inline-flex items-center gap-1.5 rounded-xl border border-accent-border bg-accent-soft px-4 py-2 text-xs font-medium text-accent transition hover:bg-accent-border/40 disabled:cursor-not-allowed disabled:opacity-45"
             >
               <Sparkles size={13} />
               让 AI 试写开篇一场戏
@@ -1619,6 +1772,9 @@ export function ChapterEditorClient() {
       </div>
     );
   }
+
+  const wordProgress = computeWordProgressMeta(wordCount, effectiveWritingParams);
+  const editorReviewEnabled = featureFlags?.editorReviewEnabled !== false;
 
   return (
     <div className="min-h-full bg-paper">
@@ -1672,9 +1828,24 @@ export function ChapterEditorClient() {
           <div className="flex shrink-0 flex-wrap items-center gap-1.5">
             <SaveStatusPill status={saveStatus} lastSavedAt={lastSavedAt} />
 
-            <span className="whitespace-nowrap px-1.5 text-[11px] font-medium text-ink-muted">
-              {wordCount.toLocaleString()} 字
-            </span>
+            {/* UI-17 §4.2 / OPS C-68 / G-02：轻量目标字数进度微条 */}
+            <div
+              className="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap px-1.5 text-[11px] font-medium tabular-nums text-ink-muted"
+              title={wordProgress.tooltipText}
+            >
+              <span>
+                {wordProgress.current.toLocaleString()} / {wordProgress.target.toLocaleString()} 字
+              </span>
+              <span
+                aria-hidden="true"
+                className="h-1.5 w-12 overflow-hidden rounded-full bg-track"
+              >
+                <span
+                  className={`block h-full rounded-full transition-all ${wordProgress.barColorClass}`}
+                  style={{ width: `${wordProgress.clampedPct}%` }}
+                />
+              </span>
+            </div>
 
             <select
               value={chapterStatus}
@@ -1760,7 +1931,7 @@ export function ChapterEditorClient() {
               className={[
                 'inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-lg px-3 py-1 text-xs font-medium transition disabled:cursor-not-allowed disabled:opacity-45',
                 saveStatus === 'dirty' || saveStatus === 'error'
-                  ? 'bg-ink text-white hover:bg-[#292524]'
+                  ? 'bg-btn-primary text-btn-primary-fg hover:bg-btn-primary-hover'
                   : 'border border-border bg-card text-ink-secondary hover:bg-sunken hover:text-ink'
               ].join(' ')}
             >
@@ -1823,12 +1994,22 @@ export function ChapterEditorClient() {
               label="去 AI 味体检"
               onClick={() => setIsToolsDrawerOpen(true)}
             />
+            {editorReviewEnabled && (
+              <ToolPill
+                icon={FileCheck2}
+                label="主编审稿"
+                onClick={() => setIsReviewDrawerOpen(true)}
+              />
+            )}
             {pendingRevisions.length > 0 && (
               <button
                 type="button"
-                onClick={() => setDiffRevision(pendingRevisions[0])}
+                onClick={() => {
+                  diffFromReviewRef.current = false;
+                  setDiffRevision(pendingRevisions[0]);
+                }}
                 title="查看并逐段确认 AI 生成的待审修订稿"
-                className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-full border border-accent-border bg-accent-soft px-2.5 py-1 text-[11px] font-medium text-accent transition hover:bg-[#F3DFD3]"
+                className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-full border border-accent-border bg-accent-soft px-2.5 py-1 text-[11px] font-medium text-accent transition hover:bg-accent-border/40"
               >
                 <FileDiff size={11} />
                 <span>待审修订 ({pendingRevisions.length})</span>
@@ -1867,7 +2048,7 @@ export function ChapterEditorClient() {
                     true
                   );
                 }}
-                className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-lg border border-accent-border bg-accent-soft px-2.5 py-1 text-[11px] font-medium text-accent transition hover:bg-[#F3DFD3] disabled:cursor-not-allowed disabled:opacity-45"
+                className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-lg border border-accent-border bg-accent-soft px-2.5 py-1 text-[11px] font-medium text-accent transition hover:bg-accent-border/40 disabled:cursor-not-allowed disabled:opacity-45"
               >
                 <Sparkles size={11} />
                 续写本章
@@ -1920,7 +2101,7 @@ export function ChapterEditorClient() {
               <button
                 type="button"
                 onClick={handleRestoreLocalDraft}
-                className="whitespace-nowrap rounded-lg bg-ink px-3 py-1 text-xs font-medium text-white transition hover:bg-[#292524]"
+                className="whitespace-nowrap rounded-lg bg-btn-primary px-3 py-1 text-xs font-medium text-btn-primary-fg transition hover:bg-btn-primary-hover"
               >
                 恢复草稿
               </button>
@@ -1928,10 +2109,37 @@ export function ChapterEditorClient() {
           </div>
         )}
 
-        {/* 划词上下文浮条：收口为 2 个清晰主动作（UI-08 §2.1 / OPS C-27），统一产出 pending 候选稿进 Diff */}
+        {/* 划词上下文浮条：3 档润色力度 + 2 个清晰主动作（UI-16 §3.1 / OPS C-59），统一产出 pending 候选稿进 Diff */}
         {selectedText && (
           <div className="mb-3 flex flex-wrap items-center gap-2 rounded-xl border border-accent-border bg-accent-soft px-3.5 py-2 text-xs">
-            <span className="font-medium text-warn-ink">已选 {selectedText.length} 字</span>
+            <span className="whitespace-nowrap font-medium text-warn-ink">
+              已选 {selectedText.length} 字
+            </span>
+            <div
+              className="inline-flex shrink-0 items-center gap-0.5 rounded-lg border border-accent-border/70 bg-card/80 p-0.5 text-[11px]"
+              role="group"
+              aria-label="润色力度"
+            >
+              {POLISH_INTENSITY_OPTIONS.map((opt) => {
+                const active = polishIntensity === opt.value;
+                return (
+                  <button
+                    key={opt.value}
+                    type="button"
+                    title={`${opt.fullLabel}：${opt.hint}`}
+                    onClick={() => setPolishIntensity(opt.value)}
+                    className={[
+                      'shrink-0 whitespace-nowrap rounded-md px-2 py-0.5 font-medium transition',
+                      active
+                        ? 'bg-accent text-white shadow-sm'
+                        : 'text-ink-secondary hover:text-ink'
+                    ].join(' ')}
+                  >
+                    {opt.label}
+                  </button>
+                );
+              })}
+            </div>
             <button
               type="button"
               disabled={isLocked}
@@ -1941,7 +2149,7 @@ export function ChapterEditorClient() {
                   : '附前后只读语境，让 AI 搭档生成候选修订稿进 Diff 确认'
               }
               onClick={() => sendPartnerPolishWithContext({ targetText: selectedText })}
-              className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-lg bg-ink px-2.5 py-1 text-[11px] font-medium text-white transition hover:bg-[#292524] disabled:cursor-not-allowed disabled:opacity-45"
+              className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-lg bg-btn-primary px-2.5 py-1 text-[11px] font-medium text-btn-primary-fg transition hover:bg-btn-primary-hover disabled:cursor-not-allowed disabled:opacity-45"
             >
               <Sparkles size={11} />
               AI 搭档精修
@@ -2000,7 +2208,7 @@ export function ChapterEditorClient() {
                     });
                   }
                 }}
-                className="inline-flex items-center gap-1.5 rounded-xl bg-ink px-4 py-2 text-xs font-medium text-white transition hover:bg-[#292524]"
+                className="inline-flex items-center gap-1.5 rounded-xl bg-btn-primary px-4 py-2 text-xs font-medium text-btn-primary-fg transition hover:bg-btn-primary-hover"
               >
                 <RefreshCw size={12} />
                 重试加载
@@ -2037,7 +2245,7 @@ export function ChapterEditorClient() {
                 <div>
                   <div className="text-[13px] font-semibold text-ink">0-Token 风格与 AI 味体检</div>
                   <div className="text-[11px] text-ink-muted">
-                    毫秒级本地扫描 · 查套话、节奏偏差与 10 字防抄袭重叠
+                    毫秒级本地扫描 · 每千字密度归一化 · 查现代 AI 腔与防洗稿重叠
                   </div>
                 </div>
                 <button
@@ -2045,7 +2253,7 @@ export function ChapterEditorClient() {
                   onClick={() => void runDeAiScan()}
                   disabled={scanningDeAi}
                   title={scanningDeAi ? '正在扫描正文…' : '立即执行本地 0-Token 体检'}
-                  className="inline-flex shrink-0 items-center gap-1 rounded-xl bg-ink px-3 py-1.5 text-xs font-medium text-white transition hover:bg-[#292524] disabled:cursor-not-allowed disabled:opacity-45"
+                  className="inline-flex shrink-0 items-center gap-1 rounded-xl bg-btn-primary px-3 py-1.5 text-xs font-medium text-btn-primary-fg transition hover:bg-btn-primary-hover disabled:cursor-not-allowed disabled:opacity-45"
                 >
                   {scanningDeAi ? (
                     <Loader2 size={12} className="animate-spin" />
@@ -2063,7 +2271,7 @@ export function ChapterEditorClient() {
                       <div className="text-[11px] text-ink-muted">去 AI 味得分</div>
                       <div
                         className={[
-                          'mt-0.5 text-lg font-semibold',
+                          'mt-0.5 text-lg font-semibold tabular-nums',
                           deAiScan.deAiScore >= 80
                             ? 'text-success'
                             : deAiScan.deAiScore >= 60
@@ -2076,29 +2284,46 @@ export function ChapterEditorClient() {
                     </div>
                     <div className="rounded-xl border border-border bg-card p-2.5 text-center">
                       <div className="text-[11px] text-ink-muted">风格贴合度</div>
-                      <div className="mt-0.5 text-lg font-semibold text-ink">
+                      <div className="mt-0.5 text-lg font-semibold tabular-nums text-ink">
                         {deAiScan.styleMatchScore !== null ? deAiScan.styleMatchScore : '未绑定'}
                       </div>
                     </div>
                     <div className="rounded-xl border border-border bg-card p-2.5 text-center">
-                      <div className="text-[11px] text-ink-muted">防抄袭护栏</div>
+                      <div className="text-[11px] text-ink-muted">防洗稿护栏</div>
                       <div
                         className={[
                           'mt-0.5 pt-1.5 text-xs font-semibold',
                           deAiScan.plagiarismRisk === 'high'
                             ? 'text-danger'
-                            : deAiScan.plagiarismRisk === 'low'
+                            : deAiScan.plagiarismRisk === 'medium' || deAiScan.plagiarismRisk === 'low'
                               ? 'text-warn'
                               : 'text-success'
                         ].join(' ')}
                       >
                         {deAiScan.plagiarismRisk === 'high'
                           ? '高重叠'
-                          : deAiScan.plagiarismRisk === 'low'
+                          : deAiScan.plagiarismRisk === 'medium' || deAiScan.plagiarismRisk === 'low'
                             ? '有重叠'
                             : '安全'}
                       </div>
                     </div>
+                  </div>
+
+                  {/* UI-16 §3.2 / OPS C-63：每千字归一化计分说明 */}
+                  <div
+                    className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border bg-card/70 px-2.5 py-1.5 text-[11px] text-ink-muted"
+                    title="按每千字 AI 腔加权密度计算得分，长章节不会因字数多被误判低分；高频正常衔接词每千字 ≤1 次不扣重分。"
+                  >
+                    <span className="font-medium text-ink-secondary">每千字密度评分</span>
+                    <span className="tabular-nums">
+                      每千字密度归一化 · 有效字数{' '}
+                      {(
+                        deAiScan.effectiveChars ??
+                        deAiScan.draftFingerprint?.totalChars ??
+                        wordCount
+                      ).toLocaleString()}{' '}
+                      字
+                    </span>
                   </div>
 
                   {deAiScan.boundProfileName && (
@@ -2109,17 +2334,39 @@ export function ChapterEditorClient() {
                   )}
 
                   {deAiScan.aiHits.length > 0 && (
-                    <div className="rounded-xl border border-warn-border bg-warn-soft p-3 text-xs">
-                      <div className="mb-1.5 font-semibold text-warn-ink">命中的高频 AI 套话</div>
+                    <div className="space-y-2 rounded-xl border border-warn-border bg-warn-soft p-3 text-xs">
+                      <div className="font-semibold text-warn-ink">命中的 AI 腔与衔接词明细</div>
                       <div className="flex flex-wrap gap-1.5">
-                        {deAiScan.aiHits.slice(0, 8).map((h) => (
-                          <span
-                            key={h.pattern}
-                            className="rounded-full border border-warn-border bg-card px-2 py-0.5 text-[11px] text-warn-ink"
-                          >
-                            {h.pattern} ×{h.count}
-                          </span>
-                        ))}
+                        {deAiScan.aiHits.slice(0, 12).map((h) => {
+                          const tier = h.tier ?? (h.weight >= 10 ? 1 : h.weight >= 5 ? 2 : 3);
+                          const tierMeta =
+                            tier === 1
+                              ? {
+                                  label: '致命 AI 腔',
+                                  cls: 'border-danger-border bg-danger-soft text-danger-ink'
+                                }
+                              : tier === 2
+                                ? {
+                                    label: '中度 AI 味',
+                                    cls: 'border-warn-border bg-card text-warn-ink'
+                                  }
+                                : {
+                                    label: '高频衔接词',
+                                    cls: 'border-border bg-paper text-ink-secondary'
+                                  };
+                          return (
+                            <span
+                              key={h.pattern}
+                              title={h.advice || tierMeta.label}
+                              className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[11px] ${tierMeta.cls}`}
+                            >
+                              <span className="opacity-75">{tierMeta.label}</span>
+                              <span>
+                                {h.pattern} ×{h.count}
+                              </span>
+                            </span>
+                          );
+                        })}
                       </div>
                     </div>
                   )}
@@ -2148,7 +2395,14 @@ export function ChapterEditorClient() {
                           className="cursor-pointer space-y-2 rounded-xl border border-accent-border bg-card p-3 text-xs transition hover:border-accent/60 hover:bg-paper/60"
                         >
                           <div className="flex flex-wrap items-center justify-between gap-2">
-                            <span className="font-medium text-warn-ink">第 {hp.index} 段</span>
+                            <div className="flex items-center gap-1.5">
+                              <span className="font-medium text-warn-ink">第 {hp.index} 段</span>
+                              {hp.reasons.some((r) => /章末升华|结尾升华|升华收尾/.test(r)) && (
+                                <span className="rounded-full border border-danger-border bg-danger-soft px-1.5 py-0.5 text-[10px] font-semibold text-danger-ink">
+                                  章末升华
+                                </span>
+                              )}
+                            </div>
                             <div className="flex items-center gap-1.5">
                               <button
                                 type="button"
@@ -2180,7 +2434,7 @@ export function ChapterEditorClient() {
                                     reasons: hp.reasons
                                   });
                                 }}
-                                className="inline-flex items-center gap-1 whitespace-nowrap rounded-lg bg-accent-soft px-2.5 py-1 text-[11px] font-medium text-accent transition hover:bg-[#F3DFD3] disabled:cursor-not-allowed disabled:opacity-45"
+                                className="inline-flex items-center gap-1 whitespace-nowrap rounded-lg bg-accent-soft px-2.5 py-1 text-[11px] font-medium text-accent transition hover:bg-accent-border/40 disabled:cursor-not-allowed disabled:opacity-45"
                               >
                                 <WandSparkles size={10} />
                                 精修此段
@@ -2210,16 +2464,54 @@ export function ChapterEditorClient() {
               )}
             </section>
 
-            {/* 第二层入口：整章素材融合直接产出 pending 候选稿进入红绿 Diff 审阅 */}
+            {/* 第二层入口：双引擎素材融合（3 档力度 + 生效引擎微标，直通红绿 Diff） */}
             <section className="space-y-3 rounded-2xl border border-border bg-card p-4">
               <div>
                 <div className="text-[13px] font-semibold text-ink">
-                  {selectedText ? `选区素材融合（${selectedText.length} 字）` : '整章素材融合去 AI 味'}
+                  {selectedText ? `选区双引擎融合（${selectedText.length} 字）` : '整章双引擎融合去 AI 味'}
                 </div>
                 <p className="mt-1 text-[11.5px] leading-5 text-ink-muted">
-                  全段聚合检索已启用素材库生成候选修订稿，完成后自动进入红绿 Diff 面板逐段确认写回。
+                  联合注入风格包与已启用文笔素材库生成候选修订稿，完成后自动进入红绿 Diff 面板逐段确认写回。
                 </p>
               </div>
+
+              <div className="space-y-2 rounded-xl border border-border bg-paper p-3 text-xs">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="font-medium text-ink-secondary">润色力度</span>
+                  <div className="inline-flex items-center gap-0.5 rounded-lg bg-track p-0.5 text-[11px]">
+                    {POLISH_INTENSITY_OPTIONS.map((opt) => {
+                      const active = polishIntensity === opt.value;
+                      return (
+                        <button
+                          key={opt.value}
+                          type="button"
+                          title={`${opt.fullLabel}：${opt.hint}`}
+                          onClick={() => setPolishIntensity(opt.value)}
+                          className={[
+                            'shrink-0 whitespace-nowrap rounded-md px-2.5 py-0.5 font-medium transition',
+                            active
+                              ? 'bg-card text-ink shadow-sm'
+                              : 'text-ink-secondary hover:text-ink'
+                          ].join(' ')}
+                        >
+                          {opt.label}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+                <div className="text-[11px] text-ink-muted">
+                  当前生效：
+                  {boundStyleName ? `风格包「${boundStyleName}」` : '未绑定风格包'} · 素材库{' '}
+                  {context.activeMaterialLibraryIds.length} 个
+                </div>
+                {polishIntensity === 'deep' && !boundStyleName && (
+                  <div className="rounded-lg border border-warn-border bg-warn-soft px-2.5 py-1.5 text-[11px] leading-4 text-warn-ink">
+                    本书暂未绑定风格包，当前将按通用高质感网文文风深度润色
+                  </div>
+                )}
+              </div>
+
               <button
                 type="button"
                 onClick={() => void runFusion()}
@@ -2229,9 +2521,9 @@ export function ChapterEditorClient() {
                     ? '本章已定稿锁定，请先解锁后再修改'
                     : !sourceForAction
                       ? '当前章节正文为空，无法融合修订'
-                      : '全段检索素材并生成待审 Diff 修订稿'
+                      : '双引擎联合检索素材与风格包并生成待审 Diff 修订稿'
                 }
-                className="inline-flex w-full items-center justify-center gap-1.5 rounded-xl bg-ink px-3.5 py-2 text-xs font-medium text-white transition hover:bg-[#292524] disabled:cursor-not-allowed disabled:opacity-45"
+                className="inline-flex w-full items-center justify-center gap-1.5 rounded-xl bg-btn-primary px-3.5 py-2 text-xs font-medium text-btn-primary-fg transition hover:bg-btn-primary-hover disabled:cursor-not-allowed disabled:opacity-45"
               >
                 {isBusy ? (
                   <Loader2 size={13} className="animate-spin" />
@@ -2245,6 +2537,7 @@ export function ChapterEditorClient() {
                 <ApiConfigErrorCard
                   error={toolsError}
                   onOpenSettings={requestOpenLlmSettings}
+                  onGoFeatureFlags={() => navigateToSettingsSection('feature-flags')}
                   onRetry={() => void runFusion()}
                 />
               )}
@@ -2260,9 +2553,10 @@ export function ChapterEditorClient() {
                     type="button"
                     onClick={() => {
                       setIsToolsDrawerOpen(false);
+                      diffFromReviewRef.current = false;
                       setDiffRevision(pendingRevisions[0]);
                     }}
-                    className="inline-flex items-center gap-1 whitespace-nowrap rounded-lg bg-ink px-2.5 py-1 text-[11px] font-medium text-white transition hover:bg-[#292524]"
+                    className="inline-flex items-center gap-1 whitespace-nowrap rounded-lg bg-btn-primary px-2.5 py-1 text-[11px] font-medium text-btn-primary-fg transition hover:bg-btn-primary-hover"
                   >
                     <FileDiff size={11} />
                     去对比确认
@@ -2333,9 +2627,10 @@ export function ChapterEditorClient() {
                             type="button"
                             onClick={() => {
                               setIsHistoryOpen(false);
+                              diffFromReviewRef.current = false;
                               setDiffRevision(revision);
                             }}
-                            className="inline-flex items-center gap-1.5 rounded-lg border border-accent-border bg-accent-soft px-3 py-1.5 text-xs font-medium text-accent transition hover:bg-[#F3DFD3]"
+                            className="inline-flex items-center gap-1.5 rounded-lg border border-accent-border bg-accent-soft px-3 py-1.5 text-xs font-medium text-accent transition hover:bg-accent-border/40"
                           >
                             <FileDiff size={12} />
                             查看完整 Diff
@@ -2349,7 +2644,7 @@ export function ChapterEditorClient() {
                                 : '将该版本正文填入当前编辑器'
                             }
                             onClick={() => void restoreRevision(revision.revisedText)}
-                            className="inline-flex items-center gap-1.5 rounded-lg bg-ink px-3 py-1.5 text-xs font-medium text-white transition hover:bg-[#292524] disabled:cursor-not-allowed disabled:opacity-45"
+                            className="inline-flex items-center gap-1.5 rounded-lg bg-btn-primary px-3 py-1.5 text-xs font-medium text-btn-primary-fg transition hover:bg-btn-primary-hover disabled:cursor-not-allowed disabled:opacity-45"
                           >
                             <WandSparkles size={12} />
                             恢复此版本
@@ -2392,8 +2687,21 @@ export function ChapterEditorClient() {
           patchLocalChapterContent(chapter.id, nextText, chapter.updatedAt);
           bumpRevisionVersion();
           void refreshChapterRevisions();
+          if (diffFromReviewRef.current) {
+            diffFromReviewRef.current = false;
+            setReviewNeedsReCheck(true);
+            showToast('已按批注完成修改，可重新审稿核验提分变化', {
+              type: 'info',
+              duration: 6500,
+              action: {
+                label: '重新审稿',
+                onClick: () => setIsReviewDrawerOpen(true)
+              }
+            });
+          }
         }}
         onRejected={() => {
+          diffFromReviewRef.current = false;
           bumpRevisionVersion();
           void refreshChapterRevisions();
         }}
@@ -2415,7 +2723,39 @@ export function ChapterEditorClient() {
           bumpRevisionVersion();
           void refreshChapterRevisions();
         }}
-        onClose={() => setDiffRevision(null)}
+        onClose={() => {
+          diffFromReviewRef.current = false;
+          setDiffRevision(null);
+        }}
+      />
+
+      {/* v1.3 M3-3：主编级四维审稿抽屉 */}
+      <EditorReviewDrawer
+        open={isReviewDrawerOpen}
+        projectId={context.projectId}
+        chapterId={activeChapter.id}
+        chapterTitle={activeChapter.title}
+        chapterContent={editor ? getEditorPlainText(editor) : chapterContent}
+        chapterLocked={isLocked}
+        targetWordsPerChapter={effectiveWritingParams?.targetWordsPerChapter ?? 3000}
+        initialChapterTag={
+          effectiveWritingParams?.chapterTag ??
+          effectiveWritingParams?.chapterPacingRole ??
+          'regular'
+        }
+        polishIntensity={polishIntensity}
+        needsReReviewAfterApply={reviewNeedsReCheck}
+        onClearReReviewNotice={() => setReviewNeedsReCheck(false)}
+        onLocateParagraph={(paragraphIndex) => {
+          setIsReviewDrawerOpen(false);
+          scrollToAndHighlightParagraph(paragraphIndex);
+        }}
+        onOpenDiff={(rev) => {
+          diffFromReviewRef.current = true;
+          setDiffRevision(rev);
+          void refreshChapterRevisions();
+        }}
+        onClose={() => setIsReviewDrawerOpen(false)}
       />
 
       {/* 章节摘要抽屉（含后台记忆同步轻状态） */}
@@ -2431,7 +2771,7 @@ export function ChapterEditorClient() {
                 onClick={() => void regenerateSummary()}
                 disabled={summaryGenerating}
                 title={summaryGenerating ? '正在重新生成摘要…' : '重新生成本章摘要'}
-                className="inline-flex items-center gap-1 rounded-lg border border-accent-border bg-accent-soft px-2.5 py-1 text-xs font-medium text-accent transition hover:bg-[#F3DFD3] disabled:cursor-not-allowed disabled:opacity-45"
+                className="inline-flex items-center gap-1 rounded-lg border border-accent-border bg-accent-soft px-2.5 py-1 text-xs font-medium text-accent transition hover:bg-accent-border/40 disabled:cursor-not-allowed disabled:opacity-45"
               >
                 {summaryGenerating ? (
                   <Loader2 size={12} className="animate-spin" />
@@ -2460,7 +2800,7 @@ export function ChapterEditorClient() {
                 type="button"
                 onClick={() => void regenerateSummary()}
                 disabled={summaryGenerating}
-                className="shrink-0 rounded-md border border-danger-border bg-card px-2 py-0.5 text-[11px] font-medium text-danger-ink hover:bg-white disabled:opacity-45"
+                className="shrink-0 rounded-md border border-danger-border bg-card px-2 py-0.5 text-[11px] font-medium text-danger-ink hover:bg-sunken disabled:opacity-45"
               >
                 重试
               </button>
@@ -2472,7 +2812,7 @@ export function ChapterEditorClient() {
               <button
                 type="button"
                 onClick={requestOpenLlmSettings}
-                className="shrink-0 rounded-md border border-warn-border bg-card px-2 py-0.5 text-[11px] font-medium text-warn-ink hover:bg-white"
+                className="shrink-0 rounded-md border border-warn-border bg-card px-2 py-0.5 text-[11px] font-medium text-warn-ink hover:bg-sunken"
               >
                 去配置 API
               </button>
@@ -2483,6 +2823,7 @@ export function ChapterEditorClient() {
             <ApiConfigErrorCard
               error={summaryError}
               onOpenSettings={requestOpenLlmSettings}
+              onGoFeatureFlags={() => navigateToSettingsSection('feature-flags')}
               onRetry={() => void regenerateSummary()}
             />
           ) : summaryLoading ? (
@@ -2493,6 +2834,7 @@ export function ChapterEditorClient() {
                 <ApiConfigErrorCard
                   error={summaryError}
                   onOpenSettings={requestOpenLlmSettings}
+                  onGoFeatureFlags={() => navigateToSettingsSection('feature-flags')}
                   onRetry={() => void regenerateSummary()}
                 />
               )}
@@ -2574,7 +2916,7 @@ export function ChapterEditorClient() {
                 onClick={() => void regenerateSummary()}
                 disabled={summaryGenerating}
                 title={summaryGenerating ? '正在生成摘要…' : '调用模型生成本章摘要'}
-                className="inline-flex items-center gap-1.5 rounded-xl bg-ink px-4 py-1.5 text-xs font-medium text-white transition hover:bg-[#292524] disabled:cursor-not-allowed disabled:opacity-45"
+                className="inline-flex items-center gap-1.5 rounded-xl bg-btn-primary px-4 py-1.5 text-xs font-medium text-btn-primary-fg transition hover:bg-btn-primary-hover disabled:cursor-not-allowed disabled:opacity-45"
               >
                 {summaryGenerating ? (
                   <Loader2 size={12} className="animate-spin" />
@@ -2601,7 +2943,7 @@ export function ChapterEditorClient() {
                 onClick={() => void runConsistencyCheck()}
                 disabled={consistencyLoading}
                 title={consistencyLoading ? '正在检查一致性…' : '重新检查本章与设定一致性'}
-                className="inline-flex items-center gap-1 rounded-lg border border-accent-border bg-accent-soft px-2.5 py-1 text-xs font-medium text-accent transition hover:bg-[#F3DFD3] disabled:cursor-not-allowed disabled:opacity-45"
+                className="inline-flex items-center gap-1 rounded-lg border border-accent-border bg-accent-soft px-2.5 py-1 text-xs font-medium text-accent transition hover:bg-accent-border/40 disabled:cursor-not-allowed disabled:opacity-45"
               >
                 {consistencyLoading ? (
                   <Loader2 size={12} className="animate-spin" />
@@ -2647,6 +2989,7 @@ export function ChapterEditorClient() {
               <ApiConfigErrorCard
                 error={consistencyError}
                 onOpenSettings={requestOpenLlmSettings}
+                onGoFeatureFlags={() => navigateToSettingsSection('feature-flags')}
                 onRetry={() => void runConsistencyCheck()}
               />
             ) : consistencyLoading ? (
@@ -2710,7 +3053,7 @@ export function ChapterEditorClient() {
                   onClick={() => void submitKnowledgeQuery()}
                   disabled={qaLoading || !qaQuestion.trim()}
                   title={!qaQuestion.trim() ? '请先输入要查询的问题' : '向设定与章节记忆库提问'}
-                  className="inline-flex shrink-0 items-center gap-1.5 rounded-xl bg-ink px-3 py-2 text-xs font-medium text-white transition hover:bg-[#292524] disabled:cursor-not-allowed disabled:opacity-45"
+                  className="inline-flex shrink-0 items-center gap-1.5 rounded-xl bg-btn-primary px-3 py-2 text-xs font-medium text-btn-primary-fg transition hover:bg-btn-primary-hover disabled:cursor-not-allowed disabled:opacity-45"
                 >
                   {qaLoading ? <Loader2 size={13} className="animate-spin" /> : <Send size={13} />}
                   提问
@@ -2720,6 +3063,7 @@ export function ChapterEditorClient() {
                 <ApiConfigErrorCard
                   error={qaError}
                   onOpenSettings={requestOpenLlmSettings}
+                  onGoFeatureFlags={() => navigateToSettingsSection('feature-flags')}
                   onRetry={() => void submitKnowledgeQuery()}
                 />
               ) : qaLoading ? (
@@ -2897,16 +3241,38 @@ function SaveStatusPill({
   );
 }
 
-/** 未配 API Key / 协议不兼容 / AI 异常标准错误恢复卡片（UI-03 §4.1）。 */
+/** 未配 API Key / 协议不兼容 / 功能开关关闭 / AI 异常标准错误恢复卡片（UI-03 §4.1 / OPS C-85）。 */
 function ApiConfigErrorCard({
   error,
   onOpenSettings,
+  onGoFeatureFlags,
   onRetry
 }: {
   error: DrawerErrorState;
   onOpenSettings: () => void;
+  onGoFeatureFlags?: () => void;
   onRetry?: () => void;
 }) {
+  if (error.kind === 'feature_disabled') {
+    return (
+      <div className="rounded-2xl border border-warn-border bg-warn-soft p-5 text-center">
+        <SlidersHorizontal size={20} className="mx-auto text-warn" />
+        <div className="mt-2 text-[13.5px] font-semibold text-warn-ink">该功能已在设置中被关闭</div>
+        <p className="mt-1.5 text-xs leading-5 text-warn-ink">{error.message}</p>
+        {onGoFeatureFlags && (
+          <button
+            type="button"
+            onClick={onGoFeatureFlags}
+            className="mt-4 inline-flex items-center gap-1.5 whitespace-nowrap rounded-xl bg-btn-primary px-4 py-1.5 text-xs font-medium text-btn-primary-fg transition hover:bg-btn-primary-hover"
+          >
+            <SlidersHorizontal size={12} />
+            去功能开关
+          </button>
+        )}
+      </div>
+    );
+  }
+
   if (error.kind === 'unconfigured') {
     return (
       <div className="rounded-2xl border border-accent-border bg-accent-soft/60 p-5 text-center">
@@ -2920,7 +3286,7 @@ function ApiConfigErrorCard({
         <button
           type="button"
           onClick={onOpenSettings}
-          className="mt-4 inline-flex items-center gap-1.5 rounded-xl bg-ink px-4 py-2 text-xs font-medium text-white transition hover:bg-[#292524]"
+          className="mt-4 inline-flex items-center gap-1.5 rounded-xl bg-btn-primary px-4 py-2 text-xs font-medium text-btn-primary-fg transition hover:bg-btn-primary-hover"
         >
           <KeyRound size={13} />
           立即配置模型与 API
@@ -2938,7 +3304,7 @@ function ApiConfigErrorCard({
         <button
           type="button"
           onClick={onOpenSettings}
-          className="mt-4 inline-flex items-center gap-1.5 rounded-xl border border-warn-border bg-card px-4 py-1.5 text-xs font-medium text-warn-ink transition hover:bg-white"
+          className="mt-4 inline-flex items-center gap-1.5 rounded-xl border border-warn-border bg-card px-4 py-1.5 text-xs font-medium text-warn-ink transition hover:bg-sunken"
         >
           调整模型配置
         </button>
@@ -2954,7 +3320,7 @@ function ApiConfigErrorCard({
         <button
           type="button"
           onClick={onRetry}
-          className="mt-3 inline-flex items-center gap-1 rounded-lg border border-danger-border bg-card px-3 py-1 text-xs font-medium text-danger-ink transition hover:bg-white"
+          className="mt-3 inline-flex items-center gap-1 rounded-lg border border-danger-border bg-card px-3 py-1 text-xs font-medium text-danger-ink transition hover:bg-sunken"
         >
           <RefreshCw size={12} />
           重试
@@ -3039,9 +3405,9 @@ function DrawerShell({
         type="button"
         aria-label={`关闭${title}`}
         onClick={onClose}
-        className="absolute inset-0 bg-ink/25 backdrop-blur-[2px]"
+        className="absolute inset-0 bg-black/30 backdrop-blur-[2px] dark:bg-black/60"
       />
-      <aside className="relative flex h-full w-[min(92vw,480px)] flex-col border-l border-border bg-card shadow-[0_20px_50px_rgba(28,25,23,0.16)]">
+      <aside className="relative flex h-full w-[min(92vw,480px)] flex-col border-l border-border bg-card shadow-[0_20px_50px_rgba(28,25,23,0.16)] dark:shadow-[0_24px_60px_rgba(0,0,0,0.55)]">
         <header className="flex items-center justify-between border-b border-border px-5 py-4">
           <div>
             <div className="text-[10px] font-medium uppercase tracking-[0.2em] text-ink-muted">
