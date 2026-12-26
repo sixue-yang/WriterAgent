@@ -649,4 +649,58 @@ describe('WT-4 v1.2: 老书 .txt 导入 P0 合并/剔除、DOCX/设定集导出�
       assert.ok(expanded.includes(requiredKey), `设定集导出 sections 必须包含 ${requiredKey}`);
     }
   });
+
+  it('REV MAJOR #3 回归：未命中台账（foreshadowId 为空）的 resolved 线索渲染选择器、未选禁用、选择透传并保留 promote 入口', () => {
+    const unmatchedEv = { id: 'ev-unmatched', action: 'resolved', foreshadowId: null };
+    const matchedEv = { id: 'ev-matched', action: 'resolved', foreshadowId: 'fore-2' };
+
+    // 1) 未命中台账且项目已有伏笔台账，未选择前禁用「确认回收」「仅记为阶段推进」并展示下拉与 promote
+    const ctrlUnselected = foreshadowMod.getSuspectedResolveControls(unmatchedEv, {}, 2);
+    assert.equal(ctrlUnselected.needsTargetSelector, true);
+    assert.equal(ctrlUnselected.canConfirmOrAdvance, false);
+    assert.ok((ctrlUnselected.disabledReason ?? '').includes('选择'));
+    assert.equal(ctrlUnselected.showPromote, true);
+    assert.equal(
+      foreshadowMod.resolveEffectiveEventForeshadowId(unmatchedEv, 'confirm_resolve', {}),
+      undefined
+    );
+
+    // 2) 下拉选中目标台账后解禁，且 confirm_resolve / mark_advancing 均透传所选 foreshadowId
+    const selectedMap = { 'ev-unmatched': 'fore-1' };
+    const ctrlSelected = foreshadowMod.getSuspectedResolveControls(unmatchedEv, selectedMap, 2);
+    assert.equal(ctrlSelected.needsTargetSelector, true);
+    assert.equal(ctrlSelected.canConfirmOrAdvance, true);
+    assert.equal(ctrlSelected.effectiveForeshadowId, 'fore-1');
+    assert.equal(
+      foreshadowMod.resolveEffectiveEventForeshadowId(unmatchedEv, 'confirm_resolve', selectedMap),
+      'fore-1'
+    );
+    assert.equal(
+      foreshadowMod.resolveEffectiveEventForeshadowId(unmatchedEv, 'mark_advancing', selectedMap),
+      'fore-1'
+    );
+
+    // 3) 项目尚无任何台账时，禁用回收/推进并引导通过「转为新伏笔台账」建档
+    const ctrlNoLedger = foreshadowMod.getSuspectedResolveControls(unmatchedEv, {}, 0);
+    assert.equal(ctrlNoLedger.needsTargetSelector, false);
+    assert.equal(ctrlNoLedger.canConfirmOrAdvance, false);
+    assert.ok((ctrlNoLedger.disabledReason ?? '').includes('转为新伏笔台账'));
+    assert.equal(ctrlNoLedger.showPromote, true);
+
+    // 4) 已自动命中台账时直接可用，无需额外下拉与 promote
+    const ctrlMatched = foreshadowMod.getSuspectedResolveControls(matchedEv, {}, 2);
+    assert.equal(ctrlMatched.needsTargetSelector, false);
+    assert.equal(ctrlMatched.canConfirmOrAdvance, true);
+    assert.equal(ctrlMatched.effectiveForeshadowId, 'fore-2');
+    assert.equal(ctrlMatched.showPromote, false);
+
+    // 5) 源码核验 suspectedResolve 分支包含目标伏笔下拉、禁用提示与 promote 按钮
+    const src = fs.readFileSync(
+      path.join(SRC_ROOT, 'components', 'asset-hierarchy', 'ForeshadowBoard.tsx'),
+      'utf8'
+    );
+    assert.ok(src.includes('aria-label="选择要同步的目标伏笔"'));
+    assert.ok(src.includes('disabled={busy || !resolveCtrl.canConfirmOrAdvance}'));
+    assert.ok(src.includes('resolveCtrl.showPromote'));
+  });
 });

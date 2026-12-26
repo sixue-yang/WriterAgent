@@ -927,3 +927,238 @@ def test_v12_integration_openapi_contract_regressions():
     r_rb_force = client.post(f"/api/projects/{pid}/revisions/{cand_id}/rollback", json={"force_overwrite": True})
     assert r_rb_force.status_code == 200
     assert r_rb_force.json()["revision"]["status"] == "rolled_back"
+
+
+def test_rev_blocker1_segment_fusion_splices_full_chapter_and_guards_errors(monkeypatch):
+    """REV BLOCKER #1: 5-para chapter segment fusion splices back into full chapter, preserves paras 1/2/4/5, supports Diff/Apply/Rollback, and rejects missing/ambiguous anchors."""
+    from apps.api.writer_agent_api.schemas import ReviseResponse
+
+    monkeypatch.setenv("WRITER_AGENT_LLM_MODE", "stub")
+    client = TestClient(app)
+
+    pid = client.post("/api/projects", json={"name": "单段融合防截断测试"}).json()["project"]["id"]
+    paras = [
+        "第一段：海雾从老码头漫进青石长街。",
+        "第二段：林栖停在钟楼底下，指腹摩挲着冰冷的铜钥匙。",
+        "第三段：他觉得心里非常紧张，事情一下子变得复杂起来。",
+        "第四段：远处传来汽笛低鸣，像某种迟到的警告。",
+        "第五段：她推开铁门，把那盘旧磁带放进了风衣内袋。",
+    ]
+    revised_para3 = "第三段：他的指节在暗处攥紧，窗外潮声拍岸，旧案的线头正一寸寸绷紧。"
+    full_content = "\n\n".join(paras)
+    ch = client.post(
+        f"/api/projects/{pid}/chapters",
+        json={"title": "第 1 章 雾港", "content": full_content},
+    ).json()
+    cid = ch["id"]
+
+    wf = deps.workflow_service()
+    monkeypatch.setattr(
+        wf.revision,
+        "revise",
+        lambda _req: ReviseResponse(
+            revisedText=revised_para3,
+            changeSummary=["第 3 段去 AI 味精修"],
+            usedMaterialIds=[],
+            riskWarnings=[],
+        ),
+    )
+
+    # 1) Select ONLY paragraph 3 -> fusion-revision must splice revised para 3 back into full 5-para chapter
+    r_fusion = client.post(
+        "/api/workflows/fusion-revision",
+        json={
+            "projectId": pid,
+            "chapterId": cid,
+            "sourceText": paras[2],
+            "paragraphIds": [],
+            "userGoal": "去 AI 味并增强细节描写",
+            "contextBefore": paras[1],
+            "contextAfter": paras[3],
+        },
+    )
+    assert r_fusion.status_code == 200, r_fusion.text
+    fusion_body = r_fusion.json()
+    rev = fusion_body["revisionRecord"]
+    assert rev["status"] == "pending"
+    assert rev["scope"] == "segment"
+    assert rev["sourceText"] == full_content
+    assert rev["anchorMeta"]["splicedIntoChapter"] is True
+    assert rev["anchorMeta"]["matchedParagraphIndices"] == [3]
+    for untouched in (paras[0], paras[1], paras[3], paras[4]):
+        assert untouched in rev["revisedText"]
+
+    # 2) GET /diff validates context folding & single hunk at paragraph 3
+    r_diff = client.get(f"/api/projects/{pid}/revisions/{rev['id']}/diff")
+    assert r_diff.status_code == 200
+    diff = r_diff.json()
+    assert diff["hasConflict"] is False
+    assert diff["stats"]["unchangedParagraphs"] == 4
+    assert len(diff["hunks"]) == 1
+    assert diff["hunks"][0]["paragraphIndex"] == 3
+    assert diff["hunks"][0]["contextBefore"] == [paras[1]]
+    assert diff["hunks"][0]["contextAfter"] == [paras[3]]
+
+    # 3) POST /apply(forceOverwrite=True) preserves paras 1/2/4/5 verbatim and updates ONLY para 3
+    r_apply = client.post(
+        f"/api/projects/{pid}/revisions/{rev['id']}/apply",
+        json={"forceOverwrite": True},
+    )
+    assert r_apply.status_code == 200
+    applied_content = r_apply.json()["chapter"]["content"]
+    applied_paras = [p.strip() for p in applied_content.splitlines() if p.strip()]
+    assert applied_paras == [paras[0], paras[1], revised_para3, paras[3], paras[4]]
+
+    # 4) POST /rollback restores exact original 5 paragraphs verbatim
+    r_rb = client.post(f"/api/projects/{pid}/revisions/{rev['id']}/rollback", json={})
+    assert r_rb.status_code == 200
+    assert r_rb.json()["chapter"]["content"] == full_content
+
+    # 5) Unmatched sub-segment -> 404 SEGMENT_NOT_FOUND and does NOT persist a broken revision
+    before_count = client.get(f"/api/projects/{pid}/revisions?chapterId={cid}").json()["total"]
+    r_missing = client.post(
+        "/api/workflows/fusion-revision",
+        json={
+            "projectId": pid,
+            "chapterId": cid,
+            "sourceText": "这是一段完全不存在于本章正文中的伪造片段。",
+            "userGoal": "去 AI 味",
+        },
+    )
+    assert r_missing.status_code == 404
+    assert r_missing.json()["code"] == "SEGMENT_NOT_FOUND"
+    assert client.get(f"/api/projects/{pid}/revisions?chapterId={cid}").json()["total"] == before_count
+
+    # 6) Ambiguous duplicate paragraph without context -> 409 SEGMENT_AMBIGUOUS and no broken revision saved
+    dup_content = "\n\n".join([
+        "第一段：开场。",
+        "风停了。",
+        "第三段：转场。",
+        "风停了。",
+        "第五段：收尾。",
+    ])
+    ch_dup = client.post(
+        f"/api/projects/{pid}/chapters",
+        json={"title": "第 2 章 重复锚点", "content": dup_content},
+    ).json()
+    r_amb = client.post(
+        "/api/workflows/fusion-revision",
+        json={
+            "projectId": pid,
+            "chapterId": ch_dup["id"],
+            "sourceText": "风停了。",
+            "userGoal": "去 AI 味",
+        },
+    )
+    assert r_amb.status_code == 409
+    assert r_amb.json()["code"] == "SEGMENT_AMBIGUOUS"
+    assert client.get(f"/api/projects/{pid}/revisions?chapterId={ch_dup['id']}").json()["total"] == 0
+
+
+def test_rev_major2_mcp_save_chapter_revision_guard_hash_and_atomicity(monkeypatch):
+    """REV MAJOR #2: MCP save_chapter_revision enforces WORD_COUNT_DROP_GUARD, writes hashes, and uses atomic_write."""
+    mcp = build_mcp_server(
+        deps.workspace_service,
+        deps.material_service,
+        deps.knowledge_store,
+        deps.gate_service,
+        deps.style_service,
+        diff_fn=deps.diff_service,
+        export_fn=deps.export_service,
+        runtime_dir_fn=deps.runtime_dir,
+    )
+    client = TestClient(app)
+    pid = client.post("/api/projects", json={"name": "MCP修订防腰斩测试"}).json()["project"]["id"]
+    orig_body = "海风卷着潮湿的盐味掠过长街，林栖将手里的旧笔记本翻到最后一页，逐字核对那串数字。" * 20
+    ch = client.post(
+        f"/api/projects/{pid}/chapters",
+        json={"title": "第 1 章 潮声", "content": orig_body},
+    ).json()
+    cid = ch["id"]
+
+    async def _run_mcp_checks():
+        # 1) >40% drop with apply_to_chapter=True & force_overwrite=False -> WORD_COUNT_DROP_GUARD (pending, chapter untouched)
+        res_guard = _tool_dict(
+            await mcp.call_tool(
+                "save_chapter_revision",
+                {
+                    "project_id": pid,
+                    "chapter_id": cid,
+                    "revised_text": "极短腰斩新稿。",
+                    "change_summary": ["大幅删减"],
+                    "apply_to_chapter": True,
+                },
+            )
+        )
+        assert res_guard["ok"] is False
+        assert res_guard["code"] == "WORD_COUNT_DROP_GUARD"
+        assert res_guard["revisionId"]
+        assert deps.workspace_service().get_chapter(pid, cid).content == orig_body
+        pending_rev = deps.workspace_service().get_revision(res_guard["revisionId"], project_id=pid)
+        assert pending_rev.status == "pending"
+
+        # 2) force_overwrite=True succeeds, persists base_content_hash + applied_content_hash + before_snapshot
+        short_forced = "经作者确认的精简版本正文内容。"
+        res_force = _tool_dict(
+            await mcp.call_tool(
+                "save_chapter_revision",
+                {
+                    "project_id": pid,
+                    "chapter_id": cid,
+                    "revised_text": short_forced,
+                    "change_summary": ["作者确认精简"],
+                    "apply_to_chapter": True,
+                    "force_overwrite": True,
+                },
+            )
+        )
+        assert res_force["ok"] is True
+        applied_rev_id = res_force["revisionId"]
+        applied_rev = deps.workspace_service().get_revision(applied_rev_id, project_id=pid)
+        assert applied_rev.status == "applied"
+        assert applied_rev.base_content_hash != ""
+        assert applied_rev.applied_content_hash != ""
+        assert applied_rev.before_snapshot == orig_body
+        assert deps.workspace_service().get_chapter(pid, cid).content == short_forced
+
+        # 3) Manual edit after MCP apply -> rollback detects applied_content_hash mismatch -> 409 REVISION_CONFLICT
+        client.patch(f"/api/projects/{pid}/chapters/{cid}", json={"content": "作者二次手动修改后的正文。"})
+        r_conflict = client.post(f"/api/projects/{pid}/revisions/{applied_rev_id}/rollback", json={})
+        assert r_conflict.status_code == 409
+        assert r_conflict.json()["code"] == "REVISION_CONFLICT"
+
+        r_rb = client.post(f"/api/projects/{pid}/revisions/{applied_rev_id}/rollback", json={"force": True})
+        assert r_rb.status_code == 200
+        assert r_rb.json()["chapter"]["content"] == orig_body
+
+        # 4) Atomicity: if update_chapter fails mid-transaction, save_revision is rolled back (no orphan applied revision)
+        ws = deps.workspace_service()
+        before_revs = ws.list_revisions(pid, limit=100)
+        original_update = ws.update_chapter
+
+        def _boom(*args, **kwargs):
+            raise RuntimeError("simulated disk error")
+
+        monkeypatch.setattr(ws, "update_chapter", _boom)
+        try:
+            res_fail = _tool_dict(
+                await mcp.call_tool(
+                    "save_chapter_revision",
+                    {
+                        "project_id": pid,
+                        "chapter_id": cid,
+                        "revised_text": orig_body + "\n\n补充尾段。",
+                        "change_summary": ["事务回滚测试"],
+                        "apply_to_chapter": True,
+                    },
+                )
+            )
+            assert res_fail["ok"] is False
+        finally:
+            monkeypatch.setattr(ws, "update_chapter", original_update)
+
+        after_revs = ws.list_revisions(pid, limit=100)
+        assert len(after_revs) == len(before_revs)
+        assert ws.get_chapter(pid, cid).content == orig_body
+
+    asyncio.run(_run_mcp_checks())

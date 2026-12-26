@@ -21,7 +21,7 @@ from ..knowledge.context_blocks import build_context_blocks
 from ..llm.prompt_loader import SKILL_REFS_DIR, load_ref
 from ..schemas import MaterialSearchRequest
 from ..services.creation_service import ChapterLockedError, run_coro_blocking
-from ..services.diff_service import DiffService
+from ..services.diff_service import DiffService, compute_text_hash
 from ..services.export_service import ExportError, ExportService
 from ..services.summary_service import compute_content_hash
 from ..services.workspace_service import (
@@ -793,8 +793,13 @@ def build_mcp_server(
         used_material_ids: list[str] | None = None,
         risk_warnings: list[str] | None = None,
         goal: str = "正文去AI味与润色修订",
+        force_overwrite: bool = False,
     ) -> dict:
-        """保存章节修订记录（含改动说明与引用素材ID），并默认将修订稿写回章节正文。"""
+        """保存章节修订记录（含改动说明与引用素材ID），并默认将修订稿写回章节正文。
+        - 若 apply_to_chapter=True 且原章 ≥500 字、新稿字数骤降 >40% 且未传 force_overwrite=True，
+          将自动转为待审候选修订稿并返回 WORD_COUNT_DROP_GUARD（不覆盖正文）；
+        - 落库与写回正文在同一 SQLite atomic_write 事务内原子完成，并写入 base_content_hash / applied_content_hash 以支持冲突校验与回滚。
+        """
         ws = workspace_fn()
         ch = ws.get_chapter(project_id, chapter_id)
         if apply_to_chapter and ch.status == "locked":
@@ -808,6 +813,21 @@ def build_mcp_server(
                 "code": "CHAPTER_LOCKED",
                 "error": f"章节《{ch.title}》处于 locked 定稿状态，不能直接写回正文；可传 apply_to_chapter=False 仅记录修订稿。",
             }
+        if apply_to_chapter:
+            guarded, _guard_rev, guard_payload = _get_diff().guard_chapter_overwrite(
+                project_id,
+                chapter_id,
+                revised_text,
+                force_overwrite=force_overwrite,
+                reason=goal or "save_chapter_revision",
+                source_engine="dsh",
+            )
+            if guarded:
+                return guard_payload
+
+        orig_content = ch.content or ""
+        base_hash = compute_text_hash(orig_content)
+        applied_hash = compute_text_hash(revised_text) if apply_to_chapter else ""
         ctx = ws.get_context(project_id)
         run = ws.create_run(
             project_id,
@@ -815,27 +835,30 @@ def build_mcp_server(
             "mcp_revision",
             goal,
             ctx,
-            {"chapterId": chapter_id, "applyToChapter": apply_to_chapter},
+            {"chapterId": chapter_id, "applyToChapter": apply_to_chapter, "forceOverwrite": force_overwrite},
         )
         try:
-            rev = ws.save_revision(
-                run.id,
-                project_id,
-                chapter_id,
-                ch.content,
-                revised_text,
-                change_summary or ["优化结构与语言质感"],
-                used_material_ids or [],
-                risk_warnings or [],
-                {"goal": goal},
-                {"usedMaterialIds": used_material_ids or []},
-                status="applied" if apply_to_chapter else "pending",
-                scope="chapter",
-                before_snapshot=ch.content if apply_to_chapter else "",
-                source_engine="dsh",
-            )
-            if apply_to_chapter:
-                ws.update_chapter(project_id, chapter_id, content=revised_text, status="revised")
+            with ws.atomic_write():
+                rev = ws.save_revision(
+                    run.id,
+                    project_id,
+                    chapter_id,
+                    orig_content,
+                    revised_text,
+                    change_summary or ["优化结构与语言质感"],
+                    used_material_ids or [],
+                    risk_warnings or [],
+                    {"goal": goal},
+                    {"usedMaterialIds": used_material_ids or []},
+                    status="applied" if apply_to_chapter else "pending",
+                    scope="chapter",
+                    before_snapshot=orig_content,
+                    base_content_hash=base_hash,
+                    applied_content_hash=applied_hash,
+                    source_engine="dsh",
+                )
+                if apply_to_chapter:
+                    ws.update_chapter(project_id, chapter_id, content=revised_text, status="revised")
             ws.complete_run(run.id, {"revisionId": rev.id}, f"已生成修订记录（{len(change_summary)} 项改动）")
             return {
                 "ok": True,
