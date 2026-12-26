@@ -32,8 +32,13 @@ import { AssetsOverview } from '@/components/asset-hierarchy/AssetsOverview';
 import { BookOutlineEditor } from '@/components/asset-hierarchy/BookOutlineEditor';
 import { CharacterEditDrawer } from '@/components/asset-hierarchy/CharacterEditDrawer';
 import { ForeshadowBoard } from '@/components/asset-hierarchy/ForeshadowBoard';
+import { LoreEntriesPanel } from '@/components/asset-hierarchy/LoreEntriesPanel';
+import { TimelinePanel } from '@/components/asset-hierarchy/TimelinePanel';
 import { VolumeOutlineEditor } from '@/components/asset-hierarchy/VolumeOutlineEditor';
-import { ChapterTreeByVolume } from '@/components/chapter-tree/ChapterTreeByVolume';
+import {
+  ChapterTreeByVolume,
+  resolveDefaultVolumeIdForNewChapter
+} from '@/components/chapter-tree/ChapterTreeByVolume';
 import { CharacterStatePanel } from '@/components/chapter-tree/CharacterStatePanel';
 import { ContextChatPanel } from '@/components/chat/ContextChatPanel';
 import { ProjectDashboard } from '@/components/dashboard/ProjectDashboard';
@@ -44,6 +49,7 @@ import { WorkbenchMain } from '@/components/workbench/WorkbenchMain';
 import {
   createChapter,
   createProject,
+  createVolume,
   deleteChapter,
   deleteProject,
   emitLocalEvent,
@@ -52,8 +58,10 @@ import {
   isApiError,
   listVolumes,
   reorderChapters,
+  saveChapterContent,
   updateChapterStatus
 } from '@/lib/api/writer-agent-api';
+import { ESCAPE_PRIORITY, useModalEscape } from '@/lib/modal-escape-stack';
 import { useWorkspaceStore, type StudioLayout } from '@/stores/workspace-store';
 import type {
   ActivePanel,
@@ -64,10 +72,7 @@ import type {
 } from '@/types/workspace';
 import { useToast } from '@/components/ui/toast';
 import { useConfirmDanger } from '@/components/ui/confirm-dialog';
-import {
-  isConfirmDialogOpen,
-  ModelApiSettingsModal
-} from '@/components/settings/ModelApiSettingsPanel';
+import { ModelApiSettingsModal } from '@/components/settings/ModelApiSettingsPanel';
 
 export type ServiceHealthState = 'checking' | 'online' | 'offline';
 
@@ -413,9 +418,11 @@ export function AppShell({ children, projectId, chapterId }: AppShellProps) {
     setIsCreatingChapter(true);
     try {
       const order = chapters.reduce((max, c) => Math.max(max, c.chapterOrder), 0) + 1;
+      const defaultVolumeId = resolveDefaultVolumeIdForNewChapter(chapters, activeChapterId);
       const chapter = await createChapter(activeProjectId, {
         title: `第${order}章`,
-        chapterOrder: order
+        chapterOrder: order,
+        ...(defaultVolumeId ? { volumeId: defaultVolumeId } : {})
       });
       await hydrateWorkspace(activeProjectId);
       setChapter(chapter.id);
@@ -424,6 +431,39 @@ export function AppShell({ children, projectId, chapterId }: AppShellProps) {
       show(getReadableErrorMessage(error), { type: 'error' });
     } finally {
       setIsCreatingChapter(false);
+    }
+  }
+
+  async function handleMoveChapterToVolume(chId: string, volumeId: string | null) {
+    if (!activeProjectId) return;
+    try {
+      const updated = await saveChapterContent(activeProjectId, chId, { volumeId });
+      updateChapterInWorkspace(updated);
+      const targetVol = volumeId ? volumes.find((v) => v.id === volumeId) : null;
+      show(
+        targetVol ? `已移至《${targetVol.title || `第${targetVol.volumeOrder}卷`}》` : '已移至未分卷',
+        { type: 'success' }
+      );
+    } catch (error) {
+      show(getReadableErrorMessage(error), { type: 'error' });
+    }
+  }
+
+  async function handleCreateVolumeFromWorkbench(): Promise<Volume | null> {
+    if (!activeProjectId) return null;
+    try {
+      const nextOrder = volumes.reduce((max, v) => Math.max(max, v.volumeOrder || 0), 0) + 1;
+      const created = await createVolume(activeProjectId, {
+        title: `第${nextOrder}卷`,
+        volumeOrder: nextOrder
+      });
+      setVolumes((prev) => [...prev, created]);
+      useWorkspaceStore.getState().bumpAssetVersion('volumes');
+      show(`已新建第 ${created.volumeOrder} 卷`, { type: 'success' });
+      return created;
+    } catch (error) {
+      show(getReadableErrorMessage(error), { type: 'error' });
+      return null;
     }
   }
 
@@ -530,20 +570,12 @@ export function AppShell({ children, projectId, chapterId }: AppShellProps) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [projectId, chapterId]);
 
-  // UI-BLOCKER-01: 新建小说全局弹窗（z-[300]）使用捕获阶段拦截 Esc，避免穿透关闭底层 DrawerShell，并对更高层级 ConfirmDialog 让行
-  useEffect(() => {
-    if (!newBookOpen) return;
-    function onKeyDown(event: KeyboardEvent) {
-      if (event.key !== 'Escape') return;
-      if (isConfirmDialogOpen()) return;
-      event.preventDefault();
-      event.stopPropagation();
-      event.stopImmediatePropagation();
-      setNewBookOpen(false);
-    }
-    window.addEventListener('keydown', onKeyDown, true);
-    return () => window.removeEventListener('keydown', onKeyDown, true);
-  }, [newBookOpen]);
+  // T-02: 新建小说全局弹窗（z-[300]）委托全局 LIFO Escape 栈（MODAL 优先级，自动对 ConfirmDialog 让行且不穿透 DrawerShell）
+  useModalEscape(newBookOpen, () => setNewBookOpen(false), {
+    id: 'app-shell-new-book-modal',
+    priority: ESCAPE_PRIORITY.MODAL,
+    canClose: busyProjectAction !== 'create'
+  });
 
   useEffect(() => {
     if (!projectMenuOpen && !moreMenuOpen && !statusMenuOpenFor) return;
@@ -654,11 +686,35 @@ export function AppShell({ children, projectId, chapterId }: AppShellProps) {
     if (selection.kind === 'character') {
       return <CharacterEditDrawer projectId={activeProjectId} characterId={selection.id} />;
     }
+    if (selection.kind === 'lore') {
+      return (
+        <LoreEntriesPanel
+          projectId={activeProjectId}
+          selectedId={selection.id}
+          onSelect={(entryId) =>
+            setSelection(entryId ? { kind: 'lore', id: entryId } : { kind: 'lore', id: '__all__' })
+          }
+        />
+      );
+    }
+    if (selection.kind === 'timeline') {
+      return (
+        <TimelinePanel
+          projectId={activeProjectId}
+          selectedId={selection.id}
+          onSelect={(eventId) =>
+            setSelection(
+              eventId ? { kind: 'timeline', id: eventId } : { kind: 'timeline', id: '__all__' }
+            )
+          }
+        />
+      );
+    }
     if (selection.kind === 'foreshadow') {
       return (
         <ForeshadowBoard
           projectId={activeProjectId}
-          selectedId={selection.id}
+          selectedId={selection.id === '__board__' ? null : selection.id}
           onSelect={(fid) => setSelection({ kind: 'foreshadow', id: fid })}
         />
       );
@@ -780,6 +836,7 @@ export function AppShell({ children, projectId, chapterId }: AppShellProps) {
                   setSelection(null);
                 }}
                 onReorder={handleReorder}
+                onMoveChapterToVolume={handleMoveChapterToVolume}
               />
             </div>
             <CharacterStatePanel projectId={activeProjectId} chapterId={activeChapterId} />
@@ -797,6 +854,9 @@ export function AppShell({ children, projectId, chapterId }: AppShellProps) {
             projectId={activeProjectId}
             chapterId={activeChapterId}
             selection={selection}
+            volumes={volumes}
+            chapters={chapters}
+            onCreateVolume={handleCreateVolumeFromWorkbench}
             tab={workbenchTab}
             onTabChange={setWorkbenchTab}
             chapterTreeOpen={chapterTreeOpen}
@@ -1020,7 +1080,7 @@ export function AppShell({ children, projectId, chapterId }: AppShellProps) {
                   <button
                     type="button"
                     disabled={!activeProjectId}
-                    title={!activeProjectId ? '请先选择一部小说' : '导出整书为 TXT 或 Markdown'}
+                    title={!activeProjectId ? '请先选择一部小说' : '导出整书或设定集（TXT / MD / Word）'}
                     onClick={() => {
                       setMoreMenuOpen(false);
                       setExportModalOpen(true);

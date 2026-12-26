@@ -10,7 +10,9 @@ import {
   Bookmark,
   ChevronDown,
   ClipboardCheck,
+  Crosshair,
   Download,
+  FileDiff,
   FileText,
   History,
   KeyRound,
@@ -38,7 +40,7 @@ import {
   isApiError,
   knowledgeQuery,
   listForeshadowing,
-  runDiagnoseWorkflow,
+  listRevisionsPage,
   runFusionRevision,
   saveChapterContent,
   scanChapterDeAi,
@@ -48,13 +50,17 @@ import {
   type ChapterSummary as ChapterSummaryDTO,
   type ConsistencyIssue,
   type DeAiScanResult,
-  type DiagnoseResponse,
-  type ForeshadowingTracking,
-  type MaterialSearchResponse
+  type ForeshadowingTracking
 } from '@/lib/api/writer-agent-api';
+import { ESCAPE_PRIORITY, useModalEscape } from '@/lib/modal-escape-stack';
 import { useWorkspaceStore } from '@/stores/workspace-store';
 import { useToast } from '@/components/ui/toast';
 import { useConfirm } from '@/components/ui/confirm-dialog';
+import {
+  RevisionDiffPanel,
+  formatRevisionStatusMeta,
+  splitNonEmptyParagraphs
+} from '@/components/diff/RevisionDiffPanel';
 import type { ChapterSummary, MemorySyncStatus, RevisionRecordSummary } from '@/types/workspace';
 
 type ChapterStatus = ChapterSummary['status'];
@@ -201,23 +207,91 @@ export function clearLocalDraftOnLock(
   return true;
 }
 
-/** 判断打开章节时是否应弹出本地草稿恢复横幅（locked 章节不弹出）。 */
+/**
+ * 判断打开章节时是否应弹出本地草稿恢复横幅（locked 章节不弹出）。
+ * T-06：若传入 cleanupCtx，当草稿与服务端一致或早于/等于服务端 updatedAt 且非保存失败态时，
+ * 自动调用 removeLocalDraft 静默清理 localStorage，杜绝陈旧脏键累积。
+ */
 export function shouldOfferDraftRecovery(
   draft: LocalChapterDraft | null,
   serverContent: string,
   serverUpdatedAt?: string,
-  isLocked?: boolean
+  isLocked?: boolean,
+  cleanupCtx?: { projectId: string; chapterId: string }
 ): boolean {
   if (!draft || isLocked) return false;
   const normalizedServer = (serverContent || '').replace(/\r\n?/g, '\n');
   const normalizedDraft = draft.content.replace(/\r\n?/g, '\n');
-  if (normalizedDraft === normalizedServer) return false;
+  if (normalizedDraft === normalizedServer) {
+    if (cleanupCtx) removeLocalDraft(cleanupCtx.projectId, cleanupCtx.chapterId);
+    return false;
+  }
   if (draft.savedFailed) return true;
   if (!serverUpdatedAt) return true;
   const draftMs = Date.parse(draft.updatedAt);
   const serverMs = Date.parse(serverUpdatedAt);
   if (Number.isNaN(draftMs) || Number.isNaN(serverMs)) return true;
-  return draftMs > serverMs;
+  if (draftMs <= serverMs) {
+    if (cleanupCtx) removeLocalDraft(cleanupCtx.projectId, cleanupCtx.chapterId);
+    return false;
+  }
+  return true;
+}
+
+/**
+ * B-04：基于统一 1-based 非空自然段规则，提取目标段落前后各 1~2 段作为只读衔接语境，
+ * 供「AI 搭档精修」「素材融合去 AI 味」与 0-Token 热点「精修此段」透传，防止改完上下脱节。
+ */
+export function extractSurroundingParagraphContext(
+  fullText: string,
+  target: { paragraphIndex?: number; selectedText?: string },
+  windowSize = 2
+): { paragraphIndex: number | null; contextBefore: string; contextAfter: string } {
+  const paragraphs = splitNonEmptyParagraphs(fullText);
+  if (paragraphs.length === 0) {
+    return { paragraphIndex: null, contextBefore: '', contextAfter: '' };
+  }
+
+  let idx0 = -1;
+  if (
+    typeof target.paragraphIndex === 'number' &&
+    target.paragraphIndex >= 1 &&
+    target.paragraphIndex <= paragraphs.length
+  ) {
+    idx0 = target.paragraphIndex - 1;
+  } else if (target.selectedText?.trim()) {
+    const selParas = splitNonEmptyParagraphs(target.selectedText);
+    const firstNeedle = selParas[0] ?? target.selectedText.trim();
+    const lastNeedle = selParas[selParas.length - 1] ?? firstNeedle;
+    const startIdx = paragraphs.findIndex((p) => p.includes(firstNeedle) || firstNeedle.includes(p));
+    if (startIdx !== -1) {
+      let endIdx = startIdx;
+      if (selParas.length > 1) {
+        const foundEnd = paragraphs.findIndex(
+          (p, i) => i >= startIdx && (p.includes(lastNeedle) || lastNeedle.includes(p))
+        );
+        if (foundEnd !== -1) endIdx = foundEnd;
+      }
+      const beforeStart = Math.max(0, startIdx - windowSize);
+      const afterEnd = Math.min(paragraphs.length, endIdx + 1 + windowSize);
+      return {
+        paragraphIndex: startIdx + 1,
+        contextBefore: paragraphs.slice(beforeStart, startIdx).join('\n'),
+        contextAfter: paragraphs.slice(endIdx + 1, afterEnd).join('\n')
+      };
+    }
+  }
+
+  if (idx0 === -1) {
+    return { paragraphIndex: null, contextBefore: '', contextAfter: '' };
+  }
+  const beforeStart = Math.max(0, idx0 - windowSize);
+  const afterEnd = Math.min(paragraphs.length, idx0 + 1 + windowSize);
+  return {
+    paragraphIndex: idx0 + 1,
+    contextBefore: paragraphs.slice(beforeStart, idx0).join('\n'),
+    contextAfter: paragraphs.slice(idx0 + 1, afterEnd).join('\n')
+  };
 }
 
 function getSelectionText(): string {
@@ -257,6 +331,13 @@ export function ChapterEditorClient() {
     workspace,
     applyWorkspace,
     updateChapterInWorkspace,
+    chapterContentCache,
+    chapterLoadingId,
+    chapterLoadError,
+    loadChapterContent,
+    patchLocalChapterContent,
+    revisionVersion,
+    bumpRevisionVersion,
     setChapter,
     setSelection,
     clearSelection,
@@ -280,13 +361,31 @@ export function ChapterEditorClient() {
     return workspace.activeChapter ?? workspace.chapters[0] ?? null;
   }, [workspace, context.chapterId]);
 
-  const chapterContent = (activeChapter?.content ?? '').replace(/\r\n?/g, '\n');
+  const activeChapterId = activeChapter?.id ?? null;
+  const cachedEntry = activeChapterId ? chapterContentCache[activeChapterId] : undefined;
+  const needsLazyLoad = Boolean(
+    activeChapter &&
+      activeChapter.contentLoaded === false &&
+      cachedEntry === undefined
+  );
+  const isChapterBodyLoading = Boolean(
+    activeChapterId && (chapterLoadingId === activeChapterId || needsLazyLoad) && !chapterLoadError
+  );
+  const chapterContent = (
+    cachedEntry?.content ??
+    activeChapter?.content ??
+    ''
+  ).replace(/\r\n?/g, '\n');
 
-  const [revisionPreview, setRevisionPreview] = useState('');
-  const [fusion, setFusion] = useState<MaterialSearchResponse | null>(null);
-  const [, setDiagnosis] = useState<DiagnoseResponse | null>(null);
   const [deAiScan, setDeAiScan] = useState<DeAiScanResult | null>(null);
   const [scanningDeAi, setScanningDeAi] = useState(false);
+
+  // v1.2 红绿 Diff 审阅抽屉与按章待审修订列表
+  const [chapterRevisionItems, setChapterRevisionItems] = useState<RevisionRecordSummary[] | null>(null);
+  const [diffRevision, setDiffRevision] = useState<RevisionRecordSummary | null>(null);
+  const editorContainerRef = useRef<HTMLDivElement | null>(null);
+  const highlightTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const highlightedElRef = useRef<HTMLElement | null>(null);
 
   const [isBusy, setIsBusy] = useState(false);
   const [statusUpdating, setStatusUpdating] = useState(false);
@@ -470,6 +569,37 @@ export function ChapterEditorClient() {
     }
   }, [context.projectId, hydrateWorkspace, workspace]);
 
+  // v1.2 百章正文懒加载：若当前章节未携带正文且不在缓存，按需拉取单章正文（AC-25）
+  useEffect(() => {
+    if (!context.projectId || !activeChapterId) return;
+    if (!needsLazyLoad) return;
+    void loadChapterContent(context.projectId, activeChapterId).catch(() => {
+      // 错误状态已由 store 写入 chapterLoadError 并由纸面错误卡展示重试
+    });
+  }, [activeChapterId, context.projectId, loadChapterContent, needsLazyLoad]);
+
+  // 刷新当前章节修订记录（供顶栏「待审修订」胶囊与历史抽屉使用）
+  const refreshChapterRevisions = useCallback(async () => {
+    if (!context.projectId || !activeChapterId) {
+      setChapterRevisionItems(null);
+      return;
+    }
+    try {
+      const page = await listRevisionsPage(context.projectId, {
+        chapterId: activeChapterId,
+        limit: 30
+      });
+      setChapterRevisionItems(page.items);
+    } catch {
+      // 后端尚未升级 v1.2 分页接口时回退 workspace.revisions
+      setChapterRevisionItems(null);
+    }
+  }, [activeChapterId, context.projectId]);
+
+  useEffect(() => {
+    void refreshChapterRevisions();
+  }, [refreshChapterRevisions, revisionVersion, workspace?.revisions]);
+
   // 切章 / 空章强制同步内容，彻底消灭“有字章切空章残留上章正文”
   useEffect(() => {
     if (!editor) return;
@@ -499,12 +629,12 @@ export function ChapterEditorClient() {
       lastDispatchedSelectionRef.current = '';
 
       isHydratingEditorRef.current = true;
-      editor.commands.setContent(textToHtml(chapterContent), false);
+      editor.commands.setContent(needsLazyLoad ? '' : textToHtml(chapterContent), false);
       isHydratingEditorRef.current = false;
 
       loadedChapterIdRef.current = activeChapter.id;
-      lastSyncedContentRef.current = chapterContent;
-      setWordCount(chapterContent.length);
+      lastSyncedContentRef.current = needsLazyLoad ? '' : chapterContent;
+      setWordCount(needsLazyLoad ? (activeChapter.wordCount ?? 0) : chapterContent.length);
       setChapterStatus(activeChapter.status);
       setTitleDraft(activeChapter.title ?? '');
       setIsEditingTitle(false);
@@ -524,31 +654,34 @@ export function ChapterEditorClient() {
       setMemorySyncStatus('idle');
       setToolsError(null);
       setDeAiScan(null);
+      setDiffRevision(null);
       setConsistencyLoading(false);
       setQaLoading(false);
       setForeshadowingLoading(false);
 
-      // 检测是否存在未同步本地草稿（locked 章节不弹出恢复条）
-      const draft = readLocalDraft(context.projectId, activeChapter.id);
-      if (
-        shouldOfferDraftRecovery(
-          draft,
-          chapterContent,
-          activeChapter.updatedAt,
-          activeChapter.status === 'locked'
-        )
-      ) {
-        setPendingLocalDraft(draft);
-      } else {
-        if (draft && draft.content.replace(/\r\n?/g, '\n') === chapterContent) {
-          removeLocalDraft(context.projectId, activeChapter.id);
+      if (!needsLazyLoad) {
+        // 检测是否存在未同步本地草稿（T-06 自动清理过期非失败草稿；locked 章节不弹出恢复条）
+        const draft = readLocalDraft(context.projectId, activeChapter.id);
+        if (
+          shouldOfferDraftRecovery(
+            draft,
+            chapterContent,
+            activeChapter.updatedAt,
+            activeChapter.status === 'locked',
+            { projectId: context.projectId, chapterId: activeChapter.id }
+          )
+        ) {
+          setPendingLocalDraft(draft);
+        } else {
+          setPendingLocalDraft(null);
         }
+      } else {
         setPendingLocalDraft(null);
       }
       return;
     }
 
-    // 同一章节：若服务端内容在非脏态下发生变化（例如 AI 搭档写回），同步到编辑器
+    // 同一章节：若服务端内容在非脏态下发生变化（例如懒加载完成或 AI 搭档写回），同步到编辑器
     if (activeChapter.status !== chapterStatus && !statusUpdating) {
       setChapterStatus(activeChapter.status);
       if (activeChapter.status === 'locked') {
@@ -560,12 +693,25 @@ export function ChapterEditorClient() {
         setSaveStatus('saved');
       }
     }
-    if (!isDirtyRef.current && chapterContent !== lastSyncedContentRef.current) {
+    if (!needsLazyLoad && !isDirtyRef.current && chapterContent !== lastSyncedContentRef.current) {
       isHydratingEditorRef.current = true;
       editor.commands.setContent(textToHtml(chapterContent), false);
       isHydratingEditorRef.current = false;
       lastSyncedContentRef.current = chapterContent;
       setWordCount(chapterContent.length);
+
+      const draft = readLocalDraft(context.projectId, activeChapter.id);
+      if (
+        shouldOfferDraftRecovery(
+          draft,
+          chapterContent,
+          activeChapter.updatedAt,
+          activeChapter.status === 'locked',
+          { projectId: context.projectId, chapterId: activeChapter.id }
+        )
+      ) {
+        setPendingLocalDraft(draft);
+      }
     }
   }, [
     activeChapter,
@@ -575,6 +721,7 @@ export function ChapterEditorClient() {
     context.projectId,
     editor,
     markDirtyState,
+    needsLazyLoad,
     statusUpdating
   ]);
 
@@ -588,11 +735,16 @@ export function ChapterEditorClient() {
     if (isEditingTitle) titleInputRef.current?.focus();
   }, [isEditingTitle]);
 
-  // 组件卸载清理所有防抖计时器与离开守卫
+  // 组件卸载清理所有防抖计时器、脉冲高亮与离开守卫
   useEffect(() => {
     return () => {
       clearPendingTimers();
       if (selectionTimerRef.current) clearTimeout(selectionTimerRef.current);
+      if (highlightTimerRef.current) clearTimeout(highlightTimerRef.current);
+      if (highlightedElRef.current) {
+        highlightedElRef.current.classList.remove('wa-para-highlight');
+        highlightedElRef.current = null;
+      }
       registerLeaveGuard(null);
       setEditorDirty(false);
     };
@@ -818,7 +970,11 @@ export function ChapterEditorClient() {
     return () => window.removeEventListener('beforeunload', onBeforeUnload);
   }, [isDirty]);
 
-  // 导出下拉菜单点击外部或 Esc 关闭
+  // 导出下拉菜单点击外部关闭，Esc 接入全局栈
+  useModalEscape(exportMenuOpen, () => setExportMenuOpen(false), {
+    priority: ESCAPE_PRIORITY.MODAL
+  });
+
   useEffect(() => {
     if (!exportMenuOpen) return;
     function onPointerDown(event: MouseEvent) {
@@ -826,24 +982,27 @@ export function ChapterEditorClient() {
         setExportMenuOpen(false);
       }
     }
-    function onKeyDown(event: KeyboardEvent) {
-      if (event.key === 'Escape') setExportMenuOpen(false);
-    }
     document.addEventListener('mousedown', onPointerDown);
-    window.addEventListener('keydown', onKeyDown);
     return () => {
       document.removeEventListener('mousedown', onPointerDown);
-      window.removeEventListener('keydown', onKeyDown);
     };
   }, [exportMenuOpen]);
 
   const chapterRevisions = useMemo<RevisionRecordSummary[]>(() => {
-    if (!workspace?.revisions || !activeChapter?.id) return [];
-    return workspace.revisions
-      .filter((revision) => revision.chapterId === activeChapter.id)
+    if (!activeChapter?.id) return [];
+    const sourceList =
+      chapterRevisionItems !== null
+        ? chapterRevisionItems
+        : (workspace?.revisions ?? []).filter((revision) => revision.chapterId === activeChapter.id);
+    return sourceList
       .slice()
       .sort((a, b) => (a.createdAt < b.createdAt ? 1 : a.createdAt > b.createdAt ? -1 : 0));
-  }, [workspace?.revisions, activeChapter?.id]);
+  }, [chapterRevisionItems, workspace?.revisions, activeChapter?.id]);
+
+  const pendingRevisions = useMemo(
+    () => chapterRevisions.filter((revision) => revision.status === 'pending'),
+    [chapterRevisions]
+  );
 
   async function handleStatusChange(nextStatus: ChapterStatus) {
     if (!activeChapter || !context.projectId || statusUpdating) return;
@@ -961,7 +1120,7 @@ export function ChapterEditorClient() {
     showToast('已丢弃本地草稿', { type: 'info' });
   }
 
-  async function handleExportChapter(format: 'txt' | 'md') {
+  async function handleExportChapter(format: 'txt' | 'md' | 'docx') {
     if (!activeChapter || !context.projectId || exportingChapter) return;
     setExportMenuOpen(false);
     setExportingChapter(true);
@@ -970,6 +1129,12 @@ export function ChapterEditorClient() {
       if (isDirtyRef.current && !isLocked) {
         const savedOk = await persistChapter('flush');
         if (!savedOk) {
+          if (format === 'docx') {
+            showToast('暂无法连接本地服务，Word (.docx) 导出需先恢复本地服务后重试', {
+              type: 'warning'
+            });
+            return;
+          }
           const exportLocal = await confirm({
             title: '暂无法同步到本机服务',
             body: '当前修改尚未保存，是否直接导出编辑器里正在写的内容？',
@@ -1123,6 +1288,75 @@ export function ChapterEditorClient() {
   const selectedText = context.selectedText ?? '';
   const sourceForAction = selectedText || (editor ? getEditorPlainText(editor) : chapterContent);
 
+  /**
+   * UI-08 §2.1 / OPS C-28：点击 0-Token 体检热点「第 N 段」平滑滚至目标非空自然段并施加 2.5s 柔和脉冲高亮（不弹多余 Toast）。
+   */
+  const scrollToAndHighlightParagraph = useCallback((paragraphIndex: number) => {
+    const container = editorContainerRef.current;
+    if (!container || paragraphIndex < 1) return;
+    const paragraphs = Array.from(container.querySelectorAll<HTMLElement>('.ProseMirror p')).filter(
+      (el) => (el.textContent ?? '').trim().length > 0
+    );
+    const targetEl = paragraphs[paragraphIndex - 1];
+    if (!targetEl) return;
+
+    if (highlightTimerRef.current) {
+      clearTimeout(highlightTimerRef.current);
+      highlightTimerRef.current = null;
+    }
+    if (highlightedElRef.current) {
+      highlightedElRef.current.classList.remove('wa-para-highlight');
+      highlightedElRef.current = null;
+    }
+
+    targetEl.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    // 强制重排以确保重复点击同一段也能重新触发脉冲动画
+    void targetEl.offsetWidth;
+    targetEl.classList.add('wa-para-highlight');
+    highlightedElRef.current = targetEl;
+    highlightTimerRef.current = setTimeout(() => {
+      targetEl.classList.remove('wa-para-highlight');
+      if (highlightedElRef.current === targetEl) {
+        highlightedElRef.current = null;
+      }
+      highlightTimerRef.current = null;
+    }, 2500);
+  }, []);
+
+  /** B-04：组装附带前后 1~2 段只读语境的 AI 搭档精修指令（统一要求产出 candidate 进红绿 Diff）。 */
+  const sendPartnerPolishWithContext = useCallback(
+    (opts: { targetText: string; paragraphIndex?: number; reasons?: string[] }) => {
+      if (!activeChapter) return;
+      if (isLocked) {
+        emitLocalEvent('chapter_lock_blocked', { source: 'editor_ui', action: 'ai_write' });
+        showToast('本章已定稿锁定，为保护定稿已阻止修改', { type: 'warning' });
+        return;
+      }
+      const fullPlain = editor ? getEditorPlainText(editor) : chapterContent;
+      const ctx = extractSurroundingParagraphContext(fullPlain, {
+        paragraphIndex: opts.paragraphIndex,
+        selectedText: opts.targetText
+      });
+      const paraLabel = ctx.paragraphIndex ? `第 ${ctx.paragraphIndex} 段` : '选中片段';
+      const sections: string[] = [
+        `请针对《${activeChapter.title}》(chapter_id=${activeChapter.id})的${paraLabel}做精准去 AI 味与节奏精修，并调用 patch_chapter_segment(..., apply_mode="candidate") 生成待审候选修订稿（严禁直接覆盖整章）。`,
+        '【硬性约束】仅重写目标段内容，下方提供的上下文仅供衔接人称、语气与场景，严禁改动上下文任何一字。'
+      ];
+      if (opts.reasons && opts.reasons.length > 0) {
+        sections.push(`问题诊断：${opts.reasons.join('；')}`);
+      }
+      if (ctx.contextBefore) {
+        sections.push(`【只读上文语境（严禁改动）】\n${ctx.contextBefore}`);
+      }
+      sections.push(`【目标精修段】\n${opts.targetText}`);
+      if (ctx.contextAfter) {
+        sections.push(`【只读下文语境（严禁改动）】\n${ctx.contextAfter}`);
+      }
+      sendPromptToAgent(sections.join('\n\n'), true);
+    },
+    [activeChapter, chapterContent, editor, isLocked, sendPromptToAgent, showToast]
+  );
+
   async function runDeAiScan() {
     const raw = (editor ? getEditorPlainText(editor) : chapterContent).trim();
     if (!raw) {
@@ -1144,83 +1378,47 @@ export function ChapterEditorClient() {
     }
   }
 
-  async function runDiagnose() {
-    if (!sourceForAction) return null;
-    setIsToolsDrawerOpen(true);
-    setIsBusy(true);
-    setToolsError(null);
-    setRevisionPreview('正在诊断段落问题…');
-    try {
-      const result = await runDiagnoseWorkflow(
-        sourceForAction,
-        context.selectedParagraphIds,
-        '降低AI味，增强冲击',
-        context
-      );
-      applyWorkspace(result.workspace);
-      setDiagnosis(result.diagnosis);
-      const first = result.diagnosis.paragraphs[0];
-      if (first) {
-        setRevisionPreview(
-          [
-            '诊断结果：' + first.problems.join('、'),
-            '素材需求：' + first.needCategories.join('、'),
-            '检索关键词：' + first.materialQuery,
-            '修订目标：' + first.rewriteGoal
-          ].join('\n')
-        );
-      } else {
-        setRevisionPreview('已完成诊断，未发现明显段落问题。');
-      }
-      return result.diagnosis;
-    } catch (error) {
-      const errState = handleAiError(error, 'diagnose');
-      setToolsError(errState);
-      setRevisionPreview('');
-      return null;
-    } finally {
-      setIsBusy(false);
-    }
-  }
-
-  async function runFusion() {
-    if (!sourceForAction) return;
+  async function runFusion(customTargetText?: string) {
+    const targetText = customTargetText ?? sourceForAction;
+    if (!targetText || !activeChapter) return;
     if (isLocked) {
       emitLocalEvent('chapter_lock_blocked', { source: 'editor_ui', action: 'ai_write' });
       showToast('本章已定稿锁定，为保护定稿已阻止修改', { type: 'warning' });
       return;
     }
-    setIsToolsDrawerOpen(true);
     setIsBusy(true);
     setToolsError(null);
-    setRevisionPreview('正在执行：诊断 → 素材检索 → 融合修订…');
     try {
+      const fullPlain = editor ? getEditorPlainText(editor) : chapterContent;
+      const surrounding =
+        selectedText || customTargetText
+          ? extractSurroundingParagraphContext(fullPlain, { selectedText: targetText })
+          : { contextBefore: '', contextAfter: '' };
       const result = await runFusionRevision(
-        sourceForAction,
+        targetText,
         context.selectedParagraphIds,
-        '降低AI味，融合素材修订，让文字更有吸引力',
+        '降低AI味，融合素材修订，让文字更有吸引力（仅重写目标段，严禁改动上下文）',
         context.activeMaterialLibraryIds,
-        context
+        context,
+        {
+          contextBefore: surrounding.contextBefore || undefined,
+          contextAfter: surrounding.contextAfter || undefined
+        }
       );
       applyWorkspace(result.workspace);
-      setDiagnosis(result.diagnosis);
-      setFusion(result.materialResult);
-      setRevisionPreview(
-        [
-          '修订结果：',
-          result.revision.revisedText,
-          '',
-          '改动说明：',
-          ...result.revision.changeSummary.map((item) => '· ' + item),
-          '',
-          '参考素材：' + result.materialResult.hits.length + ' 条',
-          ...result.materialResult.fusionHints.slice(0, 4).map((item) => '· ' + item)
-        ].join('\n')
-      );
+      bumpRevisionVersion();
+      // 第二层闭环：融合生成候选稿后无缝切换至红绿 Diff 审阅抽屉（UI-08 §2.1）
+      setIsToolsDrawerOpen(false);
+      if (result.revisionRecord) {
+        setDiffRevision({
+          ...result.revisionRecord,
+          status: result.revisionRecord.status ?? 'pending'
+        });
+      }
+      void refreshChapterRevisions();
     } catch (error) {
       const errState = handleAiError(error, 'fusion');
       setToolsError(errState);
-      setRevisionPreview('');
     } finally {
       setIsBusy(false);
     }
@@ -1402,6 +1600,15 @@ export function ChapterEditorClient() {
                     <FileText size={12} className="shrink-0 text-ink-muted" />
                     <span>导出为 Markdown (.md)</span>
                   </button>
+                  <button
+                    type="button"
+                    role="menuitem"
+                    onClick={() => void handleExportChapter('docx')}
+                    className="flex w-full items-center gap-2 whitespace-nowrap rounded-lg px-2.5 py-1.5 text-left text-xs text-ink transition hover:bg-sunken"
+                  >
+                    <FileText size={12} className="shrink-0 text-ink-muted" />
+                    <span>导出为 Word (.docx)</span>
+                  </button>
                 </div>
               )}
             </div>
@@ -1480,9 +1687,20 @@ export function ChapterEditorClient() {
             />
             <ToolPill
               icon={ClipboardCheck}
-              label="诊断融合"
+              label="去 AI 味体检"
               onClick={() => setIsToolsDrawerOpen(true)}
             />
+            {pendingRevisions.length > 0 && (
+              <button
+                type="button"
+                onClick={() => setDiffRevision(pendingRevisions[0])}
+                title="查看并逐段确认 AI 生成的待审修订稿"
+                className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-full border border-accent-border bg-accent-soft px-2.5 py-1 text-[11px] font-medium text-accent transition hover:bg-[#F3DFD3]"
+              >
+                <FileDiff size={11} />
+                <span>待审修订 ({pendingRevisions.length})</span>
+              </button>
+            )}
           </div>
 
           {!selectedText && (
@@ -1577,70 +1795,37 @@ export function ChapterEditorClient() {
           </div>
         )}
 
-        {/* 划词上下文浮条：仅选中文本时柔和出现 */}
+        {/* 划词上下文浮条：收口为 2 个清晰主动作（UI-08 §2.1 / OPS C-27），统一产出 pending 候选稿进 Diff */}
         {selectedText && (
           <div className="mb-3 flex flex-wrap items-center gap-2 rounded-xl border border-accent-border bg-accent-soft px-3.5 py-2 text-xs">
             <span className="font-medium text-warn-ink">已选 {selectedText.length} 字</span>
             <button
               type="button"
               disabled={isLocked}
-              title={isLocked ? '本章已定稿锁定，请先解锁后再修改' : '让 AI 搭档精修选中段落'}
-              onClick={() => {
-                if (isLocked) {
-                  emitLocalEvent('chapter_lock_blocked', {
-                    source: 'editor_ui',
-                    action: 'ai_write'
-                  });
-                  return;
-                }
-                sendPromptToAgent(
-                  `请针对我在《${activeChapter.title}》选中的这段内容做结构与节奏精修，保留原有伏笔与人物性格：\n\n${selectedText}`,
-                  true
-                );
-              }}
-              className="inline-flex items-center gap-1 rounded-lg bg-ink px-2.5 py-1 text-[11px] font-medium text-white transition hover:bg-[#292524] disabled:cursor-not-allowed disabled:opacity-45"
+              title={
+                isLocked
+                  ? '本章已定稿锁定，请先解锁后再修改'
+                  : '附前后只读语境，让 AI 搭档生成候选修订稿进 Diff 确认'
+              }
+              onClick={() => sendPartnerPolishWithContext({ targetText: selectedText })}
+              className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-lg bg-ink px-2.5 py-1 text-[11px] font-medium text-white transition hover:bg-[#292524] disabled:cursor-not-allowed disabled:opacity-45"
             >
-              <WandSparkles size={11} />
-              搭档精修
+              <Sparkles size={11} />
+              AI 搭档精修
             </button>
             <button
               type="button"
-              disabled={isLocked}
-              title={isLocked ? '本章已定稿锁定，请先解锁后再修改' : '按风格包去 AI 味润色'}
-              onClick={() => {
-                if (isLocked) {
-                  emitLocalEvent('chapter_lock_blocked', {
-                    source: 'editor_ui',
-                    action: 'ai_write'
-                  });
-                  return;
-                }
-                sendPromptToAgent(
-                  `请读取去AI味规范并检索素材库，帮我把《${activeChapter.title}》里选中的这段文字去AI味润色并保存修订记录：\n\n${selectedText}`,
-                  true
-                );
-              }}
-              className="rounded-lg border border-accent-border bg-card px-2.5 py-1 text-[11px] font-medium text-accent transition hover:bg-paper disabled:cursor-not-allowed disabled:opacity-45"
-            >
-              去 AI 味
-            </button>
-            <button
-              type="button"
-              onClick={() => void runDiagnose()}
-              disabled={isBusy}
-              title={isBusy ? '正在处理中…' : '只读诊断所选段落问题'}
-              className="rounded-lg border border-border bg-card px-2.5 py-1 text-[11px] text-ink-secondary transition hover:text-ink disabled:cursor-not-allowed disabled:opacity-45"
-            >
-              诊断
-            </button>
-            <button
-              type="button"
-              onClick={() => void runFusion()}
+              onClick={() => void runFusion(selectedText)}
               disabled={isBusy || isLocked}
-              title={isLocked ? '本章已定稿锁定，请先解锁后再修改' : '检索素材并生成融合修订'}
-              className="rounded-lg border border-border bg-card px-2.5 py-1 text-[11px] text-ink-secondary transition hover:text-ink disabled:cursor-not-allowed disabled:opacity-45"
+              title={
+                isLocked
+                  ? '本章已定稿锁定，请先解锁后再修改'
+                  : '全段检索素材融合生成待审修订稿并打开红绿 Diff 面板'
+              }
+              className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-lg border border-accent-border bg-card px-2.5 py-1 text-[11px] font-medium text-accent transition hover:bg-paper disabled:cursor-not-allowed disabled:opacity-45"
             >
-              一键融合
+              {isBusy ? <Loader2 size={11} className="animate-spin" /> : <WandSparkles size={11} />}
+              素材融合去 AI 味
             </button>
             <button
               type="button"
@@ -1657,21 +1842,58 @@ export function ChapterEditorClient() {
           </div>
         )}
 
-        {/* 沉浸式纯白纸面正文编辑器（locked 时切柔和紫边只读纸面，仍可选中复制） */}
+        {/* 沉浸式纯白纸面正文编辑器（百章正文懒加载骨架 / 加载失败重试卡 / locked 紫边只读纸面） */}
         <article
+          ref={editorContainerRef}
           className={[
             'rounded-2xl border px-8 py-8 shadow-[0_1px_4px_rgba(28,25,23,0.03)] transition-colors sm:px-12 sm:py-10',
             isLocked ? 'border-locked-border/70 bg-paper/80' : 'border-border bg-card'
           ].join(' ')}
         >
-          <EditorContent editor={editor} />
+          {chapterLoadError && activeChapter ? (
+            <div className="flex min-h-[320px] flex-col items-center justify-center gap-3 text-center">
+              <span className="grid size-11 place-items-center rounded-2xl bg-danger-soft text-danger">
+                <AlertCircle size={20} />
+              </span>
+              <p className="max-w-sm text-[13.5px] leading-6 text-danger-ink">
+                加载本章正文失败，请确认本地服务正常运行后重试
+              </p>
+              <button
+                type="button"
+                onClick={() => {
+                  if (context.projectId && activeChapter.id) {
+                    void loadChapterContent(context.projectId, activeChapter.id, true).catch(() => {
+                      // 错误态由 store 维护
+                    });
+                  }
+                }}
+                className="inline-flex items-center gap-1.5 rounded-xl bg-ink px-4 py-2 text-xs font-medium text-white transition hover:bg-[#292524]"
+              >
+                <RefreshCw size={12} />
+                重试加载
+              </button>
+            </div>
+          ) : isChapterBodyLoading ? (
+            <div
+              aria-label="正在加载章节正文"
+              className="min-h-[calc(100vh-280px)] animate-pulse space-y-5 py-2"
+            >
+              <div className="h-4 w-[92%] rounded-md bg-track" />
+              <div className="h-4 w-full rounded-md bg-track" />
+              <div className="h-4 w-[84%] rounded-md bg-track" />
+              <div className="h-4 w-[96%] rounded-md bg-track" />
+              <div className="h-4 w-[60%] rounded-md bg-track" />
+            </div>
+          ) : (
+            <EditorContent editor={editor} />
+          )}
         </article>
       </div>
 
-      {/* 诊断与融合修订抽屉（含 0-Token 风格与 AI 味体检） */}
+      {/* 第一层：0-Token 去 AI 味体检抽屉（点击第 N 段定位脉冲高亮 + 精修直通 Diff，移除重复 <pre> 预览） */}
       {isToolsDrawerOpen && (
         <DrawerShell
-          title="体检与素材融合"
+          title="去 AI 味体检"
           subtitle="De-AI & Style Scan"
           onClose={() => setIsToolsDrawerOpen(false)}
         >
@@ -1789,31 +2011,48 @@ export function ChapterEditorClient() {
                       {deAiScan.hotspotParagraphs.map((hp) => (
                         <div
                           key={hp.index}
-                          className="space-y-2 rounded-xl border border-accent-border bg-card p-3 text-xs"
+                          onClick={() => scrollToAndHighlightParagraph(hp.index)}
+                          className="cursor-pointer space-y-2 rounded-xl border border-accent-border bg-card p-3 text-xs transition hover:border-accent/60 hover:bg-paper/60"
                         >
-                          <div className="flex items-center justify-between gap-2">
+                          <div className="flex flex-wrap items-center justify-between gap-2">
                             <span className="font-medium text-warn-ink">第 {hp.index} 段</span>
-                            <button
-                              type="button"
-                              disabled={isLocked}
-                              title={
-                                isLocked
-                                  ? '本章已定稿锁定，请先解锁后再修改'
-                                  : '让 AI 搭档仅微创重写此段'
-                              }
-                              onClick={() => {
-                                if (isLocked) return;
-                                setIsToolsDrawerOpen(false);
-                                sendPromptToAgent(
-                                  `请只针对《${activeChapter.title}》第 ${hp.index} 段做微创去 AI 味重写（保留其他段落一字不动）。\n\n问题诊断：${hp.reasons.join('；')}\n\n原段内容：\n${hp.text}\n\n要求：贴合本书绑定风格包的节奏，去掉套话，用具体动作/感官/对白替代直白情绪说明，禁止照抄参考范例原句。`,
-                                  true
-                                );
-                              }}
-                              className="inline-flex items-center gap-1 rounded-lg bg-accent-soft px-2.5 py-1 text-[11px] font-medium text-accent transition hover:bg-[#F3DFD3] disabled:cursor-not-allowed disabled:opacity-45"
-                            >
-                              <WandSparkles size={10} />
-                              让搭档微创重写此段
-                            </button>
+                            <div className="flex items-center gap-1.5">
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  scrollToAndHighlightParagraph(hp.index);
+                                }}
+                                title={`滚动至正文第 ${hp.index} 段并高亮提示`}
+                                className="inline-flex items-center gap-1 whitespace-nowrap rounded-lg border border-border bg-paper px-2 py-1 text-[11px] font-medium text-ink-secondary transition hover:bg-sunken hover:text-ink"
+                              >
+                                <Crosshair size={10} />
+                                定位正文
+                              </button>
+                              <button
+                                type="button"
+                                disabled={isLocked}
+                                title={
+                                  isLocked
+                                    ? '本章已定稿锁定，请先解锁后再修改'
+                                    : '附前后只读语境精修此段并生成 Diff 候选稿'
+                                }
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  if (isLocked) return;
+                                  setIsToolsDrawerOpen(false);
+                                  sendPartnerPolishWithContext({
+                                    targetText: hp.text,
+                                    paragraphIndex: hp.index,
+                                    reasons: hp.reasons
+                                  });
+                                }}
+                                className="inline-flex items-center gap-1 whitespace-nowrap rounded-lg bg-accent-soft px-2.5 py-1 text-[11px] font-medium text-accent transition hover:bg-[#F3DFD3] disabled:cursor-not-allowed disabled:opacity-45"
+                              >
+                                <WandSparkles size={10} />
+                                精修此段
+                              </button>
+                            </div>
                           </div>
                           <p className="line-clamp-3 leading-5 text-ink-secondary">{hp.preview}</p>
                           <div className="flex flex-wrap gap-1">
@@ -1838,84 +2077,71 @@ export function ChapterEditorClient() {
               )}
             </section>
 
-            <div className="space-y-3 border-t border-border pt-4">
-              <div className="text-[12px] font-semibold text-ink-secondary">
-                {selectedText ? `选区分析（${selectedText.length} 字）` : '整章深度诊断与素材融合'}
-              </div>
-              <div className="grid grid-cols-2 gap-2">
-                <button
-                  type="button"
-                  onClick={() => void runDiagnose()}
-                  disabled={!sourceForAction || isBusy}
-                  title={!sourceForAction ? '当前章节正文为空，无法诊断' : '执行 AI 段落诊断'}
-                  className="inline-flex items-center justify-center gap-1.5 rounded-xl border border-border-strong bg-card px-3 py-2 text-xs font-medium text-ink transition hover:bg-sunken disabled:cursor-not-allowed disabled:opacity-45"
-                >
-                  <ClipboardCheck size={14} />
-                  诊断问题
-                </button>
-                <button
-                  type="button"
-                  onClick={() => void runFusion()}
-                  disabled={!sourceForAction || isBusy || isLocked}
-                  title={
-                    isLocked
-                      ? '本章已定稿锁定，请先解锁后再修改'
-                      : !sourceForAction
-                        ? '当前章节正文为空，无法融合修订'
-                        : '检索素材库并执行融合修订'
-                  }
-                  className="inline-flex items-center justify-center gap-1.5 rounded-xl bg-ink px-3 py-2 text-xs font-medium text-white transition hover:bg-[#292524] disabled:cursor-not-allowed disabled:opacity-45"
-                >
-                  <WandSparkles size={14} />
-                  一键融合
-                </button>
-              </div>
-            </div>
-
-            {toolsError ? (
-              <ApiConfigErrorCard
-                error={toolsError}
-                onOpenSettings={requestOpenLlmSettings}
-                onRetry={() => void runDiagnose()}
-              />
-            ) : (
+            {/* 第二层入口：整章素材融合直接产出 pending 候选稿进入红绿 Diff 审阅 */}
+            <section className="space-y-3 rounded-2xl border border-border bg-card p-4">
               <div>
-                <div className="mb-1.5 flex items-center justify-between text-xs font-medium text-ink-secondary">
-                  <span>诊断 / 修订结果</span>
-                  <span className="text-[11px] font-normal text-ink-muted">
-                    {fusion ? `${fusion.hits.length} 条参考素材` : '未检索'}
-                  </span>
+                <div className="text-[13px] font-semibold text-ink">
+                  {selectedText ? `选区素材融合（${selectedText.length} 字）` : '整章素材融合去 AI 味'}
                 </div>
-                <pre className="min-h-48 whitespace-pre-wrap rounded-xl border border-border bg-paper p-3.5 text-[13px] leading-6 text-ink">
-                  {revisionPreview || '点击上方「诊断问题」或「一键融合」即可查看结果。'}
-                </pre>
+                <p className="mt-1 text-[11.5px] leading-5 text-ink-muted">
+                  全段聚合检索已启用素材库生成候选修订稿，完成后自动进入红绿 Diff 面板逐段确认写回。
+                </p>
               </div>
-            )}
-
-            <div>
-              <div className="mb-2 text-xs font-medium text-ink-secondary">最近修订</div>
-              <div className="space-y-2">
-                {(workspace?.revisions ?? []).slice(0, 3).map((revision) => (
-                  <div
-                    key={revision.id}
-                    className="rounded-xl border border-border bg-paper p-3 text-xs leading-5 text-ink-secondary"
-                  >
-                    <div className="font-mono text-[11px] text-accent">{revision.id}</div>
-                    <p className="mt-1 line-clamp-3 text-ink">{revision.revisedText}</p>
-                  </div>
-                ))}
-                {!workspace?.revisions?.length && (
-                  <div className="rounded-xl border border-dashed border-border-strong p-3 text-xs text-ink-muted">
-                    暂无修订版本。
-                  </div>
+              <button
+                type="button"
+                onClick={() => void runFusion()}
+                disabled={!sourceForAction || isBusy || isLocked}
+                title={
+                  isLocked
+                    ? '本章已定稿锁定，请先解锁后再修改'
+                    : !sourceForAction
+                      ? '当前章节正文为空，无法融合修订'
+                      : '全段检索素材并生成待审 Diff 修订稿'
+                }
+                className="inline-flex w-full items-center justify-center gap-1.5 rounded-xl bg-ink px-3.5 py-2 text-xs font-medium text-white transition hover:bg-[#292524] disabled:cursor-not-allowed disabled:opacity-45"
+              >
+                {isBusy ? (
+                  <Loader2 size={13} className="animate-spin" />
+                ) : (
+                  <WandSparkles size={13} />
                 )}
-              </div>
-            </div>
+                <span>{isBusy ? '正在生成候选修订稿…' : '素材融合去 AI 味（进 Diff 审阅）'}</span>
+              </button>
+
+              {toolsError && (
+                <ApiConfigErrorCard
+                  error={toolsError}
+                  onOpenSettings={requestOpenLlmSettings}
+                  onRetry={() => void runFusion()}
+                />
+              )}
+            </section>
+
+            {pendingRevisions.length > 0 && (
+              <section className="rounded-2xl border border-accent-border bg-accent-soft/60 p-3.5">
+                <div className="flex items-center justify-between gap-2 text-xs">
+                  <span className="font-medium text-ink">
+                    本章有 {pendingRevisions.length} 份待审修订稿
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setIsToolsDrawerOpen(false);
+                      setDiffRevision(pendingRevisions[0]);
+                    }}
+                    className="inline-flex items-center gap-1 whitespace-nowrap rounded-lg bg-ink px-2.5 py-1 text-[11px] font-medium text-white transition hover:bg-[#292524]"
+                  >
+                    <FileDiff size={11} />
+                    去对比确认
+                  </button>
+                </div>
+              </section>
+            )}
           </div>
         </DrawerShell>
       )}
 
-      {/* 历史版本抽屉 */}
+      {/* 历史版本抽屉（接入 Diff 对比与状态微标） */}
       {isHistoryOpen && (
         <DrawerShell
           title="历史版本"
@@ -1926,12 +2152,13 @@ export function ChapterEditorClient() {
             <DrawerEmpty
               icon={<History size={28} className="text-border-strong" />}
               text="该章节暂无修订记录"
-              sub="执行融合或让搭档润色后会自动记录"
+              sub="使用“AI 搭档精修”或“素材融合”后可在此对比回溯"
             />
           ) : (
             <ul className="space-y-2.5">
               {chapterRevisions.map((revision) => {
                 const expanded = expandedRevisionId === revision.id;
+                const statusMeta = formatRevisionStatusMeta(revision.status);
                 return (
                   <li key={revision.id} className="rounded-xl border border-border bg-card">
                     <button
@@ -1940,10 +2167,13 @@ export function ChapterEditorClient() {
                       className="flex w-full items-start gap-3 px-4 py-3 text-left"
                     >
                       <div className="min-w-0 flex-1">
-                        <div className="flex items-center gap-2 text-[11px] text-ink-muted">
+                        <div className="flex flex-wrap items-center gap-2 text-[11px] text-ink-muted">
+                          <span
+                            className={`rounded-full border px-2 py-0.5 text-[10.5px] font-medium ${statusMeta.badgeCls}`}
+                          >
+                            {statusMeta.label}
+                          </span>
                           <span>{formatRelativeTime(revision.createdAt)}</span>
-                          <span>·</span>
-                          <span className="truncate font-mono text-accent">{revision.id}</span>
                         </div>
                         <p className="mt-1 line-clamp-2 text-[13px] leading-5 text-ink">
                           {revision.changeSummary.length > 0
@@ -1962,23 +2192,36 @@ export function ChapterEditorClient() {
                             风险提示：{revision.riskWarnings.join('；')}
                           </div>
                         )}
-                        <pre className="max-h-72 overflow-y-auto whitespace-pre-wrap rounded-lg border border-border bg-card p-3 text-xs leading-6 text-ink">
+                        <pre className="max-h-60 overflow-y-auto whitespace-pre-wrap rounded-lg border border-border bg-card p-3 text-xs leading-6 text-ink">
                           {revision.revisedText}
                         </pre>
-                        <button
-                          type="button"
-                          disabled={isLocked}
-                          title={
-                            isLocked
-                              ? '本章已定稿锁定，请先解锁后再恢复历史版本'
-                              : '将该版本正文填入当前编辑器'
-                          }
-                          onClick={() => void restoreRevision(revision.revisedText)}
-                          className="mt-3 inline-flex items-center gap-1.5 rounded-lg bg-ink px-3 py-1.5 text-xs font-medium text-white transition hover:bg-[#292524] disabled:cursor-not-allowed disabled:opacity-45"
-                        >
-                          <WandSparkles size={12} />
-                          恢复此版本
-                        </button>
+                        <div className="mt-3 flex flex-wrap items-center gap-2">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setIsHistoryOpen(false);
+                              setDiffRevision(revision);
+                            }}
+                            className="inline-flex items-center gap-1.5 rounded-lg border border-accent-border bg-accent-soft px-3 py-1.5 text-xs font-medium text-accent transition hover:bg-[#F3DFD3]"
+                          >
+                            <FileDiff size={12} />
+                            查看完整 Diff
+                          </button>
+                          <button
+                            type="button"
+                            disabled={isLocked}
+                            title={
+                              isLocked
+                                ? '本章已定稿锁定，请先解锁后再恢复历史版本'
+                                : '将该版本正文填入当前编辑器'
+                            }
+                            onClick={() => void restoreRevision(revision.revisedText)}
+                            className="inline-flex items-center gap-1.5 rounded-lg bg-ink px-3 py-1.5 text-xs font-medium text-white transition hover:bg-[#292524] disabled:cursor-not-allowed disabled:opacity-45"
+                          >
+                            <WandSparkles size={12} />
+                            恢复此版本
+                          </button>
+                        </div>
                       </div>
                     )}
                   </li>
@@ -1988,6 +2231,59 @@ export function ChapterEditorClient() {
           )}
         </DrawerShell>
       )}
+
+      {/* v1.2 可视化红绿 Diff 审阅抽屉 */}
+      <RevisionDiffPanel
+        open={Boolean(diffRevision)}
+        projectId={context.projectId}
+        revision={diffRevision}
+        chapterTitle={activeChapter.title}
+        chapterLocked={isLocked}
+        currentChapterContent={editor ? getEditorPlainText(editor) : chapterContent}
+        hasUnsavedEditorChanges={isDirty}
+        onSyncBeforeApply={() => persistChapter('flush')}
+        onApplied={({ chapter }) => {
+          const nextText = (chapter.content ?? '').replace(/\r\n?/g, '\n');
+          if (editor) {
+            isHydratingEditorRef.current = true;
+            editor.commands.setContent(textToHtml(nextText), false);
+            isHydratingEditorRef.current = false;
+          }
+          lastSyncedContentRef.current = nextText;
+          setWordCount(nextText.length);
+          markDirtyState(false);
+          setSaveStatus(chapter.status === 'locked' ? 'locked' : 'saved');
+          setLastSavedAt(new Date());
+          removeLocalDraft(context.projectId, chapter.id);
+          updateChapterInWorkspace({ ...chapter, contentLoaded: true });
+          patchLocalChapterContent(chapter.id, nextText, chapter.updatedAt);
+          bumpRevisionVersion();
+          void refreshChapterRevisions();
+        }}
+        onRejected={() => {
+          bumpRevisionVersion();
+          void refreshChapterRevisions();
+        }}
+        onRolledBack={({ chapter }) => {
+          const nextText = (chapter.content ?? '').replace(/\r\n?/g, '\n');
+          if (editor) {
+            isHydratingEditorRef.current = true;
+            editor.commands.setContent(textToHtml(nextText), false);
+            isHydratingEditorRef.current = false;
+          }
+          lastSyncedContentRef.current = nextText;
+          setWordCount(nextText.length);
+          markDirtyState(false);
+          setSaveStatus(chapter.status === 'locked' ? 'locked' : 'saved');
+          setLastSavedAt(new Date());
+          removeLocalDraft(context.projectId, chapter.id);
+          updateChapterInWorkspace({ ...chapter, contentLoaded: true });
+          patchLocalChapterContent(chapter.id, nextText, chapter.updatedAt);
+          bumpRevisionVersion();
+          void refreshChapterRevisions();
+        }}
+        onClose={() => setDiffRevision(null)}
+      />
 
       {/* 章节摘要抽屉（含后台记忆同步轻状态） */}
       {isSummaryOpen && (
@@ -2576,21 +2872,16 @@ function DrawerShell({
   const closeButtonRef = useRef<HTMLButtonElement>(null);
   const prevActiveRef = useRef<HTMLElement | null>(null);
 
+  // T-02：抽屉接入全局 LIFO Escape 栈（Drawer 优先级 200），三层叠加时绝不被误关
+  useModalEscape(true, onClose, { priority: ESCAPE_PRIORITY.DRAWER });
+
   useEffect(() => {
     if (typeof document !== 'undefined' && document.activeElement instanceof HTMLElement) {
       prevActiveRef.current = document.activeElement;
     }
     closeButtonRef.current?.focus();
 
-    function onKeyDown(event: KeyboardEvent) {
-      if (event.key === 'Escape') {
-        event.preventDefault();
-        onClose();
-      }
-    }
-    window.addEventListener('keydown', onKeyDown);
     return () => {
-      window.removeEventListener('keydown', onKeyDown);
       const prev = prevActiveRef.current;
       if (prev && typeof prev.focus === 'function') {
         requestAnimationFrame(() => {
@@ -2602,7 +2893,7 @@ function DrawerShell({
         });
       }
     };
-  }, [onClose]);
+  }, []);
 
   return (
     <div

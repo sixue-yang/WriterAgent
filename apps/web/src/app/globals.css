@@ -45,6 +45,15 @@
   --locked-soft: #F5F3FF;
   --locked-border: #DDD6FE;
 
+  /* v1.2 红绿 Diff 语义色阶（WCAG AA ≥ 6.0:1）与段落脉冲高亮 */
+  --diff-add-bg: #EAF6EF;
+  --diff-add-strong: #C2E8D2;
+  --diff-add-ink: #165B38;
+  --diff-del-bg: #FDECEE;
+  --diff-del-strong: #F8C9D0;
+  --diff-del-ink: #9F1239;
+  --highlight-pulse: rgba(194, 89, 52, 0.18);
+
   /* 语义别名（与 tailwind.config.ts 精确对应） */
   --bg: var(--paper);
   --fg: var(--ink);
@@ -90,6 +99,14 @@
   --locked: #A78BFA;
   --locked-soft: #261E3B;
   --locked-border: #473670;
+
+  --diff-add-bg: #143022;
+  --diff-add-strong: #1F4D35;
+  --diff-add-ink: #86EFAC;
+  --diff-del-bg: #3B171E;
+  --diff-del-strong: #61222E;
+  --diff-del-ink: #FDA4AF;
+  --highlight-pulse: rgba(224, 122, 84, 0.24);
 }
 
 @layer base {
@@ -227,6 +244,28 @@
   }
 }
 
+/* v1.2 0-Token 体检热点段落 2.5s 柔和脉冲高亮（UI-08 §2.1） */
+@keyframes waParaHighlightPulse {
+  0% {
+    background-color: var(--highlight-pulse);
+  }
+  25% {
+    background-color: var(--highlight-pulse);
+  }
+  100% {
+    background-color: transparent;
+  }
+}
+
+.ProseMirror p.wa-para-highlight,
+.wa-para-highlight {
+  border-left: 3px solid var(--accent);
+  border-radius: 6px;
+  padding-left: 10px;
+  margin-left: -13px;
+  animation: waParaHighlightPulse 2.5s ease-out forwards;
+}
+
 @media (prefers-reduced-motion: reduce) {
   *,
   *::before,
@@ -235,5 +274,12 @@
     animation-iteration-count: 1 !important;
     scroll-behavior: auto !important;
     transition-duration: 0.01ms !important;
+  }
+
+  .ProseMirror p.wa-para-highlight,
+  .wa-para-highlight {
+    animation: none !important;
+    background-color: var(--accent-soft);
+    border-left: 3px solid var(--accent);
   }
 }

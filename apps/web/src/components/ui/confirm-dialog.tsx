@@ -11,6 +11,7 @@ import {
   type ReactNode
 } from 'react';
 import { AlertTriangle } from 'lucide-react';
+import { ESCAPE_PRIORITY, registerModalEscape } from '@/lib/modal-escape-stack';
 
 export type ConfirmOptions = {
   title: string;
@@ -89,12 +90,12 @@ export function ConfirmProvider({ children }: { children: ReactNode }) {
       confirmButtonRef.current?.focus();
     }
 
-    function onKeyDown(event: KeyboardEvent) {
-      if (event.key === 'Escape') {
-        event.preventDefault();
-        handleCancel();
-        return;
-      }
+    // T-01：ConfirmDialog 在捕获阶段以最高优先级注册到全局 Esc 栈，按 Esc 仅关闭确认弹窗不穿透底层
+    const unregisterEscape = registerModalEscape('confirm-dialog', handleCancel, {
+      priority: ESCAPE_PRIORITY.CONFIRM
+    });
+
+    function onKeyDownCapture(event: KeyboardEvent) {
       if (event.key === 'Tab') {
         const cancelEl = cancelButtonRef.current;
         const confirmEl = confirmButtonRef.current;
@@ -107,8 +108,11 @@ export function ConfirmProvider({ children }: { children: ReactNode }) {
         }
       }
     }
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
+    window.addEventListener('keydown', onKeyDownCapture, true);
+    return () => {
+      unregisterEscape();
+      window.removeEventListener('keydown', onKeyDownCapture, true);
+    };
   }, [pending, handleCancel]);
 
   const value = useMemo<ConfirmContextValue>(() => ({ confirm }), [confirm]);
