@@ -7,14 +7,15 @@ import uuid
 from ..llm import BaseLLMClient, LlmError, require_llm_configured
 from ..llm.prompts import diagnose_messages, extract_json
 from ..schemas import DiagnoseRequest, DiagnoseResponse, ParagraphDiagnosis
-from .material_library_service import PROBLEM_TO_CATEGORIES
+from .material_library_service import PROBLEM_TO_CATEGORIES, expand_material_categories
 
 logger = logging.getLogger(__name__)
 
 
 ABSTRACT_WORDS = ["非常", "复杂", "压抑", "害怕", "震惊", "难过", "愤怒", "不好的预感", "气氛", "内心"]
 ACTION_WORDS = ["看", "走", "站", "伸", "退", "抓", "按", "抬", "低", "停", "碰"]
-DIALOGUE_MARKS = ["“", "”", "：", ":"]
+# S-04: 兼容双引号 “”、直角引号 「」『』 与破折号对话 ——
+DIALOGUE_MARKS = ["“", "”", "「", "」", "『", "』", "——", "：", ":"]
 ENV_WORDS = ["风", "雨", "雾", "光", "声", "门", "窗", "桌", "墙", "街", "夜", "灯"]
 
 
@@ -82,6 +83,9 @@ class DiagnosisService:
                     categories.append(c)
         if not categories:
             categories = ["动作描写", "心理描写"]
+        for c in sorted(expand_material_categories(categories)):
+            if c not in categories:
+                categories.append(c)
         return ParagraphDiagnosis(
             paragraphId=paragraph_id,
             scene=self._str_or(data.get("scene"), self._scene(paragraph)),
@@ -115,6 +119,9 @@ class DiagnosisService:
                     categories.append(category)
         if not categories:
             categories = ["动作描写", "心理描写"]
+        for c in sorted(expand_material_categories(categories)):
+            if c not in categories:
+                categories.append(c)
         return ParagraphDiagnosis(
             paragraphId=paragraph_id,
             scene=self._scene(paragraph),

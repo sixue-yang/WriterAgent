@@ -5,6 +5,35 @@ from typing import Any, Literal
 from pydantic import BaseModel, Field, field_validator
 
 
+class DomainError(Exception):
+    """Structured business exception carrying HTTP status, RFC error code, and detail."""
+
+    status_code: int = 400
+    code: str = "VALIDATION_ERROR"
+
+    def __init__(
+        self,
+        detail: str,
+        *,
+        code: str | None = None,
+        status_code: int | None = None,
+        extra: dict[str, Any] | None = None,
+    ) -> None:
+        super().__init__(detail)
+        self.detail = detail
+        if code is not None:
+            self.code = code
+        if status_code is not None:
+            self.status_code = status_code
+        self.extra: dict[str, Any] = dict(extra or {})
+
+    def to_payload(self) -> dict[str, Any]:
+        payload: dict[str, Any] = {"detail": self.detail, "code": self.code}
+        if self.extra:
+            payload.update(self.extra)
+        return payload
+
+
 class WorkspaceContext(BaseModel):
     project_id: str = Field(alias="projectId")
     chapter_id: str | None = Field(default=None, alias="chapterId")
@@ -47,6 +76,9 @@ class MaterialSampleResponse(BaseModel):
     examples: list[str] = Field(default_factory=list)
     score: float = 0
     copy_risk: str = Field(default="unknown", alias="copyRisk")
+    source_type: str = Field(default="import", alias="sourceType")
+    pain_points: list[str] = Field(default_factory=list, alias="painPoints")
+    is_starred: bool = Field(default=False, alias="isStarred")
 
     model_config = {"populate_by_name": True}
 
@@ -58,6 +90,8 @@ class MaterialLibraryResponse(BaseModel):
     item_count: int = Field(alias="itemCount")
     type_counts: dict[str, int] = Field(default_factory=dict, alias="typeCounts")
     category_counts: dict[str, int] = Field(default_factory=dict, alias="categoryCounts")
+    source_mode: str = Field(default="import", alias="sourceMode")
+    source_work: str = Field(default="", alias="sourceWork")
 
     model_config = {"populate_by_name": True}
 
@@ -84,6 +118,9 @@ class MaterialHit(BaseModel):
     examples: list[str] = Field(default_factory=list)
     score: float = 0
     copy_risk: Literal["low", "medium", "high", "unknown"] = Field(default="unknown", alias="copyRisk")
+    source_type: str = Field(default="import", alias="sourceType")
+    pain_points: list[str] = Field(default_factory=list, alias="painPoints")
+    is_starred: bool = Field(default=False, alias="isStarred")
 
     model_config = {"populate_by_name": True}
 
@@ -138,6 +175,9 @@ class ReviseRequest(BaseModel):
     fusion_hints: dict[str, Any] = Field(default_factory=dict, alias="fusionHints")
     context_before: str | None = Field(default=None, alias="contextBefore")
     context_after: str | None = Field(default=None, alias="contextAfter")
+    polish_intensity: Literal["light", "medium", "deep"] = Field(default="medium", alias="polishIntensity")
+    style_profile_id: str | None = Field(default=None, alias="styleProfileId")
+    review_advice: str | None = Field(default=None, alias="reviewAdvice")
     context: WorkspaceContext | None = None
 
     model_config = {"populate_by_name": True}
@@ -181,6 +221,7 @@ class ProjectResponse(BaseModel):
     intake_status: str = Field(default="not_started", alias="intakeStatus")
     # current_phase: 显式存储的当前阶段；intake 未完成时可为 None
     current_phase: str | None = Field(default=None, alias="currentPhase")
+    writing_params: dict[str, Any] = Field(default_factory=dict, alias="writingParams")
     updated_at: str = Field(default="", alias="updatedAt")
     updated_label: str = Field(default="刚刚更新", alias="updatedLabel")
 
@@ -286,6 +327,8 @@ class RevisionRecordResponse(BaseModel):
     applied_content_hash: str = Field(default="", alias="appliedContentHash")
     source_engine: str = Field(default="fusion", alias="sourceEngine")
     anchor_meta: dict[str, Any] = Field(default_factory=dict, alias="anchorMeta")
+    polish_intensity: Literal["light", "medium", "deep"] = Field(default="medium", alias="polishIntensity")
+    provenance: dict[str, Any] = Field(default_factory=dict)
     created_at: str = Field(alias="createdAt")
     updated_at: str = Field(default="", alias="updatedAt")
 
@@ -408,6 +451,9 @@ class FusionWorkflowRequest(BaseModel):
     library_ids: list[str] = Field(default_factory=list, alias="libraryIds")
     context_before: str | None = Field(default=None, alias="contextBefore")
     context_after: str | None = Field(default=None, alias="contextAfter")
+    polish_intensity: Literal["light", "medium", "deep"] = Field(default="medium", alias="polishIntensity")
+    style_profile_id: str | None = Field(default=None, alias="styleProfileId")
+    review_advice: str | None = Field(default=None, alias="reviewAdvice")
     context: WorkspaceContext | None = None
 
     model_config = {"populate_by_name": True}
@@ -700,6 +746,7 @@ class ChapterOutlineResponse(_HierBase):
     chapter_end_hook: str = Field(default="", alias="chapterEndHook")
     state_change: str = Field(default="", alias="stateChange")
     participants: list = Field(default_factory=list)
+    writing_params_override: dict[str, Any] = Field(default_factory=dict, alias="writingParamsOverride")
     status: str = "draft"
 
 
@@ -971,6 +1018,8 @@ class DiffHunk(BaseModel):
     context_after: list[str] = Field(default_factory=list, alias="contextAfter")
     inline_spans: list[DiffSpan] = Field(default_factory=list, alias="inlineSpans")
     default_accepted: bool = Field(default=True, alias="defaultAccepted")
+    plagiarism_level: Literal["safe", "medium", "high"] = Field(default="safe", alias="plagiarismLevel")
+    plagiarism_matches: list[dict[str, Any]] = Field(default_factory=list, alias="plagiarismMatches")
 
     model_config = {"populate_by_name": True}
 
@@ -1000,6 +1049,8 @@ class RevisionDiffResponse(BaseModel):
     current_content_hash: str = Field(default="", alias="currentContentHash")
     word_drop_triggered: bool = Field(default=False, alias="wordDropTriggered")
     stats: DiffStats = Field(default_factory=DiffStats)
+    polish_intensity: str = Field(default="medium", alias="polishIntensity")
+    provenance: dict[str, Any] = Field(default_factory=dict)
 
     model_config = {"populate_by_name": True}
 
@@ -1138,3 +1189,335 @@ class TxtImportCommitRequest(BaseModel):
     chapters: list[TxtImportCommitChapterItem] = Field(default_factory=list)
 
     model_config = {"populate_by_name": True}
+
+
+# ─── v1.3 Feature Flags、防洗稿、原文双提炼、网文参数、主编审稿与本地统计 ──────────
+
+
+class FeatureFlagsResponse(BaseModel):
+    auto_memory_sync: bool = Field(default=True, alias="autoMemorySync")
+    word_count_drop_guard: bool = Field(default=True, alias="wordCountDropGuard")
+    word_count_drop_threshold_pct: int = Field(default=40, alias="wordCountDropThresholdPct", ge=20, le=70)
+    llm_deep_extraction: bool = Field(default=True, alias="llmDeepExtraction")
+    plagiarism_guard: bool = Field(default=True, alias="plagiarismGuard")
+    plagiarism_auto_rewrite: bool = Field(default=True, alias="plagiarismAutoRewrite")
+    plagiarism_max_consecutive_chars: int = Field(default=12, alias="plagiarismMaxConsecutiveChars", ge=8, le=20)
+    auto_follow_canvas: bool = Field(default=True, alias="autoFollowCanvas")
+    editor_review_enabled: bool = Field(default=True, alias="editorReviewEnabled")
+
+    model_config = {"populate_by_name": True}
+
+
+class FeatureFlagsUpdateRequest(BaseModel):
+    auto_memory_sync: bool | None = Field(default=None, alias="autoMemorySync")
+    word_count_drop_guard: bool | None = Field(default=None, alias="wordCountDropGuard")
+    word_count_drop_threshold_pct: int | None = Field(default=None, alias="wordCountDropThresholdPct", ge=20, le=70)
+    llm_deep_extraction: bool | None = Field(default=None, alias="llmDeepExtraction")
+    plagiarism_guard: bool | None = Field(default=None, alias="plagiarismGuard")
+    plagiarism_auto_rewrite: bool | None = Field(default=None, alias="plagiarismAutoRewrite")
+    plagiarism_max_consecutive_chars: int | None = Field(default=None, alias="plagiarismMaxConsecutiveChars", ge=8, le=20)
+    auto_follow_canvas: bool | None = Field(default=None, alias="autoFollowCanvas")
+    editor_review_enabled: bool | None = Field(default=None, alias="editorReviewEnabled")
+
+    model_config = {"populate_by_name": True}
+
+
+class PlagiarismMatchItem(BaseModel):
+    source_type: Literal["style", "material"] = Field(default="material", alias="sourceType")
+    source_name: str = Field(default="", alias="sourceName")
+    matched_text: str = Field(default="", alias="matchedText")
+    snippet: str = Field(default="")
+    char_len: int = Field(default=0, alias="charLen")
+    paragraph_index: int = Field(default=1, alias="paragraphIndex")
+    scene_type: str = Field(default="", alias="sceneType")
+
+    model_config = {"populate_by_name": True}
+
+
+class PlagiarismGuardReport(BaseModel):
+    level: Literal["safe", "medium", "high"] = "safe"
+    max_consecutive_chars: int = Field(default=0, alias="maxConsecutiveChars")
+    overlap_ratio: float = Field(default=0.0, alias="overlapRatio")
+    auto_rewritten: bool = Field(default=False, alias="autoRewritten")
+    threshold_chars: int = Field(default=12, alias="thresholdChars")
+    short_text_exempt: bool = Field(default=False, alias="shortTextExempt")
+    guard_disabled: bool = Field(default=False, alias="guardDisabled")
+    matches: list[PlagiarismMatchItem] = Field(default_factory=list)
+
+    model_config = {"populate_by_name": True}
+
+
+class SourceExtractItemPreview(BaseModel):
+    temp_id: str = Field(alias="tempId")
+    category: str
+    text: str
+    usage: str = ""
+    pain_points: list[str] = Field(default_factory=list, alias="painPoints")
+    avoid_ai_words: str = Field(default="", alias="avoidAiWords")
+    quality_score: int = Field(default=60, alias="qualityScore")
+    copy_risk: Literal["low", "medium", "high", "unknown"] = Field(default="low", alias="copyRisk")
+    is_noise: bool = Field(default=False, alias="isNoise")
+    noise_reason: str = Field(default="", alias="noiseReason")
+    selected: bool = True
+
+    model_config = {"populate_by_name": True}
+
+
+class SourceExtractPreviewResponse(BaseModel):
+    preview_id: str = Field(alias="previewId")
+    mode: Literal["rule", "llm"] = "rule"
+    source_name: str = Field(default="", alias="sourceName")
+    char_count: int = Field(default=0, alias="charCount")
+    llm_candidate_count: int = Field(default=0, alias="llmCandidateCount")
+    style_preview: dict[str, Any] | None = Field(default=None, alias="stylePreview")
+    material_items: list[SourceExtractItemPreview] = Field(default_factory=list, alias="materialItems")
+    category_counts: dict[str, int] = Field(default_factory=dict, alias="categoryCounts")
+    noise_count: int = Field(default=0, alias="noiseCount")
+    llm_fallback_suggested: bool = Field(default=False, alias="llmFallbackSuggested")
+    llm_warning: str | None = Field(default=None, alias="llmWarning")
+
+    model_config = {"populate_by_name": True}
+
+
+class SourceExtractCommitItem(BaseModel):
+    temp_id: str = Field(alias="tempId")
+    selected: bool = True
+    category: str
+    text: str
+    usage: str = ""
+    pain_points: list[str] = Field(default_factory=list, alias="painPoints")
+    avoid_ai_words: str = Field(default="", alias="avoidAiWords")
+
+    model_config = {"populate_by_name": True}
+
+
+class SourceExtractCommitRequest(BaseModel):
+    preview_id: str = Field(alias="previewId")
+    project_id: str | None = Field(default=None, alias="projectId")
+    auto_bind_to_project: bool = Field(default=True, alias="autoBindToProject")
+    extract_style: bool = Field(default=True, alias="extractStyle")
+    style_name: str | None = Field(default=None, alias="styleName")
+    extract_materials: bool = Field(default=True, alias="extractMaterials")
+    library_name: str | None = Field(default=None, alias="libraryName")
+    items: list[SourceExtractCommitItem] = Field(default_factory=list)
+
+    model_config = {"populate_by_name": True}
+
+
+class SourceExtractCommitResponse(BaseModel):
+    ok: bool = True
+    style_profile: dict[str, Any] | None = Field(default=None, alias="styleProfile")
+    material_library: MaterialLibraryResponse | None = Field(default=None, alias="materialLibrary")
+    bound_to_project: bool = Field(default=False, alias="boundToProject")
+
+    model_config = {"populate_by_name": True}
+
+
+class MaterialStarRequest(BaseModel):
+    starred: bool
+
+    model_config = {"populate_by_name": True}
+
+
+class MaterialStarResponse(BaseModel):
+    id: str
+    is_starred: bool = Field(alias="isStarred")
+
+    model_config = {"populate_by_name": True}
+
+
+class RewritePlagiarismRequest(BaseModel):
+    hunk_ids: list[str] | None = Field(default=None, alias="hunkIds")
+
+    model_config = {"populate_by_name": True}
+
+
+class RewritePlagiarismResponse(BaseModel):
+    revision: RevisionRecordResponse
+    diff: RevisionDiffResponse
+
+    model_config = {"populate_by_name": True}
+
+
+# ─── v1.3 网文创作参数（M3-2） ────────────────────────────────────
+
+
+class WritingParamsModel(BaseModel):
+    target_words_per_chapter: int = Field(default=3000, alias="targetWordsPerChapter", ge=500, le=15000)
+    pov_mode: str = Field(default="third_limited", alias="povMode")
+    pov_character_name: str = Field(default="", alias="povCharacterName", max_length=40)
+    platform_pacing: str = Field(default="custom", alias="platformPacing")
+    golden_three_chapters_guard: bool = Field(default=True, alias="goldenThreeChaptersGuard")
+    custom_style_note: str = Field(default="", alias="customStyleNote", max_length=200)
+    chapter_pacing_role: str = Field(default="regular", alias="chapterPacingRole")
+
+    model_config = {"populate_by_name": True}
+
+
+class WritingParamsUpdateRequest(BaseModel):
+    target_words_per_chapter: int | None = Field(default=None, alias="targetWordsPerChapter", ge=500, le=15000)
+    pov_mode: str | None = Field(default=None, alias="povMode")
+    pov_character_name: str | None = Field(default=None, alias="povCharacterName", max_length=40)
+    platform_pacing: str | None = Field(default=None, alias="platformPacing")
+    golden_three_chapters_guard: bool | None = Field(default=None, alias="goldenThreeChaptersGuard")
+    custom_style_note: str | None = Field(default=None, alias="customStyleNote", max_length=200)
+    chapter_pacing_role: str | None = Field(default=None, alias="chapterPacingRole")
+    chapter_tag: str | None = Field(default=None, alias="chapterTag")
+
+    model_config = {"populate_by_name": True}
+
+
+class ChapterWritingParamsUpdateRequest(WritingParamsUpdateRequest):
+    clear_override: bool = Field(default=False, alias="clearOverride")
+
+
+class WritingParamsResponse(BaseModel):
+    book_params: dict[str, Any] = Field(alias="bookParams")
+    chapter_override: dict[str, Any] | None = Field(default=None, alias="chapterOverride")
+    effective_params: dict[str, Any] = Field(alias="effectiveParams")
+
+    model_config = {"populate_by_name": True}
+
+
+# ─── v1.3 主编级四维审稿单（M3-3） ─────────────────────────────────
+
+
+class EditorReviewQuickMetrics(BaseModel):
+    word_count: int = Field(default=0, alias="wordCount")
+    target_words: int = Field(default=3000, alias="targetWords")
+    target_progress_pct: float = Field(default=0.0, alias="targetProgressPct")
+    de_ai_score: int = Field(default=100, alias="deAiScore")
+    has_ending_hook_signal: bool = Field(default=False, alias="hasEndingHookSignal")
+
+    model_config = {"populate_by_name": True}
+
+
+class EditorReviewDimensionScore(BaseModel):
+    score: int = Field(default=75, ge=0, le=100)
+    label: str = ""
+    weight: float = 0.25
+    comment: str = ""
+    has_critical_ooc: bool = Field(default=False, alias="hasCriticalOoc")
+    fake_hook_penalized: bool = Field(default=False, alias="fakeHookPenalized")
+
+    model_config = {"populate_by_name": True}
+
+
+class EditorReviewAnnotation(BaseModel):
+    id: str
+    dimension: Literal["ooc", "pacing_payoff", "density_bloat", "ending_hook"]
+    severity: Literal["critical", "warning", "tip"] = "warning"
+    paragraph_index: int = Field(alias="paragraphIndex", ge=1)
+    target_excerpt: str = Field(default="", alias="targetExcerpt")
+    issue_title: str = Field(alias="issueTitle")
+    diagnosis: str = ""
+    actionable_advice: str = Field(default="", alias="actionableAdvice")
+
+    model_config = {"populate_by_name": True}
+
+
+class EditorReviewResponse(BaseModel):
+    id: str
+    project_id: str = Field(alias="projectId")
+    chapter_id: str = Field(alias="chapterId")
+    chapter_content_hash: str = Field(default="", alias="chapterContentHash")
+    chapter_tag: str = Field(default="regular", alias="chapterTag")
+    review_mode: Literal["full_llm", "quick_preview"] = Field(default="full_llm", alias="reviewMode")
+    overall_score: int = Field(default=0, alias="overallScore", ge=0, le=100)
+    dimensions: dict[str, EditorReviewDimensionScore] = Field(default_factory=dict)
+    summary: str = ""
+    annotations: list[EditorReviewAnnotation] = Field(default_factory=list)
+    source: str = "llm"
+    created_at: str = Field(default="", alias="createdAt")
+
+    model_config = {"populate_by_name": True}
+
+
+class EditorReviewRunRequest(BaseModel):
+    chapter_tag: str | None = Field(default=None, alias="chapterTag")
+    chapter_pacing_role: str | None = Field(default=None, alias="chapterPacingRole")
+    pacing_role: str | None = Field(default=None, alias="pacingRole")
+
+    model_config = {"populate_by_name": True}
+
+    @property
+    def resolved_chapter_tag(self) -> str | None:
+        return self.chapter_tag or self.chapter_pacing_role or self.pacing_role
+
+
+class EditorReviewGetResponse(BaseModel):
+    review: EditorReviewResponse | None = None
+    previous_overall_score: int | None = Field(default=None, alias="previousOverallScore")
+    content_drifted: bool = Field(default=False, alias="contentDrifted")
+    quick_metrics: EditorReviewQuickMetrics = Field(alias="quickMetrics")
+
+    model_config = {"populate_by_name": True}
+
+
+class EditorReviewRunResponse(BaseModel):
+    review_mode: Literal["full_llm", "quick_preview"] = Field(alias="reviewMode")
+    review: EditorReviewResponse | None = None
+    previous_overall_score: int | None = Field(default=None, alias="previousOverallScore")
+    quick_metrics: EditorReviewQuickMetrics = Field(alias="quickMetrics")
+    hint: str = ""
+
+    model_config = {"populate_by_name": True}
+
+
+class PolishAnnotationRequest(BaseModel):
+    review_id: str = Field(alias="reviewId")
+    annotation_id: str = Field(alias="annotationId")
+    polish_intensity: Literal["light", "medium", "deep"] = Field(default="medium", alias="polishIntensity")
+
+    model_config = {"populate_by_name": True}
+
+
+class PolishAnnotationResponse(BaseModel):
+    revision: RevisionRecordResponse
+    diff: RevisionDiffResponse
+
+    model_config = {"populate_by_name": True}
+
+
+# ─── v1.3 纯本地创作统计（M3-5） ─────────────────────────────────
+
+
+class DailyWritingStatPoint(BaseModel):
+    date: str
+    net_words: int = Field(default=0, alias="netWords")
+    words_added: int = Field(default=0, alias="wordsAdded")
+    saves_count: int = Field(default=0, alias="savesCount")
+
+    model_config = {"populate_by_name": True}
+
+
+class TopMaterialCategoryStat(BaseModel):
+    category: str
+    count: int = 0
+
+    model_config = {"populate_by_name": True}
+
+
+class LocalStatsResponse(BaseModel):
+    days: int = 7
+    today_words: int = Field(default=0, alias="todayWords")
+    yesterday_words: int = Field(default=0, alias="yesterdayWords")
+    today_delta: int = Field(default=0, alias="todayDelta")
+    period_total_words: int = Field(default=0, alias="periodTotalWords")
+    daily_series: list[DailyWritingStatPoint] = Field(default_factory=list, alias="dailySeries")
+    chapter_target_hit_rate: float = Field(default=0.0, alias="chapterTargetHitRate")
+    de_ai_avg_before: float | None = Field(default=None, alias="deAiAvgBefore")
+    de_ai_avg_after: float | None = Field(default=None, alias="deAiAvgAfter")
+    de_ai_sample_count: int = Field(default=0, alias="deAiSampleCount")
+    diff_total_count: int = Field(default=0, alias="diffTotalCount")
+    diff_accept_rate: float = Field(default=0.0, alias="diffAcceptRate")
+    diff_rollback_rate: float = Field(default=0.0, alias="diffRollbackRate")
+    plagiarism_intercept_count: int = Field(default=0, alias="plagiarismInterceptCount")
+    top_material_categories: list[TopMaterialCategoryStat] = Field(default_factory=list, alias="topMaterialCategories")
+    style_usage_count: int = Field(default=0, alias="styleUsageCount")
+
+    model_config = {"populate_by_name": True}
+
+
+class LocalStatsClearResponse(BaseModel):
+    status: str = "cleared"

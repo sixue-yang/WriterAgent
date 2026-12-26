@@ -17,12 +17,14 @@ from pathlib import Path
 from typing import Any
 
 from ..llm import BaseLLMClient, ChatMessage, StubLLMClient
+from .plagiarism_guard import PlagiarismGuard, collect_project_whitelist
 from .sqlite_utils import ThreadLocalSQLiteMixin
 
 logger = logging.getLogger(__name__)
 
 _SENT_SPLIT_RE = re.compile(r"(?<=[。！？!?…])")
 _QUOTE_RE = re.compile(r"[“「『\"]([^”」』\"]{1,300})[”」』\"]")
+_DASH_DIALOGUE_RE = re.compile(r"(?:^|\n)\s*——\s*([^\n]{1,300})")
 _CJK_RUN_RE = re.compile(r"[\u4e00-\u9fff]{2,}")
 _QUERY_TOKEN_RE = re.compile(r"[\u4e00-\u9fffA-Za-z0-9]{3,}")
 _NORM_CJK_RE = re.compile(r"[^\u4e00-\u9fffA-Za-z0-9]")
@@ -60,61 +62,97 @@ _ACTION_SENSORY_WORDS = (
     "滴", "闪", "晃", "刺", "裂", "压", "滑", "拽", "瞪",
 )
 
-# 40+ deterministic Chinese AI-prose cliché patterns
-_AI_CLICHE_PATTERNS: list[tuple[str, str, int]] = [
-    ("不由得", "弱化主体动作，改为直接写行为", 6),
-    ("不禁", "弱化主体动作，改为直接写行为", 6),
-    ("忍不住", "高频 AI 过渡词，改为具体反应", 5),
-    ("一丝不易察觉", "典型 AI 模板神态，改用具体动作", 10),
-    ("不易察觉的", "典型 AI 模板神态，改用具体细节", 8),
-    ("空气仿佛凝固", "陈旧氛围套话，用声音/动作停顿替代", 10),
-    ("仿佛凝固了", "陈旧氛围套话，用环境变化替代", 9),
-    ("时间仿佛静止", "陈旧节奏套话，改写感官锚点", 9),
-    ("深吸一口气", "过度泛滥的 AI 起手动作", 7),
-    ("缓缓开口", "高频AI对话标签，直接给动作或裸对白", 7),
-    ("淡淡地道", "高频模板化对话标签", 6),
-    ("嘴角微微上扬", "高频模板化微表情", 8),
-    ("嘴角勾起一抹", "高频模板化微表情", 9),
-    ("眼神微微一凝", "高频模板化神态", 8),
-    ("眸光微闪", "高频模板化神态", 8),
-    ("眼底闪过一丝", "高频模板化神态", 9),
-    ("瞳孔猛地一缩", "高频模板化震惊描写", 7),
-    ("心中涌起一股", "情绪直白灌输，改为身体或动作反应", 9),
-    ("心中一凛", "模板化心理标签", 6),
-    ("心头一震", "模板化心理标签", 6),
-    ("五味杂陈", "抽象情绪总结，展开具体矛盾反应", 9),
-    ("难以言喻", "偷懒形容词，删掉或写具体感受", 8),
-    ("说不清道不明", "模糊套话，改用具体画面", 8),
-    ("与此同时", "说明书式转场词，直接切场景", 6),
-    ("然而就在这时", "机械转折词，删掉直接入冲突", 7),
-    ("毫无疑问", "议论文腔调，删除", 8),
-    ("值得一提的是", "说明文腔调，删除", 9),
-    ("某种意义上", "说明文腔调，删除", 8),
-    ("如潮水般涌来", "陈旧比喻，换用原创感官意象", 8),
-    ("宛如一头沉睡的", "高频 AI 比喻", 9),
-    ("无形的压力", "抽象概括，改为呼吸/环境/他人反应", 6),
-    ("命运的齿轮", "高频结尾升华套话", 10),
-    ("从这一刻起", "典型 AI 升华收尾", 9),
-    ("他知道，从今以后", "强行点题收束，改留动作或悬念", 10),
-    ("她知道，一切才刚刚开始", "强行升华收尾", 10),
-    ("真正的较量才刚刚开始", "强行升华收尾", 10),
-    ("一场风暴正在酝酿", "陈旧悬念套话", 9),
-    ("一切都回不去了", "直白抒情收尾", 8),
-    ("这一刻，他终于明白", "强行感悟收尾，删掉让读者悟", 10),
-    ("声音低沉而富有磁性", "古早 AI 外貌/声线套话", 9),
-    ("仿佛在诉说着", "典型 AI 拟人升华", 8),
-    ("在昏暗的灯光下", "万能开头模板，补具体物件细节", 5),
-    ("不仅如此", "说明文连接词", 7),
-    ("换句话说", "说明文解释腔", 8),
+# v1.3 三级分级赋权 AI 腔规则库 (pattern, advice, weight, tier)
+# tier=1: 致命现代大模型 AI 腔 (weight 10~14)
+# tier=2: 中度 AI 味表达 (weight 5~7)
+# tier=3: 正常网文高频衔接词 (weight 4, 每千字 <=1 次豁免, >=3 次按密度告警)
+_AI_CLICHE_PATTERNS: list[tuple[str, str, int, int]] = [
+    # Tier 1: 致命 AI 腔（含总编 B-03 新增高频现代大模型规则）
+    ("眼神微冷", "高频 AI 模板神态，改写为具体视线落点或动作", 12, 1),
+    ("唇角微微上扬", "现代大模型高频神态套话，改写为具体微动作", 12, 1),
+    ("嘴角微微上扬", "高频模板化微表情，改用动作或台词反差", 11, 1),
+    ("嘴角勾起一抹", "现代大模型高频模板神态，改用具体行为", 12, 1),
+    ("眼底闪过一抹", "现代大模型高频模板神态，改为可见反应", 12, 1),
+    ("眼底闪过一丝", "高频模板化神态，改为具体动作或眼神停留", 11, 1),
+    ("闪过一丝不易察觉", "典型 AI 模板神态，改用具体动作细节", 12, 1),
+    ("一丝不易察觉", "典型 AI 模板神态，改用具体动作", 11, 1),
+    ("不由得深吸一口气", "过度泛滥的 AI 起手复合套话", 12, 1),
+    ("瞳孔骤缩", "高频大模型震惊模板，改用呼吸或停顿外化", 11, 1),
+    ("瞳孔猛地一缩", "高频模板化震惊描写", 10, 1),
+    ("空气仿佛凝固", "陈旧氛围套话，用声音/动作停顿替代", 12, 1),
+    ("仿佛凝固了", "陈旧氛围套话，用环境变化替代", 10, 1),
+    ("时间仿佛静止", "陈旧节奏套话，改写感官锚点", 11, 1),
+    ("仿佛在诉说着什么", "典型大模型拟人空话，删掉或写具体画面", 12, 1),
+    ("仿佛在诉说着", "典型 AI 拟人升华", 10, 1),
+    ("心中涌起一股难以言喻的", "现代大模型高频直白情绪套话，改为身体反应", 14, 1),
+    ("心中涌起一股", "情绪直白灌输，改为身体或动作反应", 10, 1),
+    ("命运的齿轮", "高频结尾升华套话", 13, 1),
+    ("她知道，一切才刚刚开始", "强行升华收尾", 12, 1),
+    ("这一切才刚刚开始", "强行升华收尾", 12, 1),
+    ("一切才刚刚开始", "强行升华收尾，改留具体悬念动作", 12, 1),
+    ("真正的较量才刚刚开始", "强行升华收尾", 12, 1),
+    ("真正的考验才刚刚开始", "强行升华收尾", 12, 1),
+    ("他知道，从今以后", "强行点题收束，改留动作或悬念", 11, 1),
+    ("这一刻，他终于明白", "强行感悟收尾，删掉让读者悟", 12, 1),
+    ("从这一刻起", "典型 AI 升华收尾", 10, 1),
+    ("毋庸置疑", "说明文/议论文腔调，删除", 10, 1),
+    ("与此同时", "说明书式转场词，直接切场景", 10, 1),
+    # Tier 2: 中度 AI 味
+    ("不易察觉的", "典型 AI 模板神态，改用具体细节", 7, 2),
+    ("深吸一口气", "过度泛滥的 AI 起手动作", 6, 2),
+    ("缓缓开口", "高频 AI 对话标签，直接给动作或裸对白", 6, 2),
+    ("淡淡地道", "高频模板化对话标签", 6, 2),
+    ("眼神微微一凝", "高频模板化神态", 7, 2),
+    ("眸光微闪", "高频模板化神态", 7, 2),
+    ("心中一凛", "模板化心理标签", 5, 2),
+    ("心头一震", "模板化心理标签", 5, 2),
+    ("五味杂陈", "抽象情绪总结，展开具体矛盾反应", 7, 2),
+    ("难以言喻", "偷懒形容词，删掉或写具体感受", 7, 2),
+    ("说不清道不明", "模糊套话，改用具体画面", 7, 2),
+    ("然而就在这时", "机械转折词，删掉直接入冲突", 6, 2),
+    ("毫无疑问", "议论文腔调，删除", 6, 2),
+    ("值得一提的是", "说明文腔调，删除", 7, 2),
+    ("某种意义上", "说明文腔调，删除", 7, 2),
+    ("如潮水般涌来", "陈旧比喻，换用原创感官意象", 7, 2),
+    ("宛如一头沉睡的", "高频 AI 比喻", 7, 2),
+    ("无形的压力", "抽象概括，改为呼吸/环境/他人反应", 6, 2),
+    ("一场风暴正在酝酿", "陈旧悬念套话", 7, 2),
+    ("一切都回不去了", "直白抒情收尾", 7, 2),
+    ("声音低沉而富有磁性", "古早 AI 外貌/声线套话", 7, 2),
+    ("在昏暗的灯光下", "万能开头模板，补具体物件细节", 5, 2),
+    ("不仅如此", "说明文连接词", 6, 2),
+    ("更令人震惊的是", "抽象过渡总结腔，直接展示冲击画面", 7, 2),
+    ("换句话说", "说明文解释腔", 6, 2),
+    ("内心掀起了惊涛骇浪", "直白情绪夸饰，改为具体生理反应", 7, 2),
+    ("感到一阵深深的绝望", "直白情绪标签，改为动作停顿", 7, 2),
+    ("复杂的情绪", "抽象情绪概括，外化为神态与行为", 6, 2),
+    # Tier 3: 正常网文高频衔接词（每千字 <= 1 次豁免）
+    ("不由得", "高频衔接词，每千字密集出现时建议改直接动作", 4, 3),
+    ("不禁", "高频衔接词，每千字密集出现时建议改直接动作", 4, 3),
+    ("忍不住", "高频衔接词，密集出现时建议改为具体反应", 4, 3),
+    ("微微一愣", "高频反应词，密集出现时建议换动作细节", 4, 3),
 ]
 
 _ENDING_WRAP_RE = re.compile(
-    r"(这一切|一切才刚刚开始|才刚刚开始|从这一刻起|他终于明白|她终于明白|命运的齿轮|真正的好戏|无声地诉说|注定不平凡|再也回不去)"
+    r"(这一切|一切才刚刚开始|才刚刚开始|从这一刻起|他终于明白|她终于明白|命运的齿轮|新的征程|真正的考验|真正的好戏|无声地诉说|注定不平凡|再也回不去|终将)"
 )
 
 _EMOTION_TELL_RE = re.compile(
     r"(他感到|她感到|心里非常|无比愤怒|十分紧张|一阵恐惧|极其震惊|感到深深|心中充满了|内心无比)"
 )
+
+# B-03 新增现代大模型结构性 AI 腔正则
+_STRUCT_NOT_ONLY_RE = re.compile(
+    r"这不仅仅是一次[^，。！？\n]{1,18}更是一场|不仅仅[^，。！？\n]{2,20}更是"
+)
+_STRUCT_NOT_BUT_RE = re.compile(r"不是[^，。！？\n]{2,20}而是[^，。！？\n]{2,20}")
+_STRUCT_BOTH_RE = re.compile(r"既[^，。！？\n]{1,14}又[^，。！？\n]{1,14}仿佛")
+_AIR_SCENT_RE = re.compile(r"空气中弥漫着一种[^，。！？\n]{1,12}的气息")
+_DEAD_SILENCE_RE = re.compile(r"一时间[，,]?整个[^，。！？\n]{1,10}陷入了死一般的寂静")
+_ISOMORPHIC_DIALOGUE_TAG_RE = re.compile(
+    r"[\u4e00-\u9fff]{1,4}(?:说道|开口道|淡淡道|冷声道|低声道|沉声道|轻声道|缓缓道|冷笑道|笑道)"
+)
+_THROAT_ROLL_RE = re.compile(r"喉结上下滚动")
 
 
 def _now_iso() -> str:
@@ -140,7 +178,7 @@ def _classify_scene(text: str) -> str:
     for stype, kws in _SCENE_KEYWORDS.items():
         score = sum(text.count(kw) for kw in kws)
         if stype == "对话拉扯":
-            quotes = len(_QUOTE_RE.findall(text))
+            quotes = len(_QUOTE_RE.findall(text)) + len(_DASH_DIALOGUE_RE.findall(text))
             score += quotes * 2
         if score > best_score:
             best_score = score
@@ -221,7 +259,8 @@ def compute_fingerprint(text: str) -> dict[str, Any]:
         single_para = avg_para = 0.0
 
     quote_chars = sum(len(_safe_norm(m.group(1))) for m in _QUOTE_RE.finditer(cleaned_text))
-    dialogue_ratio = (quote_chars / total_chars) if total_chars > 0 else 0.0
+    dash_chars = sum(len(_safe_norm(m.group(1))) for m in _DASH_DIALOGUE_RE.finditer(cleaned_text))
+    dialogue_ratio = ((quote_chars + dash_chars) / total_chars) if total_chars > 0 else 0.0
     scale = max(1.0, total_chars / 1000.0)
 
     excl_count = cleaned_text.count("！") + cleaned_text.count("!")
@@ -311,7 +350,7 @@ def extract_micro_scenes(text: str, max_exemplars: int = 120) -> list[dict[str, 
         if 140 <= len(chunk) <= 320:
             score += 12.0
         # Slight penalty for AI clichés in source sample
-        cliche_hits = sum(chunk.count(pat) for pat, _, _ in _AI_CLICHE_PATTERNS)
+        cliche_hits = sum(chunk.count(pat) for pat, _, _, _ in _AI_CLICHE_PATTERNS)
         score -= cliche_hits * 4.0
 
         scored.append(
@@ -475,24 +514,388 @@ def synthesize_voice_constitution(
     return constitution
 
 
-def _scan_cliches_non_overlapping(text: str) -> list[tuple[str, str, int, int]]:
-    """Match AI cliché patterns longest-first without double-counting overlapping substrings."""
+def _scan_cliches_non_overlapping(text: str) -> list[tuple[str, str, int, int, int]]:
+    """Match AI cliché patterns longest-first without double-counting overlapping substrings.
+
+    Returns list of ``(pattern, advice, weight, count, tier)``.
+    """
     masked = text
-    hits: list[tuple[str, str, int, int]] = []
-    for pat, advice, weight in sorted(_AI_CLICHE_PATTERNS, key=lambda item: len(item[0]), reverse=True):
+    hits: list[tuple[str, str, int, int, int]] = []
+    for pat, advice, weight, tier in sorted(_AI_CLICHE_PATTERNS, key=lambda item: len(item[0]), reverse=True):
         cnt = masked.count(pat)
         if cnt > 0:
-            hits.append((pat, advice, weight, cnt))
+            hits.append((pat, advice, weight, cnt, tier))
             masked = masked.replace(pat, "\x00" * len(pat))
     return hits
+
+
+def _count_consecutive_isomorphic_dialogue(text: str) -> int:
+    """Count maximal run of >= 3 consecutive sentences/paragraphs using isomorphic dialogue tags."""
+    sents = _split_sentences(text)
+    if len(sents) < 3:
+        return 0
+    max_run = 0
+    cur_run = 0
+    for sent in sents:
+        if _ISOMORPHIC_DIALOGUE_TAG_RE.search(sent):
+            cur_run += 1
+            if cur_run > max_run:
+                max_run = cur_run
+        else:
+            cur_run = 0
+    return max_run if max_run >= 3 else 0
+
+
+def scan_prose_deterministic(
+    text: str,
+    *,
+    target_fp: dict[str, Any] | None = None,
+    bound_profile_id: str | None = None,
+    bound_profile_name: str | None = None,
+    references: list[dict[str, Any]] | None = None,
+    whitelist_terms: list[str] | None = None,
+    plagiarism_guard: PlagiarismGuard | None = None,
+) -> dict[str, Any]:
+    """v1.3 per-1k-chars normalized 0-token de-AI, style-drift, and unified PlagiarismGuard scanner."""
+    draft = (text or "").strip()
+    paras = _split_paragraphs(draft)
+    draft_fp = compute_fingerprint(draft)
+    effective_chars = max(300, int(draft_fp["totalChars"]))
+    scale_k = effective_chars / 1000.0
+
+    # 1. AI cliché & structural LLM prose scanning (3-tier weighted + per-1k normalization)
+    ai_hits: list[dict[str, Any]] = []
+    total_weighted_penalty = 0.0
+
+    def _add_hit(
+        pattern: str,
+        count: int,
+        advice: str,
+        weight: int,
+        tier: int,
+        *,
+        force_exempt: bool = False,
+        cap_count: int = 4,
+    ) -> None:
+        nonlocal total_weighted_penalty
+        density = round(count / scale_k, 2)
+        exempt = force_exempt
+        if tier == 3:
+            if density <= 1.0:
+                exempt = True
+                eff_pen = 0.0
+            elif density < 3.0:
+                eff_pen = weight * min(count, cap_count) * 0.4
+            else:
+                eff_pen = float(weight * min(count, cap_count))
+        else:
+            eff_pen = 0.0 if exempt else float(weight * min(count, cap_count))
+        total_weighted_penalty += eff_pen
+        ai_hits.append(
+            {
+                "pattern": pattern,
+                "count": count,
+                "advice": advice,
+                "weight": weight,
+                "tier": tier,
+                "densityPer1k": density,
+                "exempt": exempt,
+            }
+        )
+
+    for pat, advice, weight, cnt, tier in _scan_cliches_non_overlapping(draft):
+        _add_hit(pat, cnt, advice, weight, tier)
+
+    # Structural modern LLM tier-1 patterns (B-03)
+    not_only_matches = _STRUCT_NOT_ONLY_RE.findall(draft)
+    if not_only_matches:
+        _add_hit(
+            "这不仅仅是一次…更是一场 / 不仅是…更是…",
+            len(not_only_matches),
+            "现代大模型高频递进总结腔，删掉议论直接写动作与结果",
+            13,
+            1,
+        )
+
+    not_but_matches = _STRUCT_NOT_BUT_RE.findall(draft)
+    if not_but_matches:
+        nb_density = len(not_but_matches) / scale_k
+        if nb_density >= 2.0:
+            _add_hit(
+                "不是…而是…（高频结构排比）",
+                len(not_but_matches),
+                "结构性大模型排比句过密（每千字≥2次），拆成具体动作或对白",
+                12,
+                1,
+            )
+        else:
+            _add_hit(
+                "不是…而是…",
+                len(not_but_matches),
+                "减少抽象对比句式，优先用具体行为呈现反差",
+                5,
+                2,
+            )
+
+    both_matches = _STRUCT_BOTH_RE.findall(draft)
+    if both_matches:
+        _add_hit(
+            "既…又…仿佛…",
+            len(both_matches),
+            "模板化复合修饰句，拆分短句并保留单一强感官",
+            11,
+            1,
+        )
+
+    air_scent_matches = _AIR_SCENT_RE.findall(draft)
+    if air_scent_matches:
+        _add_hit(
+            "空气中弥漫着一种…的气息",
+            len(air_scent_matches),
+            "陈旧氛围模板，直接写具体气味、声音或物件细节",
+            12,
+            1,
+        )
+
+    dead_silence_matches = _DEAD_SILENCE_RE.findall(draft)
+    if dead_silence_matches:
+        _add_hit(
+            "一时间，整个…陷入了死一般的寂静",
+            len(dead_silence_matches),
+            "高频模板化冷场套话，改写众人微动作或环境细响",
+            13,
+            1,
+        )
+
+    iso_run = _count_consecutive_isomorphic_dialogue(draft)
+    if iso_run >= 3:
+        _add_hit(
+            f"连续{iso_run}句同构对话标签（说道/开口道/淡淡道）",
+            1,
+            "避免连续三句以上机械对话标签，改用裸对白或动作打断接话",
+            12,
+            1,
+        )
+
+    throat_matches = _THROAT_ROLL_RE.findall(draft)
+    if throat_matches and (len(throat_matches) >= 2 or (len(throat_matches) / scale_k) >= 2.0):
+        _add_hit(
+            "喉结上下滚动（高频堆砌）",
+            len(throat_matches),
+            "每千字≥2次高频重复同一生理描写，换其他肢体细节",
+            11,
+            1,
+        )
+
+    # Ending forced elevation check on the final 2 paragraphs (B-03 #10)
+    ending_tail_paras = paras[-2:] if paras else []
+    ending_elevation_hits: list[str] = []
+    for ep in ending_tail_paras:
+        ending_elevation_hits.extend(_ENDING_WRAP_RE.findall(ep))
+    # Only add separate ending-elevation hit if not already covered by explicit cliché patterns
+    existing_patterns = {h["pattern"] for h in ai_hits}
+    if ending_elevation_hits and not any(
+        p in existing_patterns
+        for p in ("命运的齿轮", "一切才刚刚开始", "这一切才刚刚开始", "她知道，一切才刚刚开始", "从这一刻起", "这一刻，他终于明白")
+    ):
+        _add_hit(
+            "章末升华总结（" + "、".join(sorted(set(ending_elevation_hits))[:3]) + "）",
+            len(ending_elevation_hits),
+            "章末严禁强行拔高升华或口号式总结，改留具体悬念动作或异响钩子",
+            12,
+            1,
+        )
+
+    emotion_tell_hits = _EMOTION_TELL_RE.findall(draft)
+    if emotion_tell_hits:
+        _add_hit(
+            "直白情绪说明（" + "、".join(sorted(set(emotion_tell_hits))[:3]) + "）",
+            len(emotion_tell_hits),
+            "改为动作停顿、生理反应或物件细节外化",
+            6,
+            2,
+        )
+
+    weighted_density_per_1k = round(total_weighted_penalty / scale_k, 2)
+    de_ai_score = max(0, min(100, round(100.0 - weighted_density_per_1k * 0.55)))
+
+    # 2. Style deviation check
+    style_deviations: list[dict[str, Any]] = []
+    style_match_score: int | None = None
+    if target_fp and draft_fp["totalChars"] >= 60:
+        drift = 0.0
+        diff_avg = draft_fp["avgSentenceLen"] - target_fp["avgSentenceLen"]
+        if abs(diff_avg) >= 5.0:
+            direction = "偏长" if diff_avg > 0 else "偏短"
+            style_deviations.append(
+                {
+                    "metric": "平均句长",
+                    "draft": f"{draft_fp['avgSentenceLen']} 字",
+                    "target": f"{target_fp['avgSentenceLen']} 字",
+                    "advice": f"句子整体{direction}，建议拆短或合并调整断句呼吸。",
+                }
+            )
+            drift += min(30.0, abs(diff_avg) * 2.2)
+
+        diff_dial = draft_fp["dialogueRatio"] - target_fp["dialogueRatio"]
+        if abs(diff_dial) >= 0.16:
+            direction = "偏少" if diff_dial < 0 else "偏多"
+            style_deviations.append(
+                {
+                    "metric": "对白占比",
+                    "draft": f"{round(draft_fp['dialogueRatio']*100)}%",
+                    "target": f"{round(target_fp['dialogueRatio']*100)}%",
+                    "advice": f"当前对白{direction}，建议增减人物交锋台词贴近目标节奏。",
+                }
+            )
+            drift += min(28.0, abs(diff_dial) * 70.0)
+
+        diff_short = draft_fp["shortSentenceRatio"] - target_fp["shortSentenceRatio"]
+        if diff_short <= -0.18:
+            style_deviations.append(
+                {
+                    "metric": "短句占比",
+                    "draft": f"{round(draft_fp['shortSentenceRatio']*100)}%",
+                    "target": f"{round(target_fp['shortSentenceRatio']*100)}%",
+                    "advice": "短句不足，显得偏平偏AI；可在冲突处插入 4–10 字短句切镜。",
+                }
+            )
+            drift += min(24.0, abs(diff_short) * 65.0)
+
+        diff_para = draft_fp["avgParaLen"] - target_fp["avgParaLen"]
+        if diff_para >= 45:
+            style_deviations.append(
+                {
+                    "metric": "平均段长",
+                    "draft": f"{round(draft_fp['avgParaLen'])} 字",
+                    "target": f"{round(target_fp['avgParaLen'])} 字",
+                    "advice": "段落偏厚，建议在动作转折处换行分镜。",
+                }
+            )
+            drift += min(18.0, diff_para * 0.2)
+
+        style_match_score = max(0, min(100, round(100 - drift)))
+
+    # 3. Unified PlagiarismGuard check (B-01: replaces legacy 10-char loop)
+    guard = plagiarism_guard or PlagiarismGuard()
+    pg_report = guard.check(
+        draft,
+        references or [],
+        whitelist_terms=whitelist_terms,
+    )
+    plagiarism_matches = list(pg_report.get("matches") or [])
+    pg_level = str(pg_report.get("level") or "safe")
+    if pg_level == "high":
+        plagiarism_risk = "high"
+    elif pg_level == "medium":
+        plagiarism_risk = "medium"
+    else:
+        plagiarism_risk = "none"
+
+    # 4. Hotspot paragraphs (top 4 paragraphs needing surgical rewrite)
+    hotspot_candidates: list[tuple[int, dict[str, Any]]] = []
+    overlap_para_map: dict[int, int] = {}
+    for m in plagiarism_matches:
+        pidx = int(m.get("paragraphIndex") or 1)
+        clen = int(m.get("charLen") or 0)
+        if clen > overlap_para_map.get(pidx, 0):
+            overlap_para_map[pidx] = clen
+
+    total_paras = len(paras)
+    for idx, para in enumerate(paras):
+        reasons: list[str] = []
+        severity = 0
+        is_ending_elevation = False
+        for pat, _advice, weight, _cnt, tier in _scan_cliches_non_overlapping(para):
+            if tier == 3 and weighted_density_per_1k < 10.0:
+                continue
+            reasons.append(f"含AI套话「{pat}」")
+            severity += weight
+        if _STRUCT_NOT_ONLY_RE.search(para):
+            reasons.append("含递进总结 AI 腔（不仅是…更是…）")
+            severity += 12
+        if _AIR_SCENT_RE.search(para):
+            reasons.append("含氛围模板（空气中弥漫着…）")
+            severity += 12
+        if _DEAD_SILENCE_RE.search(para):
+            reasons.append("含冷场套话（陷入了死一般的寂静）")
+            severity += 12
+        if _STRUCT_NOT_BUT_RE.search(para) and len(not_but_matches) / scale_k >= 2.0:
+            reasons.append("含高频「不是…而是…」排比腔")
+            severity += 10
+        if _EMOTION_TELL_RE.search(para):
+            reasons.append("直白说明情绪（建议动作外化）")
+            severity += 6
+        if (idx >= max(0, total_paras - 2) and _ENDING_WRAP_RE.search(para)) or _ENDING_WRAP_RE.search(para[-40:]):
+            reasons.append("章末升华：段尾疑似强行升华/总结")
+            severity += 12
+            is_ending_elevation = True
+        if idx + 1 in overlap_para_map:
+            clen = overlap_para_map[idx + 1]
+            reasons.append(f"与参考范例存在连续{clen}字重叠，须重写避重")
+            severity += 20
+        para_fp = compute_fingerprint(para)
+        if target_fp and para_fp["avgSentenceLen"] - target_fp["avgSentenceLen"] >= 10:
+            reasons.append(f"均句偏长（{para_fp['avgSentenceLen']}字）")
+            severity += 5
+        elif not target_fp and para_fp["avgSentenceLen"] >= 38:
+            reasons.append(f"单句偏长（均值{para_fp['avgSentenceLen']}字）")
+            severity += 4
+
+        if severity > 0:
+            hotspot_candidates.append(
+                (
+                    severity,
+                    {
+                        "index": idx + 1,
+                        "preview": para[:88] + ("…" if len(para) > 88 else ""),
+                        "text": para,
+                        "severity": severity,
+                        "isEndingElevation": is_ending_elevation,
+                        "reasons": list(dict.fromkeys(reasons))[:4],
+                    },
+                )
+            )
+
+    hotspot_candidates.sort(key=lambda item: item[0], reverse=True)
+    hotspot_paragraphs = [item[1] for item in hotspot_candidates[:4]]
+
+    return {
+        "deAiScore": de_ai_score,
+        "effectiveChars": effective_chars,
+        "weightedDensityPer1k": weighted_density_per_1k,
+        "scoringVersion": "v1.3-per1k",
+        "styleMatchScore": style_match_score,
+        "plagiarismRisk": plagiarism_risk,
+        "plagiarismGuard": pg_report,
+        "boundProfileId": bound_profile_id,
+        "boundProfileName": bound_profile_name,
+        "draftFingerprint": draft_fp,
+        "targetFingerprint": target_fp,
+        "aiHits": sorted(ai_hits, key=lambda x: (0 if not x["exempt"] else 1, -x["weight"] * x["count"])),
+        "styleDeviations": style_deviations,
+        "plagiarismMatches": plagiarism_matches,
+        "hotspotParagraphs": hotspot_paragraphs,
+    }
 
 
 class StyleService(ThreadLocalSQLiteMixin):
     """SQLite + FTS5 trigram style profile store, injector, and 0-token scanner."""
 
-    def __init__(self, db_path: Path, llm: BaseLLMClient | None = None) -> None:
+    def __init__(
+        self,
+        db_path: Path,
+        llm: BaseLLMClient | None = None,
+        *,
+        plagiarism_guard: PlagiarismGuard | None = None,
+        workspace: Any = None,
+        feature_flags: Any = None,
+    ) -> None:
         self.db_path = db_path
         self._llm = llm
+        self._workspace = workspace
+        self._feature_flags = feature_flags
+        self._plagiarism_guard = plagiarism_guard or PlagiarismGuard(feature_flags=feature_flags)
         self._init_sqlite_store(self.db_path, busy_timeout_ms=5000)
         self._init_schema()
 
@@ -834,12 +1237,20 @@ class StyleService(ThreadLocalSQLiteMixin):
         scene_query: str = "",
         scene_type: str = "",
         limit: int = 2,
+        profile_id: str | None = None,
     ) -> dict[str, Any] | None:
         """Build the compact prompt-ready Style Anchor block for auto-injection."""
-        binding = self.get_project_binding(project_id)
-        if not binding:
-            return None
-        profile = binding["profile"]
+        profile: dict[str, Any] | None = None
+        if profile_id:
+            try:
+                profile = self.get_profile(profile_id, include_exemplars=False)
+            except KeyError:
+                profile = None
+        if profile is None:
+            binding = self.get_project_binding(project_id)
+            if not binding:
+                return None
+            profile = binding["profile"]
         fp = profile["fingerprint"]
         vc = profile["voiceConstitution"]
         exemplars = self.retrieve_exemplars(
@@ -887,13 +1298,10 @@ class StyleService(ThreadLocalSQLiteMixin):
         *,
         project_id: str | None = None,
         profile_id: str | None = None,
+        extra_references: list[dict[str, Any]] | None = None,
+        whitelist_terms: list[str] | None = None,
     ) -> dict[str, Any]:
-        """Deterministic 0-token scanner for AI clichés, style drift, and 10-char N-gram overlap."""
-        draft = (text or "").strip()
-        paras = _split_paragraphs(draft)
-        draft_fp = compute_fingerprint(draft)
-
-        # Resolve target style profile
+        """Deterministic 0-token scanner for per-1k AI clichés, style drift, and unified PlagiarismGuard."""
         target_profile: dict[str, Any] | None = None
         if profile_id:
             try:
@@ -906,176 +1314,30 @@ class StyleService(ThreadLocalSQLiteMixin):
                 target_profile = self.get_profile(binding["profileId"], include_exemplars=True, exemplar_limit=120)
 
         target_fp = target_profile["fingerprint"] if target_profile else None
-
-        # 1. AI cliché scanning (longest-first non-overlapping)
-        ai_hits: list[dict[str, Any]] = []
-        total_penalty = 0
-        for pat, advice, weight, cnt in _scan_cliches_non_overlapping(draft):
-            ai_hits.append({"pattern": pat, "count": cnt, "advice": advice, "weight": weight})
-            total_penalty += min(weight * 2, weight * cnt)
-
-        emotion_tell_hits = _EMOTION_TELL_RE.findall(draft)
-        if emotion_tell_hits:
-            total_penalty += min(16, len(emotion_tell_hits) * 4)
-            ai_hits.append(
-                {
-                    "pattern": "直白情绪说明（" + "、".join(sorted(set(emotion_tell_hits))[:3]) + "）",
-                    "count": len(emotion_tell_hits),
-                    "advice": "改为动作停顿、生理反应或物件细节外化",
-                    "weight": 4,
-                }
-            )
-
-        de_ai_score = max(0, min(100, 100 - total_penalty))
-
-        # 2. Style deviation check
-        style_deviations: list[dict[str, Any]] = []
-        style_match_score: int | None = None
-        if target_fp and draft_fp["totalChars"] >= 60:
-            drift = 0.0
-            diff_avg = draft_fp["avgSentenceLen"] - target_fp["avgSentenceLen"]
-            if abs(diff_avg) >= 5.0:
-                direction = "偏长" if diff_avg > 0 else "偏短"
-                style_deviations.append(
-                    {
-                        "metric": "平均句长",
-                        "draft": f"{draft_fp['avgSentenceLen']} 字",
-                        "target": f"{target_fp['avgSentenceLen']} 字",
-                        "advice": f"句子整体{direction}，建议拆短或合并调整断句呼吸。",
-                    }
-                )
-                drift += min(30.0, abs(diff_avg) * 2.2)
-
-            diff_dial = draft_fp["dialogueRatio"] - target_fp["dialogueRatio"]
-            if abs(diff_dial) >= 0.16:
-                direction = "偏少" if diff_dial < 0 else "偏多"
-                style_deviations.append(
-                    {
-                        "metric": "对白占比",
-                        "draft": f"{round(draft_fp['dialogueRatio']*100)}%",
-                        "target": f"{round(target_fp['dialogueRatio']*100)}%",
-                        "advice": f"当前对白{direction}，建议增减人物交锋台词贴近目标节奏。",
-                    }
-                )
-                drift += min(28.0, abs(diff_dial) * 70.0)
-
-            diff_short = draft_fp["shortSentenceRatio"] - target_fp["shortSentenceRatio"]
-            if diff_short <= -0.18:
-                style_deviations.append(
-                    {
-                        "metric": "短句占比",
-                        "draft": f"{round(draft_fp['shortSentenceRatio']*100)}%",
-                        "target": f"{round(target_fp['shortSentenceRatio']*100)}%",
-                        "advice": "短句不足，显得偏平偏AI；可在冲突处插入 4–10 字短句切镜。",
-                    }
-                )
-                drift += min(24.0, abs(diff_short) * 65.0)
-
-            diff_para = draft_fp["avgParaLen"] - target_fp["avgParaLen"]
-            if diff_para >= 45:
-                style_deviations.append(
-                    {
-                        "metric": "平均段长",
-                        "draft": f"{round(draft_fp['avgParaLen'])} 字",
-                        "target": f"{round(target_fp['avgParaLen'])} 字",
-                        "advice": "段落偏厚，建议在动作转折处换行分镜。",
-                    }
-                )
-                drift += min(18.0, diff_para * 0.2)
-
-            style_match_score = max(0, min(100, round(100 - drift)))
-
-        # 3. 10-char continuous CJK N-gram anti-plagiarism guard
-        plagiarism_matches: list[dict[str, Any]] = []
-        ngram_size = 10
+        references: list[dict[str, Any]] = []
         if target_profile and target_profile.get("exemplars"):
-            source_ngrams: dict[str, str] = {}
             for ex in target_profile["exemplars"]:
-                norm_ex = _safe_norm(ex["text"])
-                for i in range(0, max(0, len(norm_ex) - ngram_size + 1)):
-                    ng = norm_ex[i : i + ngram_size]
-                    if ng not in source_ngrams:
-                        source_ngrams[ng] = ex["sceneType"]
-
-            seen_snippets: set[str] = set()
-            for idx, para in enumerate(paras):
-                norm_p = _safe_norm(para)
-                for i in range(0, max(0, len(norm_p) - ngram_size + 1)):
-                    ng = norm_p[i : i + ngram_size]
-                    if ng in source_ngrams and ng not in seen_snippets:
-                        seen_snippets.add(ng)
-                        plagiarism_matches.append(
-                            {
-                                "paragraphIndex": idx + 1,
-                                "snippet": ng,
-                                "sceneType": source_ngrams[ng],
-                            }
-                        )
-                        if len(plagiarism_matches) >= 8:
-                            break
-                if len(plagiarism_matches) >= 8:
-                    break
-
-        if len(plagiarism_matches) >= 3:
-            plagiarism_risk = "high"
-        elif plagiarism_matches:
-            plagiarism_risk = "low"
-        else:
-            plagiarism_risk = "none"
-
-        # 4. Hotspot paragraphs (top 4 paragraphs needing surgical rewrite)
-        hotspot_candidates: list[tuple[int, dict[str, Any]]] = []
-        overlap_para_idxs = {m["paragraphIndex"] for m in plagiarism_matches}
-        for idx, para in enumerate(paras):
-            reasons: list[str] = []
-            severity = 0
-            for pat, _advice, weight, _cnt in _scan_cliches_non_overlapping(para):
-                reasons.append(f"含AI套话「{pat}」")
-                severity += weight
-            if _EMOTION_TELL_RE.search(para):
-                reasons.append("直白说明情绪（建议动作外化）")
-                severity += 6
-            if _ENDING_WRAP_RE.search(para[-40:]):
-                reasons.append("段尾疑似强行升华/总结")
-                severity += 8
-            if idx + 1 in overlap_para_idxs:
-                reasons.append("与参考范例存在连续10字重叠，须重写避重")
-                severity += 18
-            para_fp = compute_fingerprint(para)
-            if target_fp and para_fp["avgSentenceLen"] - target_fp["avgSentenceLen"] >= 10:
-                reasons.append(f"均句偏长（{para_fp['avgSentenceLen']}字）")
-                severity += 5
-            elif not target_fp and para_fp["avgSentenceLen"] >= 38:
-                reasons.append(f"单句偏长（均值{para_fp['avgSentenceLen']}字）")
-                severity += 4
-
-            if severity > 0:
-                hotspot_candidates.append(
-                    (
-                        severity,
-                        {
-                            "index": idx + 1,
-                            "preview": para[:88] + ("…" if len(para) > 88 else ""),
-                            "text": para,
-                            "severity": severity,
-                            "reasons": list(dict.fromkeys(reasons))[:4],
-                        },
-                    )
+                references.append(
+                    {
+                        "sourceType": "style",
+                        "sourceName": target_profile["name"],
+                        "text": ex["text"],
+                        "sceneType": ex["sceneType"],
+                    }
                 )
+        if extra_references:
+            references.extend(extra_references)
 
-        hotspot_candidates.sort(key=lambda item: item[0], reverse=True)
-        hotspot_paragraphs = [item[1] for item in hotspot_candidates[:4]]
+        effective_whitelist = list(whitelist_terms or [])
+        if self._workspace is not None and project_id:
+            effective_whitelist.extend(collect_project_whitelist(self._workspace, project_id))
 
-        return {
-            "deAiScore": de_ai_score,
-            "styleMatchScore": style_match_score,
-            "plagiarismRisk": plagiarism_risk,
-            "boundProfileId": target_profile["id"] if target_profile else None,
-            "boundProfileName": target_profile["name"] if target_profile else None,
-            "draftFingerprint": draft_fp,
-            "targetFingerprint": target_fp,
-            "aiHits": sorted(ai_hits, key=lambda x: x["weight"] * x["count"], reverse=True),
-            "styleDeviations": style_deviations,
-            "plagiarismMatches": plagiarism_matches,
-            "hotspotParagraphs": hotspot_paragraphs,
-        }
+        return scan_prose_deterministic(
+            text,
+            target_fp=target_fp,
+            bound_profile_id=target_profile["id"] if target_profile else None,
+            bound_profile_name=target_profile["name"] if target_profile else None,
+            references=references,
+            whitelist_terms=effective_whitelist,
+            plagiarism_guard=self._plagiarism_guard,
+        )

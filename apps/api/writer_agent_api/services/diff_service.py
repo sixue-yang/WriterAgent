@@ -25,6 +25,7 @@ from ..schemas import (
     SegmentPatchItem,
 )
 from .creation_service import ChapterLockedError
+from .plagiarism_guard import PlagiarismGuard, collect_project_whitelist
 from .workspace_service import DomainError, WorkspaceService
 
 logger = logging.getLogger(__name__)
@@ -144,8 +145,14 @@ def _word_drop_thresholds() -> tuple[int, float]:
     return max(1, min_chars), min(0.95, max(0.05, max_drop_ratio))
 
 
-def check_word_count_drop(original_text: str | None, new_text: str | None) -> tuple[bool, int, int, float]:
-    """Check whether overwriting original_text with new_text triggers the >40% drop guard.
+def check_word_count_drop(
+    original_text: str | None,
+    new_text: str | None,
+    *,
+    enabled: bool = True,
+    max_drop_ratio: float | None = None,
+) -> tuple[bool, int, int, float]:
+    """Check whether overwriting original_text with new_text triggers the drop guard.
 
     Returns ``(triggered, original_chars, new_chars, drop_ratio_pct)``.
     """
@@ -155,8 +162,15 @@ def check_word_count_drop(original_text: str | None, new_text: str | None) -> tu
         return False, orig_len, new_len, 0.0
     drop_ratio = max(0.0, (orig_len - new_len) / orig_len)
     drop_pct = round(drop_ratio * 100.0, 1)
-    min_chars, max_drop_ratio = _word_drop_thresholds()
-    triggered = orig_len >= min_chars and new_len < orig_len * (1.0 - max_drop_ratio)
+    if not enabled:
+        return False, orig_len, new_len, drop_pct
+    min_chars, default_max_drop_ratio = _word_drop_thresholds()
+    eff_ratio = (
+        min(0.95, max(0.05, float(max_drop_ratio)))
+        if max_drop_ratio is not None
+        else default_max_drop_ratio
+    )
+    triggered = orig_len >= min_chars and new_len < orig_len * (1.0 - eff_ratio)
     return triggered, orig_len, new_len, drop_pct
 
 
@@ -189,6 +203,13 @@ def compute_paragraph_diff(
     source_engine: str = "fusion",
     base_content_hash: str = "",
     current_chapter_content: str | None = None,
+    polish_intensity: str = "medium",
+    provenance: dict[str, Any] | None = None,
+    plagiarism_guard: PlagiarismGuard | None = None,
+    plagiarism_references: list[dict[str, Any]] | None = None,
+    whitelist_terms: list[str] | None = None,
+    drop_guard_enabled: bool = True,
+    max_drop_ratio: float | None = None,
 ) -> RevisionDiffResponse:
     orig_paras = split_paragraphs(original_text)
     rev_paras = split_paragraphs(revised_text)
@@ -226,7 +247,24 @@ def compute_paragraph_diff(
             )
         )
 
-    triggered, orig_chars, rev_chars, drop_pct = check_word_count_drop(original_text, revised_text)
+    prov_dict = dict(provenance or {})
+    pg_info = prov_dict.get("plagiarismGuard") if isinstance(prov_dict.get("plagiarismGuard"), dict) else {}
+    prov_matches = pg_info.get("matches") if isinstance(pg_info.get("matches"), list) else None
+    if plagiarism_guard is not None or plagiarism_references or prov_matches:
+        guard = plagiarism_guard or PlagiarismGuard()
+        guard.annotate_hunks(
+            hunks,
+            plagiarism_references,
+            provenance_matches=prov_matches,
+            whitelist_terms=whitelist_terms,
+        )
+
+    triggered, orig_chars, rev_chars, drop_pct = check_word_count_drop(
+        original_text,
+        revised_text,
+        enabled=drop_guard_enabled,
+        max_drop_ratio=max_drop_ratio,
+    )
     base_hash = base_content_hash or compute_text_hash(original_text)
     current_hash = (
         compute_text_hash(current_chapter_content)
@@ -260,6 +298,8 @@ def compute_paragraph_diff(
             hunkCount=len(hunks),
             unchangedParagraphs=unchanged_count,
         ),
+        polishIntensity=polish_intensity or "medium",
+        provenance=prov_dict,
     )
 
 
@@ -298,8 +338,24 @@ def merge_selected_hunks(
 class DiffService:
     """Segment patching, Diff computation, word-count drop guard, and apply/reject/rollback service."""
 
-    def __init__(self, workspace: WorkspaceService) -> None:
+    def __init__(
+        self,
+        workspace: WorkspaceService,
+        *,
+        feature_flags: Any = None,
+        plagiarism_guard: PlagiarismGuard | None = None,
+        stats_service: Any = None,
+    ) -> None:
         self.workspace = workspace
+        self._feature_flags = feature_flags
+        self._plagiarism_guard = plagiarism_guard or PlagiarismGuard(feature_flags=feature_flags)
+        self._stats = stats_service
+
+    def _drop_guard_settings(self) -> tuple[bool, float | None]:
+        if self._feature_flags is not None:
+            enabled, pct = self._feature_flags.word_count_drop_guard_config()
+            return bool(enabled), float(pct) / 100.0
+        return True, None
 
     @staticmethod
     def _context_matches(
@@ -756,7 +812,13 @@ class DiffService:
             return False, None, {}
         chapter = self.workspace.get_chapter(project_id, chapter_id)
         orig_text = chapter.content or ""
-        triggered, orig_chars, new_chars, drop_pct = check_word_count_drop(orig_text, new_content)
+        drop_enabled, drop_ratio = self._drop_guard_settings()
+        triggered, orig_chars, new_chars, drop_pct = check_word_count_drop(
+            orig_text,
+            new_content,
+            enabled=drop_enabled,
+            max_drop_ratio=drop_ratio,
+        )
         if not triggered:
             return False, None, {}
 
@@ -812,7 +874,13 @@ class DiffService:
         }
         return True, rev, payload
 
-    def get_revision_diff(self, project_id: str, revision_id: str) -> RevisionDiffResponse:
+    def get_revision_diff(
+        self,
+        project_id: str,
+        revision_id: str,
+        *,
+        plagiarism_references: list[dict[str, Any]] | None = None,
+    ) -> RevisionDiffResponse:
         rev = self.workspace.get_revision(revision_id, project_id=project_id)
         current_content: str | None = None
         if rev.chapter_id:
@@ -820,6 +888,13 @@ class DiffService:
                 current_content = self.workspace.get_chapter(project_id, rev.chapter_id).content
             except KeyError:
                 current_content = None
+        refs = plagiarism_references
+        if refs is None and isinstance(rev.anchor_meta, dict):
+            stored_refs = rev.anchor_meta.get("plagiarismReferences")
+            if isinstance(stored_refs, list):
+                refs = stored_refs
+        whitelist = collect_project_whitelist(self.workspace, project_id)
+        drop_enabled, drop_ratio = self._drop_guard_settings()
         return compute_paragraph_diff(
             rev.source_text,
             rev.revised_text,
@@ -830,6 +905,13 @@ class DiffService:
             source_engine=rev.source_engine,
             base_content_hash=rev.base_content_hash,
             current_chapter_content=current_content,
+            polish_intensity=rev.polish_intensity or "medium",
+            provenance=rev.provenance or {},
+            plagiarism_guard=self._plagiarism_guard,
+            plagiarism_references=refs,
+            whitelist_terms=whitelist,
+            drop_guard_enabled=drop_enabled,
+            max_drop_ratio=drop_ratio,
         )
 
     def apply_revision(
@@ -873,7 +955,13 @@ class DiffService:
 
         # B-04 / AUD-04 word-count drop guard: Diff panel passes force_overwrite=True upon explicit human confirmation;
         # force=True also satisfies word-count drop guard (while force_overwrite alone does NOT bypass REVISION_CONFLICT).
-        triggered, orig_chars, new_chars, drop_pct = check_word_count_drop(current_content, final_text)
+        drop_enabled, drop_ratio = self._drop_guard_settings()
+        triggered, orig_chars, new_chars, drop_pct = check_word_count_drop(
+            current_content,
+            final_text,
+            enabled=drop_enabled,
+            max_drop_ratio=drop_ratio,
+        )
         if triggered and not (force_overwrite or force):
             logger.warning(
                 "word_count_drop_guarded source=apply_revision original_chars=%d new_chars=%d drop_ratio_pct=%.1f forced=false",
@@ -905,6 +993,12 @@ class DiffService:
 
         if memory_sync is not None and final_text.strip():
             memory_sync.schedule(project_id, chapter.id, final_text)
+
+        if self._stats is not None:
+            try:
+                self._stats.record_event("revision_applied", project_id=project_id, numeric_value=1.0)
+            except Exception:
+                pass
 
         accepted_count = len(accepted_set) if accepted_set is not None else len(
             compute_paragraph_diff(rev.source_text, rev.revised_text, revision_id=rev.id).hunks
@@ -978,6 +1072,12 @@ class DiffService:
 
         if memory_sync is not None and rev.before_snapshot.strip():
             memory_sync.schedule(project_id, chapter.id, rev.before_snapshot)
+
+        if self._stats is not None:
+            try:
+                self._stats.record_event("revision_rolled_back", project_id=project_id, numeric_value=1.0)
+            except Exception:
+                pass
 
         logger.info("revision_rolled_back scope=%s source_engine=%s", rev.scope, rev.source_engine)
         return RevisionActionResponse(revision=updated_rev, chapter=updated_chapter)

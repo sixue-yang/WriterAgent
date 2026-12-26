@@ -20,7 +20,13 @@ class RevisionService:
     def __init__(self, llm: BaseLLMClient | None = None) -> None:
         self._llm = llm
 
-    def revise(self, request: ReviseRequest) -> ReviseResponse:
+    def revise(
+        self,
+        request: ReviseRequest,
+        *,
+        style_anchor: dict[str, Any] | None = None,
+        plagiarism_blacklist: list[str] | None = None,
+    ) -> ReviseResponse:
         require_llm_configured(self._llm)
         source = request.source_text.strip()
         fusion = request.fusion_hints or {}
@@ -32,7 +38,21 @@ class RevisionService:
             if isinstance(item, dict) and item.get("id")
         ]
 
-        revised = self._revise_via_llm(source, request.diagnosis, fusion)
+        style_anchor_text = ""
+        if isinstance(style_anchor, dict):
+            style_anchor_text = str(style_anchor.get("text") or "")
+
+        revised = self._revise_via_llm(
+            source,
+            request.diagnosis,
+            fusion,
+            polish_intensity=request.polish_intensity or "medium",
+            style_anchor_text=style_anchor_text,
+            context_before=request.context_before or "",
+            context_after=request.context_after or "",
+            review_advice=request.review_advice or "",
+            plagiarism_blacklist=plagiarism_blacklist,
+        )
         if revised is None:
             revised = self._mock_rewrite(source, hints, word_bank)
             return ReviseResponse(
@@ -42,17 +62,27 @@ class RevisionService:
                     "保留原剧情事实，仅调整表达节奏",
                 ],
                 usedMaterialIds=used_material_ids[:12],
-                riskWarnings=["当前为降级 mock 修订，尚未进行连续字相似度检查"],
+                riskWarnings=["当前为降级 mock 修订，尚未经过完整 AI 改写"],
             )
         return ReviseResponse(
             revisedText=revised,
-            changeSummary=self._change_summary(fusion),
+            changeSummary=self._change_summary(fusion, polish_intensity=request.polish_intensity or "medium"),
             usedMaterialIds=used_material_ids[:12],
-            riskWarnings=["由 LLM 生成，发布前请人工复核连续字相似度"],
+            riskWarnings=[],
         )
 
     def _revise_via_llm(
-        self, source: str, diagnosis: dict | None, fusion: dict[str, Any]
+        self,
+        source: str,
+        diagnosis: dict | None,
+        fusion: dict[str, Any],
+        *,
+        polish_intensity: str = "medium",
+        style_anchor_text: str = "",
+        context_before: str = "",
+        context_after: str = "",
+        review_advice: str = "",
+        plagiarism_blacklist: list[str] | None = None,
     ) -> str | None:
         if self._llm is None or not getattr(self._llm, "is_real", False):
             return None
@@ -60,8 +90,18 @@ class RevisionService:
             diagnosis_text = self._format_diagnosis(diagnosis)
             fusion_text = self._format_fusion(fusion)
             resp = self._llm.chat(
-                revise_messages(source, diagnosis_text, fusion_text),
-                temperature=0.7,
+                revise_messages(
+                    source,
+                    diagnosis_text,
+                    fusion_text,
+                    polish_intensity=polish_intensity,
+                    style_anchor_text=style_anchor_text,
+                    context_before=context_before,
+                    context_after=context_after,
+                    review_advice=review_advice,
+                    plagiarism_blacklist=plagiarism_blacklist,
+                ),
+                temperature=0.65 if polish_intensity == "light" else 0.72,
             )
             text = (resp.text or "").strip()
             if text.startswith("```"):
@@ -114,8 +154,9 @@ class RevisionService:
         return "\n".join(parts)
 
     @staticmethod
-    def _change_summary(fusion: dict[str, Any]) -> list[str]:
-        summary = ["由 LLM 依据诊断与素材重写，保留剧情事实"]
+    def _change_summary(fusion: dict[str, Any], *, polish_intensity: str = "medium") -> list[str]:
+        label_map = {"light": "轻度去 AI 味", "medium": "中度增文笔", "deep": "深度贴风格"}
+        summary = [f"由 LLM 按「{label_map.get(polish_intensity, '中度增文笔')}」依据诊断与素材重写，保留剧情事实"]
         hints = fusion.get("fusionHints") or fusion.get("fusion_hints") or []
         if hints:
             summary.append("参考素材融合方向：" + "；".join(hints[:2]))
