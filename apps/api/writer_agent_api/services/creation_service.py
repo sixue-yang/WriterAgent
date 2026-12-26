@@ -74,14 +74,20 @@ def run_coro_blocking(coro: Coroutine):
 _LABEL_MAP = {
     "story_core": "故事核",
     "worldbuilding": "世界观规则",
+    "world_iron_rules": "世界观核心铁律",
+    "author_notes": "禁忌与创作便签",
+    "lore_recall": "场景相关词条",
     "recent_summaries": "近章摘要",
     "previous_tail": "前章结尾",
     "characters": "相关人物",
     "character_states": "角色状态",
     "foreshadowing": "伏笔",
     "foreshadows": "伏笔计划",
+    "active_foreshadows": "活跃伏笔",
     "volume_outline": "当前卷纲",
     "chapter_outline": "当前章纲",
+    "timeline_recent": "近期时间线",
+    "style_anchor": "风格锚点",
     "constitution": "创作宪法",
     "phase_execution": "当前阶段规约",
     "outline": "大纲",
@@ -119,7 +125,8 @@ class CreationService:
                 project_id, self.workspace,
                 chapter_id=after_chapter_id,
                 current_phase=phase,
-                token_budget=4000,
+                token_budget=6000,
+                scene_query=goal,
             )
             return WritingContext(
                 sections={b.id: b.text for b in assembly.blocks},
@@ -301,25 +308,104 @@ class CreationService:
             logger.warning("Chapter stream generation failed for project_id=%s", project_id, exc_info=True)
             yield f"\n\n[生成中断：{e}]"
 
-    def generate_outline(self, request: GenerateOutlineRequest) -> GenerateOutlineResponse:
-        """基于故事核/世界观/人物生成 N 章大纲，并存为 outline 资产。"""
-        require_llm_configured(self._llm)
-        project_id = request.project_id
-        target = request.target_count or 10
-        user_goal = request.user_goal or ""
-
-        # 装配设定
+    def _build_outline_inputs(self, project_id: str) -> dict[str, str]:
+        """聚合大纲生成上下文：优先读 characters/volumes/foreshadows/lore_entries/timeline_events，旧库回退 story_assets（AC-08）。"""
         try:
             assets = self.workspace.list_story_assets(project_id)
         except Exception:
             assets = []
 
         def _by(t: str) -> str:
-            return "\n".join(f"- {a.title}：{a.content}" for a in assets if a.type == t)
+            return "\n".join(
+                f"- {a.title}：{a.content}" for a in assets if a.type == t and (a.content or "").strip()
+            )
 
         story_core = _by("story_core")
-        worldbuilding = _by("worldbuilding")
-        characters = _by("character")
+        wb_parts: list[str] = []
+        wb_asset = _by("worldbuilding")
+        if wb_asset:
+            wb_parts.append(wb_asset)
+
+        try:
+            core_lore = self.workspace.list_lore_entries(project_id, core_only=True, limit=20)
+        except Exception:
+            core_lore = []
+        if core_lore:
+            lore_lines = [
+                f"- [{e.get('category', 'rule')}] {e.get('name', '')}：{e.get('summary') or e.get('detail', '')[:120]}"
+                for e in core_lore
+            ]
+            wb_parts.append("【核心世界词条】\n" + "\n".join(lore_lines))
+
+        try:
+            volumes = self.workspace.list_volumes(project_id)
+        except Exception:
+            volumes = []
+        if volumes:
+            vol_lines = [
+                f"- 第{v.get('volumeOrder', '?')}卷《{v.get('title', '')}》：目标={v.get('volumeGoal', '')}；高潮={v.get('climaxPayoff', '')}"
+                for v in volumes[:10]
+            ]
+            wb_parts.append("【分卷规划】\n" + "\n".join(vol_lines))
+
+        try:
+            foreshadows = self.workspace.list_foreshadows(project_id)
+        except Exception:
+            foreshadows = []
+        active_fs = [f for f in foreshadows if str(f.get("status") or "") not in ("resolved", "abandoned")]
+        if active_fs:
+            fs_lines = [
+                f"- [{f.get('layer', 'mid')}/{f.get('status', '')}] {f.get('title', '')}：{f.get('surfaceTrace', '')}"
+                for f in active_fs[:15]
+            ]
+            wb_parts.append("【伏笔台账】\n" + "\n".join(fs_lines))
+
+        try:
+            tl_events = self.workspace.list_timeline_events(project_id)
+        except Exception:
+            tl_events = []
+        if tl_events:
+            tl_lines = [
+                f"- [{e.get('storyTime', '')}] {e.get('title', '')}：{e.get('description', '')}"
+                for e in tl_events[-12:]
+            ]
+            wb_parts.append("【时间线节点】\n" + "\n".join(tl_lines))
+
+        note_text = _by("note")
+        if note_text:
+            wb_parts.append("【禁忌与创作便签】\n" + note_text)
+
+        worldbuilding = "\n\n".join(p for p in wb_parts if p)
+
+        try:
+            chars = self.workspace.list_characters(project_id)
+        except Exception:
+            chars = []
+        if chars:
+            characters = "\n".join(
+                f"- {c.get('name', '?')}({c.get('storyRole', '')})：功能={c.get('primaryFunction', '')}；外欲={c.get('externalGoal', '')}；内缺={c.get('internalGap', '')}"
+                for c in chars[:20]
+            )
+        else:
+            characters = _by("character")
+
+        return {
+            "story_core": story_core,
+            "worldbuilding": worldbuilding,
+            "characters": characters,
+        }
+
+    def generate_outline(self, request: GenerateOutlineRequest) -> GenerateOutlineResponse:
+        """基于故事核/世界观/词条/卷纲/伏笔/时间线/人物生成 N 章大纲，并落 chapter_outlines。"""
+        require_llm_configured(self._llm)
+        project_id = request.project_id
+        target = request.target_count or 10
+        user_goal = request.user_goal or ""
+
+        outline_inputs = self._build_outline_inputs(project_id)
+        story_core = outline_inputs["story_core"]
+        worldbuilding = outline_inputs["worldbuilding"]
+        characters = outline_inputs["characters"]
 
         try:
             existing_count = len(self.workspace.list_chapters(project_id))

@@ -22,7 +22,7 @@ type ToastContextValue = {
   show: ShowToast;
 };
 
-type ToastItem = {
+export type ToastItem = {
   id: number;
   message: string;
   type: ToastType;
@@ -30,9 +30,34 @@ type ToastItem = {
   action?: ToastAction;
 };
 
+export const MAX_VISIBLE_TOASTS = 3;
 const DEFAULT_DURATION = 3200;
 const ERROR_DURATION = 5500;
 const ACTION_DURATION = 6500;
+
+/**
+ * T-07 多 Toast 有序堆叠队列规则（DESIGN.md §5.4）：
+ * 同时最多展示 3 条；超限时优先挤出最早一条无 action 的通知，保留待撤销/可点击动作通知。
+ */
+export function enqueueToast(
+  prev: ReadonlyArray<ToastItem>,
+  nextItem: ToastItem,
+  maxVisible = MAX_VISIBLE_TOASTS
+): { nextList: ToastItem[]; evictedIds: number[] } {
+  const limit = Math.max(1, maxVisible);
+  const working = [...prev];
+  const evictedIds: number[] = [];
+
+  while (working.length >= limit) {
+    const oldestNonActionIdx = working.findIndex((item) => !item.action);
+    const removeIdx = oldestNonActionIdx !== -1 ? oldestNonActionIdx : 0;
+    const [removed] = working.splice(removeIdx, 1);
+    if (removed) evictedIds.push(removed.id);
+  }
+
+  working.push(nextItem);
+  return { nextList: working, evictedIds };
+}
 
 const ToastContext = createContext<ToastContextValue | null>(null);
 
@@ -77,7 +102,26 @@ export function ToastProvider({ children }: { children: ReactNode }) {
       const action = opts?.action;
       const duration = opts?.duration ?? (action ? ACTION_DURATION : type === 'error' ? ERROR_DURATION : DEFAULT_DURATION);
       const item: ToastItem = { id, message, type, duration, action };
-      setToasts((prev) => [...prev, item]);
+      let evicted: number[] = [];
+      setToasts((prev) => {
+        const result = enqueueToast(prev, item, MAX_VISIBLE_TOASTS);
+        evicted = result.evictedIds;
+        for (const evictedId of evicted) {
+          const oldTimer = timersRef.current.get(evictedId);
+          if (oldTimer) {
+            clearTimeout(oldTimer);
+            timersRef.current.delete(evictedId);
+          }
+        }
+        return result.nextList;
+      });
+      if (evicted.length > 0) {
+        setEnteredIds((prev) => {
+          const next = new Set(prev);
+          for (const evictedId of evicted) next.delete(evictedId);
+          return next;
+        });
+      }
       requestAnimationFrame(() => {
         setEnteredIds((prev) => new Set(prev).add(id));
       });

@@ -11,6 +11,8 @@ export type ActivePanel =
 export type AssetNodeKind =
   | 'story_core'
   | 'worldbuilding'
+  | 'lore'
+  | 'timeline'
   | 'character'
   | 'volume'
   | 'foreshadow'
@@ -56,6 +58,7 @@ export interface ChapterSummary {
   wordCount: number;
   status: 'draft' | 'reviewing' | 'revised' | 'locked';
   content?: string;
+  contentLoaded?: boolean;
   updatedAt?: string;
   volumeId?: string | null;
 }
@@ -102,6 +105,8 @@ export interface AgentRunSummary {
   updatedAt: string;
 }
 
+export type RevisionStatus = 'pending' | 'applied' | 'rejected' | 'rolled_back';
+
 export interface RevisionRecordSummary {
   id: string;
   runId: string;
@@ -113,6 +118,15 @@ export interface RevisionRecordSummary {
   usedMaterialIds: string[];
   riskWarnings: string[];
   createdAt: string;
+  /** v1.2 候选修订状态机与快照元数据（老库迁移默认 applied） */
+  status?: RevisionStatus;
+  scope?: 'segment' | 'chapter' | string;
+  beforeSnapshot?: string;
+  baseContentHash?: string;
+  appliedContentHash?: string;
+  sourceEngine?: 'dsh' | 'fusion' | 'manual' | string;
+  anchorMeta?: Record<string, unknown>;
+  updatedAt?: string;
 }
 
 export type MemorySyncStatus =
@@ -204,11 +218,14 @@ export interface CharacterRelationship {
   characterIdB: string;
   relType: string;
   relLabel?: string;
+  description?: string;
   interest?: string;
   emotion?: string;
   power?: string;
   information?: string;
   strength?: number;
+  tension?: number;
+  bidirectional?: boolean;
   status?: string;
 }
 
@@ -229,7 +246,7 @@ export interface ChapterOutline {
   status?: string;
 }
 
-/** 每章角色状态。 */
+/** 每章角色状态（v1.2 B-02 兼容位置/状态/闪回与 camelCase 镜像字段）。 */
 export interface CharacterState {
   id: string;
   projectId: string;
@@ -237,10 +254,18 @@ export interface CharacterState {
   chapterId: string;
   currentIdentity?: string;
   currentGoal?: string;
+  currentLocation?: string;
+  currentStatus?: string;
   currentResource?: string;
+  currentResources?: string;
   currentRelationshipChange?: string;
   currentPublicImage?: string;
+  publicImage?: string;
   currentSecret?: string;
+  isFlashback?: boolean;
+  isDeceased?: boolean;
+  lastUpdatedChapterOrder?: number | null;
+  updatedAt?: string;
 }
 
 /** 伏笔主表。 */
@@ -261,5 +286,213 @@ export interface Foreshadow {
   plantedChapterId?: string | null;
   advanceNodes?: Array<unknown>;
   targetResolveChapterId?: string | null;
+  actualResolveChapterId?: string | null;
+  isOverdue?: boolean;
   sortOrder?: number;
 }
+
+// ===== v1.2 新增核心实体与 Diff / 导入 / 多会话 / 增量域契约 =====
+
+/** 世界词条分类（RFC §3.1 锁定 6 项白名单）。 */
+export type LoreCategory =
+  | 'power_system'
+  | 'item'
+  | 'faction'
+  | 'location'
+  | 'rule'
+  | 'other';
+
+/** 结构化世界词条百科（lore_entries）。 */
+export interface LoreEntry {
+  id: string;
+  projectId: string;
+  category: LoreCategory;
+  name: string;
+  aliases: string[];
+  summary: string;
+  detail: string;
+  isCoreRule: boolean;
+  tags: string[];
+  sortOrder?: number;
+  createdAt?: string;
+  updatedAt?: string;
+}
+
+/** 时间线事件（timeline_events）。 */
+export interface TimelineEvent {
+  id: string;
+  projectId: string;
+  storyTime: string;
+  chapterId?: string | null;
+  chapterOrder?: number | null;
+  title: string;
+  description: string;
+  participants: string[];
+  impact: string;
+  sortOrder?: number;
+  createdAt?: string;
+  updatedAt?: string;
+}
+
+/** 写后伏笔事件审批动作（RFC §3.2 B-03）。 */
+export type ForeshadowSyncAction =
+  | 'confirm_resolve'
+  | 'mark_advancing'
+  | 'link'
+  | 'promote'
+  | 'ignore';
+
+/** 写后提取伏笔事件（含双表联动字段）。 */
+export interface ForeshadowingEventRecord {
+  id: string;
+  projectId?: string;
+  chapterId: string;
+  chapterOrder: number | null;
+  action: 'planted' | 'advancing' | 'resolved' | string;
+  description: string;
+  foreshadowId?: string | null;
+  syncStatus?: 'pending' | 'synced' | 'ignored' | string;
+  createdAt?: string;
+}
+
+/** 多会话摘要（M2-4）。 */
+export interface ConversationSummary {
+  id: string;
+  projectId: string;
+  title: string;
+  messageCount: number;
+  createdAt: string;
+  updatedAt: string;
+}
+
+/** 词级 Diff 片段。 */
+export interface DiffWordToken {
+  type: 'equal' | 'add' | 'del';
+  text: string;
+}
+
+/** 段落级 Diff Hunk（兼容 FastAPI 后端 canonical 字段与前端统一归一化字段）。 */
+export interface RevisionDiffHunk {
+  id: string;
+  hunkIndex: number;
+  kind?: 'replace' | 'insert' | 'delete' | string;
+  op?: 'replace' | 'insert' | 'delete' | string;
+  startParagraph: number;
+  endParagraph?: number;
+  paragraphIndex?: number;
+  origStart?: number;
+  origEnd?: number;
+  newStart?: number;
+  newEnd?: number;
+  oldParagraphs: string[];
+  newParagraphs: string[];
+  originalParagraphs?: string[];
+  revisedParagraphs?: string[];
+  oldText: string;
+  newText: string;
+  originalText?: string;
+  revisedText?: string;
+  contextBefore?: string[];
+  contextAfter?: string[];
+  defaultAccepted?: boolean;
+}
+
+/** Diff 字数与改动统计。 */
+export interface RevisionDiffStats {
+  originalChars: number;
+  revisedChars: number;
+  deltaChars: number;
+  dropRatioPct?: number;
+  totalHunks: number;
+  hunkCount?: number;
+  changedParagraphs?: number;
+  unchangedParagraphs?: number;
+}
+
+/** 候选修订结构化 Diff 响应（GET /revisions/{rid}/diff）。 */
+export interface RevisionDiffResponse {
+  revisionId: string;
+  chapterId?: string;
+  status: RevisionStatus;
+  scope: string;
+  sourceEngine: string;
+  createdAt?: string;
+  hasConflict: boolean;
+  baseContentHash?: string;
+  currentContentHash?: string;
+  wordDropTriggered: boolean;
+  hunks: RevisionDiffHunk[];
+  paragraphsBefore?: string[];
+  paragraphsAfter?: string[];
+  originalParagraphs?: string[];
+  revisedParagraphs?: string[];
+  stats: RevisionDiffStats;
+}
+
+/** 修订历史分页响应（GET /projects/{pid}/revisions）。 */
+export interface RevisionsPageResponse {
+  items: RevisionRecordSummary[];
+  hasMore: boolean;
+  beforeCursor: string | null;
+  total: number;
+}
+
+/** 老书 .txt 导入预览章节项（M2-4 B-05）。 */
+export interface TxtImportPreviewChapter {
+  tempId: string;
+  volumeTitle?: string | null;
+  title: string;
+  charCount: number;
+  previewSnippet: string;
+  warning?: string | null;
+  isShortOrNotice?: boolean;
+}
+
+/** 老书 .txt 导入 Step 1 预览响应。 */
+export interface TxtImportPreviewResponse {
+  previewId: string;
+  bookName: string;
+  encoding: string;
+  totalChars: number;
+  volumeCount: number;
+  chapterCount: number;
+  chapters: TxtImportPreviewChapter[];
+  usedFallbackSplit?: boolean;
+  hasDetectedHeadings?: boolean;
+  warningCount?: number;
+}
+
+/** 老书 .txt 导入 Step 2 提交章节项（含 P0 向上合并）。 */
+export interface TxtImportCommitChapter {
+  tempId: string;
+  included: boolean;
+  title: string;
+  volumeTitle?: string | null;
+  mergeWithPrev?: boolean;
+}
+
+/** 老书 .txt 导入 Step 2 提交请求体。 */
+export interface TxtImportCommitPayload {
+  previewId: string;
+  name: string;
+  genre?: string;
+  state?: string;
+  chapters: TxtImportCommitChapter[];
+}
+
+/** SSE 轻量工作区变更域类型（RFC §3.4）。 */
+export type WorkspaceDomain =
+  | 'project'
+  | 'story_assets'
+  | 'characters'
+  | 'relationships'
+  | 'volumes'
+  | 'chapters'
+  | 'chapter_outlines'
+  | 'foreshadows'
+  | 'timeline'
+  | 'lore'
+  | 'revisions'
+  | 'character_states'
+  | 'conversations'
+  | string;

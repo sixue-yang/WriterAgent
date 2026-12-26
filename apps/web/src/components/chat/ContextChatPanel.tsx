@@ -15,11 +15,15 @@ import {
   FilePlus2,
   KeyRound,
   Loader2,
+  MessageSquare,
+  Pencil,
+  Plus,
   RefreshCw,
   RotateCcw,
   Send,
   Sparkles,
   Square,
+  Trash2,
   Users,
   Wand2,
   Wrench,
@@ -27,19 +31,22 @@ import {
   XCircle
 } from 'lucide-react';
 import {
+  createConversation,
+  deleteConversation,
   emitLocalEvent,
   fetchChatMessages,
   fetchChatStatus,
   getReadableErrorMessage,
   isApiError,
-  resetChatSession,
+  renameConversation,
   saveChapterContent,
   sendChatMessageStream
 } from '@/lib/api/writer-agent-api';
 import type { ChatStatusResponse, ChatToolStep } from '@/lib/api/writer-agent-api';
 import { useWorkspaceStore, type CanvasFocusTarget } from '@/stores/workspace-store';
-import type { ChatMessage } from '@/types/workspace';
+import type { ChatMessage, ConversationSummary } from '@/types/workspace';
 import { useToast } from '@/components/ui/toast';
+import { useConfirmDanger } from '@/components/ui/confirm-dialog';
 
 type OptimisticUser = { id: string; content: string };
 
@@ -66,6 +73,37 @@ export type SafeMarkdownBlock =
   | { type: 'paragraph'; text: string };
 
 export const STOP_KEEP_TOAST_COPY = '已停止生成，已输出内容已保留在对话中，可直接复制';
+export const CONVERSATION_EMPTY_NEW_COPY = '当前已是空白新对话，直接开始聊即可';
+export const CONVERSATION_CREATED_COPY = '已开启新对话，旧对话已保留在历史列表中';
+export const CONVERSATION_RENAME_EMPTY_COPY = '对话标题不能为空，已恢复原名称';
+export const CONVERSATION_DELETE_BODY_COPY =
+  '删除后该对话的聊天记录无法恢复，已保存的小说设定与正文不受影响。';
+export const CONVERSATION_STREAMING_DELETE_TOOLTIP = '正在生成中，请先停止后再删除';
+export const CONVERSATION_SHARED_MEMORY_HINT =
+  '开启新对话不会丢失书稿记忆——全书设定、角色、伏笔与正文均完全共享。';
+
+export function validateConversationTitle(raw: string): { valid: boolean; title: string } {
+  const trimmed = (raw || '').trim();
+  if (!trimmed) return { valid: false, title: '' };
+  return { valid: true, title: trimmed.slice(0, 60) };
+}
+
+export function formatConversationRelativeTime(iso?: string): string {
+  if (!iso) return '刚刚';
+  const ts = Date.parse(iso);
+  if (!Number.isFinite(ts)) return '刚刚';
+  const diffSec = Math.max(0, Math.floor((Date.now() - ts) / 1000));
+  if (diffSec < 60) return '刚刚';
+  const diffMin = Math.floor(diffSec / 60);
+  if (diffMin < 60) return `${diffMin}分钟前`;
+  const diffHour = Math.floor(diffMin / 60);
+  if (diffHour < 24) return `${diffHour}小时前`;
+  const diffDay = Math.floor(diffHour / 24);
+  if (diffDay === 1) return '昨天';
+  if (diffDay < 30) return `${diffDay}天前`;
+  const d = new Date(ts);
+  return `${d.getMonth() + 1}月${d.getDate()}日`;
+}
 
 const STICK_TO_BOTTOM_PX = 80;
 const TEXTAREA_MAX_ROWS = 8;
@@ -307,7 +345,13 @@ function mapToolTarget(step: ChatToolStep): CanvasFocusTarget | null {
   if (kind === 'foreshadow') {
     return { panel: 'assets', selection: tid ? { kind: 'foreshadow', id: tid } : null };
   }
-  if (kind === 'chapter') {
+  if (kind === 'lore') {
+    return { panel: 'assets', selection: { kind: 'lore', id: tid || '__all__' } };
+  }
+  if (kind === 'timeline') {
+    return { panel: 'assets', selection: { kind: 'timeline', id: tid || '__all__' } };
+  }
+  if (kind === 'chapter' || kind === 'revision') {
     return { panel: 'editor', workbenchTab: 'body', chapterId: tid };
   }
   if (kind === 'chapter_outline') {
@@ -591,21 +635,26 @@ function ToolStepsBlock({
 
 export function ContextChatPanel({ projectId }: { projectId: string }) {
   const {
+    applyWorkspaceDomains,
     autoFollowCanvas,
     clearQueuedPrompt,
     clearSelection,
     context,
+    conversations,
     llmConfigVersion,
     navigateCanvas,
     persistContext,
     queuedPrompt,
+    refreshConversations,
     requestOpenLlmSettings,
     setAutoFollowCanvas,
+    switchConversation,
     updateChapterInWorkspace,
     workspace,
     applyWorkspace
   } = useWorkspaceStore();
   const { show } = useToast();
+  const confirmDanger = useConfirmDanger();
 
   const [input, setInput] = useState('');
   const [optimisticUser, setOptimisticUser] = useState<OptimisticUser | null>(null);
@@ -616,7 +665,11 @@ export function ContextChatPanel({ projectId }: { projectId: string }) {
   const [error, setError] = useState('');
   const [lastSentPrompt, setLastSentPrompt] = useState('');
   const [status, setStatus] = useState<ChatStatusResponse | null>(null);
-  const [resetBusy, setResetBusy] = useState(false);
+  const [creatingConv, setCreatingConv] = useState(false);
+  const [convMenuOpen, setConvMenuOpen] = useState(false);
+  const [renamingConvId, setRenamingConvId] = useState<string | null>(null);
+  const [renameDraft, setRenameDraft] = useState('');
+  const [busyConvId, setBusyConvId] = useState<string | null>(null);
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [waitSeconds, setWaitSeconds] = useState(0);
   const [chapterBannerDismissed, setChapterBannerDismissed] = useState<string | null>(null);
@@ -702,14 +755,37 @@ export function ContextChatPanel({ projectId }: { projectId: string }) {
     };
   }, [projectId]);
 
-  // 切换会话 ID 时重置历史分页状态
+  // 切换项目拉取多会话列表
+  useEffect(() => {
+    setConvMenuOpen(false);
+    setRenamingConvId(null);
+    if (projectId) {
+      void refreshConversations(projectId);
+    }
+  }, [projectId, refreshConversations]);
+
+  // 切换会话 ID 时重置历史分页状态与临时中断气泡
   useEffect(() => {
     setOlderMessages([]);
     setHasMoreOlder(null);
     setBeforeCursor(undefined);
     setOlderError('');
     setLoadingOlder(false);
+    setInterruptedDrafts([]);
+    setOptimisticUser(null);
+    setError('');
   }, [activeConversationId]);
+
+  useEffect(() => {
+    if (!convMenuOpen) return;
+    function onKeyDown(e: KeyboardEvent) {
+      if (e.key === 'Escape' && !renamingConvId) {
+        setConvMenuOpen(false);
+      }
+    }
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [convMenuOpen, renamingConvId]);
 
   useEffect(() => {
     fetchChatStatus().then(setStatus).catch(() => setStatus(null));
@@ -899,6 +975,10 @@ export function ContextChatPanel({ projectId }: { projectId: string }) {
               }
             }
           },
+          onWorkspaceDomainsUpdate: (event) => {
+            if (!isCurrentRun()) return;
+            applyWorkspaceDomains(event.domains, event.targetId);
+          },
           onWorkspaceUpdate: (kind, ws) => {
             if (!isCurrentRun() || ws.project.id !== reqProjectId) return;
             applyWorkspace(ws);
@@ -919,6 +999,7 @@ export function ContextChatPanel({ projectId }: { projectId: string }) {
             setLiveSteps([]);
             setIsStreaming(false);
             abortRef.current = null;
+            void refreshConversations(reqProjectId);
           },
           onError: (msg) => {
             if (!isCurrentRun()) return;
@@ -960,11 +1041,13 @@ export function ContextChatPanel({ projectId }: { projectId: string }) {
     [
       allMessages.length,
       applyWorkspace,
+      applyWorkspaceDomains,
       context,
       isStreaming,
       navigateCanvas,
       persistContext,
       projectId,
+      refreshConversations,
       requestOpenLlmSettings,
       scrollToBottom,
       show
@@ -1019,11 +1102,31 @@ export function ContextChatPanel({ projectId }: { projectId: string }) {
     }
   }
 
-  async function handleResetSession() {
-    if (isStreaming || resetBusy) return;
-    setResetBusy(true);
+  function abortActiveStreamForSwitch() {
+    if (abortRef.current) {
+      streamRunIdRef.current += 1;
+      abortRef.current.abort();
+      abortRef.current = null;
+    }
+    setIsStreaming(false);
+    streamingTextRef.current = '';
+    setStreamingText('');
+    setThinkingText('');
+    setLiveSteps([]);
+    setOptimisticUser(null);
+  }
+
+  async function handleNewConversation() {
+    if (isStreaming || creatingConv || !projectId) return;
+    // OPS C-52：当前已是空白新对话时提示并拦截，不制造空壳会话
+    if (allMessages.length === 0 && interruptedDrafts.length === 0 && !optimisticUser) {
+      show(CONVERSATION_EMPTY_NEW_COPY, { type: 'info' });
+      return;
+    }
+    setCreatingConv(true);
+    setConvMenuOpen(false);
     try {
-      await resetChatSession(projectId, activeConversationId);
+      const created = await createConversation(projectId);
       setOlderMessages([]);
       setHasMoreOlder(false);
       setBeforeCursor(null);
@@ -1031,11 +1134,105 @@ export function ContextChatPanel({ projectId }: { projectId: string }) {
       setInterruptedDrafts([]);
       setOptimisticUser(null);
       setError('');
-      show('已开启新的对话上下文（已保留右侧全部设定与正文）', { type: 'success' });
+      await switchConversation(projectId, created.id);
+      await refreshConversations(projectId);
+      emitLocalEvent('conversation_action', { action: 'created', message_count: 0 });
+      show(CONVERSATION_CREATED_COPY, { type: 'success' });
     } catch (e) {
       show(getReadableErrorMessage(e), { type: 'error' });
     } finally {
-      setResetBusy(false);
+      setCreatingConv(false);
+    }
+  }
+
+  async function handleSelectConversation(conv: ConversationSummary) {
+    if (!projectId || busyConvId) return;
+    setConvMenuOpen(false);
+    setRenamingConvId(null);
+    if (conv.id === activeConversationId) return;
+    if (isStreaming) {
+      abortActiveStreamForSwitch();
+    }
+    setBusyConvId(conv.id);
+    try {
+      setOlderMessages([]);
+      setHasMoreOlder(null);
+      setBeforeCursor(undefined);
+      setOlderError('');
+      setInterruptedDrafts([]);
+      setError('');
+      await switchConversation(projectId, conv.id);
+      emitLocalEvent('conversation_action', {
+        action: 'switched',
+        message_count: conv.messageCount
+      });
+    } catch (e) {
+      show(getReadableErrorMessage(e), { type: 'error' });
+    } finally {
+      setBusyConvId(null);
+    }
+  }
+
+  function startRenameConversation(conv: ConversationSummary) {
+    setRenamingConvId(conv.id);
+    setRenameDraft(conv.title || '');
+  }
+
+  async function handleCommitRename(conv: ConversationSummary) {
+    if (renamingConvId !== conv.id) return;
+    const check = validateConversationTitle(renameDraft);
+    setRenamingConvId(null);
+    if (!check.valid) {
+      show(CONVERSATION_RENAME_EMPTY_COPY, { type: 'warning' });
+      return;
+    }
+    if (check.title === conv.title) return;
+    setBusyConvId(conv.id);
+    try {
+      await renameConversation(projectId, conv.id, check.title);
+      await refreshConversations(projectId);
+      emitLocalEvent('conversation_action', {
+        action: 'renamed',
+        message_count: conv.messageCount
+      });
+      show('已重命名对话', { type: 'success' });
+    } catch (e) {
+      show(getReadableErrorMessage(e), { type: 'error' });
+    } finally {
+      setBusyConvId(null);
+    }
+  }
+
+  async function handleDeleteConversation(conv: ConversationSummary) {
+    if (!projectId || busyConvId) return;
+    if (isStreaming && conv.id === activeConversationId) {
+      show(CONVERSATION_STREAMING_DELETE_TOOLTIP, { type: 'warning' });
+      return;
+    }
+    const ok = await confirmDanger(
+      `删除对话“${conv.title || '新对话'}”？`,
+      CONVERSATION_DELETE_BODY_COPY,
+      '确认删除'
+    );
+    if (!ok) return;
+    setBusyConvId(conv.id);
+    try {
+      const res = await deleteConversation(projectId, conv.id);
+      emitLocalEvent('conversation_action', {
+        action: 'deleted',
+        message_count: conv.messageCount
+      });
+      if (res.activeConversationId && res.activeConversationId !== activeConversationId) {
+        await switchConversation(projectId, res.activeConversationId);
+      } else if (conv.id === activeConversationId && res.activeConversationId) {
+        await switchConversation(projectId, res.activeConversationId);
+      }
+      await refreshConversations(projectId);
+      show('已删除对话', { type: 'success' });
+    } catch (e) {
+      show(getReadableErrorMessage(e), { type: 'error' });
+    } finally {
+      setBusyConvId(null);
     }
   }
 
@@ -1161,13 +1358,24 @@ export function ContextChatPanel({ projectId }: { projectId: string }) {
     );
   }
 
+  const activeConversation = useMemo(
+    () => conversations.find((c) => c.id === activeConversationId) ?? null,
+    [conversations, activeConversationId]
+  );
+
+  const hasImportedBookWithoutCore = useMemo(() => {
+    const hasChapters = (projectWorkspace?.chapters.length ?? 0) > 0;
+    const hasCore = (projectWorkspace?.storyAssets ?? []).some((a) => a.type === 'story_core');
+    return hasChapters && !hasCore;
+  }, [projectWorkspace?.chapters.length, projectWorkspace?.storyAssets]);
+
   const errorNeedsApiConfig =
     error.includes('尚未配置模型 API Key') || error.includes('暂不支持');
 
   return (
-    <div className="relative flex h-full min-h-0 flex-col gap-3">
+    <div className="relative flex h-full min-h-0 flex-col gap-2.5">
       {/* 极简对话顶栏 */}
-      <div className="flex shrink-0 items-center justify-between gap-2 px-1 pb-0.5 text-xs">
+      <div className="flex shrink-0 items-center justify-between gap-2 px-1 text-xs">
         <div className="flex min-w-0 items-center gap-2">
           <span
             className={[
@@ -1175,25 +1383,25 @@ export function ContextChatPanel({ projectId }: { projectId: string }) {
               status?.dshReady && status?.configured ? 'bg-success' : 'bg-warn'
             ].join(' ')}
           />
-          <span className="font-semibold text-ink">AI 搭档</span>
+          <span className="shrink-0 font-semibold text-ink">AI 搭档</span>
           {status?.model && (
             <button
               type="button"
               onClick={() => requestOpenLlmSettings()}
               title="点击切换模型或配置 API Key"
-              className="max-w-[140px] truncate rounded-md bg-track px-1.5 py-0.5 text-[11px] font-medium text-ink-secondary transition hover:bg-accent-soft hover:text-accent"
+              className="max-w-[130px] truncate rounded-md bg-track px-1.5 py-0.5 text-[11px] font-medium text-ink-secondary transition hover:bg-accent-soft hover:text-accent"
             >
               {status.model}
             </button>
           )}
         </div>
-        <div className="flex items-center gap-1">
+        <div className="flex shrink-0 items-center gap-1">
           <button
             type="button"
             onClick={() => setAutoFollowCanvas(!autoFollowCanvas)}
-            title="AI 写入资产或正文时，右侧画布自动切换并定位"
+            title="AI 写入资产或正文时，画布自动切换并定位"
             className={[
-              'inline-flex items-center gap-1 rounded-lg px-2 py-1 text-[11px] font-medium transition',
+              'inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-lg px-2 py-1 text-[11px] font-medium transition',
               autoFollowCanvas
                 ? 'bg-accent-soft text-accent'
                 : 'text-ink-muted hover:bg-track hover:text-ink'
@@ -1204,19 +1412,161 @@ export function ContextChatPanel({ projectId }: { projectId: string }) {
           </button>
           <button
             type="button"
-            onClick={() => void handleResetSession()}
-            disabled={isStreaming || resetBusy}
+            onClick={() => void handleNewConversation()}
+            disabled={isStreaming || creatingConv}
             title={
               isStreaming
                 ? '正在生成中，请先停止后再开启新对话'
-                : '开启新的对话上下文（保留右侧全部项目资产与正文）'
+                : '新建独立对话（旧对话保留在历史列表中）'
             }
-            className="inline-flex shrink-0 items-center gap-1 rounded-lg px-2 py-1 text-[11px] font-medium text-ink-secondary transition hover:bg-track hover:text-ink disabled:cursor-not-allowed disabled:opacity-45"
+            className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-lg px-2 py-1 text-[11px] font-medium text-ink-secondary transition hover:bg-track hover:text-ink disabled:cursor-not-allowed disabled:opacity-45"
           >
-            <RefreshCw size={11} className={resetBusy ? 'animate-spin' : ''} />
+            {creatingConv ? <Loader2 size={11} className="animate-spin" /> : <Plus size={11} />}
             新对话
           </button>
         </div>
+      </div>
+
+      {/* UI-14 §8.1：独立一行轻量多会话切换器胶囊（防 360px~430px 窄栏折行挤压） */}
+      <div className="relative shrink-0 px-0.5">
+        <button
+          type="button"
+          onClick={() => setConvMenuOpen((v) => !v)}
+          title={activeConversation?.title || '新对话'}
+          className="flex w-full items-center gap-2 rounded-xl border border-border bg-card px-3 py-1.5 text-left text-xs text-ink shadow-[0_1px_2px_rgba(28,25,23,0.03)] transition hover:border-border-strong hover:bg-sunken"
+        >
+          <MessageSquare size={12} className="shrink-0 text-accent" />
+          <span className="min-w-0 flex-1 truncate font-medium">
+            {activeConversation?.title || '新对话'}
+          </span>
+          <span className="shrink-0 text-[11px] text-ink-muted">
+            ({activeConversation?.messageCount ?? allMessages.length}条)
+          </span>
+          <ChevronDown
+            size={12}
+            className={[
+              'shrink-0 text-ink-muted transition-transform',
+              convMenuOpen ? 'rotate-180' : ''
+            ].join(' ')}
+          />
+        </button>
+
+        {convMenuOpen && (
+          <>
+            <div className="fixed inset-0 z-50" onClick={() => setConvMenuOpen(false)} />
+            <div className="absolute left-0 right-0 top-full z-[60] mt-1.5 max-h-72 overflow-auto rounded-xl border border-border bg-card p-1 shadow-[0_12px_32px_rgba(28,25,23,0.12)]">
+              <div className="flex items-center justify-between px-2.5 py-1 text-[11px] font-medium text-ink-muted">
+                <span>历史对话（{conversations.length || 1}）</span>
+                <button
+                  type="button"
+                  onClick={() => void handleNewConversation()}
+                  disabled={isStreaming || creatingConv}
+                  className="inline-flex items-center gap-0.5 text-[11px] font-medium text-accent transition hover:underline disabled:opacity-45"
+                >
+                  <Plus size={11} />
+                  新建
+                </button>
+              </div>
+
+              {conversations.length === 0 ? (
+                <div className="px-2.5 py-2 text-xs text-ink-muted">当前为默认对话</div>
+              ) : (
+                <div className="space-y-0.5">
+                  {conversations.map((conv) => {
+                    const isCurrent = conv.id === activeConversationId;
+                    const isRenaming = renamingConvId === conv.id;
+                    const deleteBlocked = isStreaming && isCurrent;
+                    return (
+                      <div
+                        key={conv.id}
+                        className={[
+                          'group/conv flex items-center gap-1.5 rounded-lg px-2 py-1.5 transition',
+                          isCurrent ? 'bg-accent-soft/75' : 'hover:bg-sunken'
+                        ].join(' ')}
+                      >
+                        {isRenaming ? (
+                          <div className="flex min-w-0 flex-1 items-center gap-1">
+                            <input
+                              autoFocus
+                              maxLength={60}
+                              value={renameDraft}
+                              placeholder="第一卷剧情脑暴"
+                              onChange={(e) => setRenameDraft(e.target.value)}
+                              onKeyDown={(e) => {
+                                if (e.key === 'Enter') {
+                                  e.preventDefault();
+                                  void handleCommitRename(conv);
+                                } else if (e.key === 'Escape') {
+                                  e.preventDefault();
+                                  e.stopPropagation();
+                                  setRenamingConvId(null);
+                                }
+                              }}
+                              onBlur={() => void handleCommitRename(conv)}
+                              className="min-w-0 flex-1 rounded-md border border-accent/60 bg-card px-2 py-0.5 text-xs text-ink outline-none placeholder:text-ink-placeholder"
+                            />
+                          </div>
+                        ) : (
+                          <>
+                            <button
+                              type="button"
+                              onClick={() => void handleSelectConversation(conv)}
+                              className="flex min-w-0 flex-1 items-center gap-2 text-left"
+                            >
+                              <span
+                                className={[
+                                  'size-1.5 shrink-0 rounded-full',
+                                  isCurrent ? 'bg-accent' : 'bg-transparent'
+                                ].join(' ')}
+                              />
+                              <span className="min-w-0 flex-1 truncate text-xs font-medium text-ink">
+                                {conv.title || '新对话'}
+                              </span>
+                              <span className="shrink-0 text-[10.5px] text-ink-muted">
+                                {conv.messageCount}条 · {formatConversationRelativeTime(conv.updatedAt)}
+                              </span>
+                            </button>
+                            <div className="flex shrink-0 items-center gap-0.5 opacity-100 transition sm:opacity-0 sm:group-hover/conv:opacity-100 sm:focus-within/conv:opacity-100">
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  startRenameConversation(conv);
+                                }}
+                                title="重命名对话"
+                                aria-label={`重命名对话 ${conv.title}`}
+                                className="rounded p-1 text-ink-muted transition hover:bg-parchment hover:text-ink focus-visible:opacity-100"
+                              >
+                                <Pencil size={11} />
+                              </button>
+                              <button
+                                type="button"
+                                disabled={deleteBlocked || busyConvId === conv.id}
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  void handleDeleteConversation(conv);
+                                }}
+                                title={deleteBlocked ? CONVERSATION_STREAMING_DELETE_TOOLTIP : '删除对话'}
+                                aria-label={`删除对话 ${conv.title}`}
+                                className="rounded p-1 text-ink-muted transition hover:bg-danger-soft hover:text-danger focus-visible:opacity-100 disabled:cursor-not-allowed disabled:opacity-40"
+                              >
+                                {busyConvId === conv.id ? (
+                                  <Loader2 size={11} className="animate-spin" />
+                                ) : (
+                                  <Trash2 size={11} />
+                                )}
+                              </button>
+                            </div>
+                          </>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          </>
+        )}
       </div>
 
       {/* 环境未就绪时的友好提示条 */}
@@ -1421,9 +1771,24 @@ export function ContextChatPanel({ projectId }: { projectId: string }) {
                   聊聊《{projectWorkspace?.project.name ?? '我的新书'}》
                 </h3>
                 <p className="mt-1 text-xs leading-5 text-ink-muted">
-                  不用先填表——从任意一个想法开始聊，右侧画布会随着创作自然生长。
+                  {CONVERSATION_SHARED_MEMORY_HINT}
                 </p>
               </div>
+              {hasImportedBookWithoutCore && (
+                <button
+                  type="button"
+                  onClick={() =>
+                    void sendText('帮我从前 3 章自动提炼故事核与主角档案，先展示结果等我确认再落盘。')
+                  }
+                  className="flex w-full items-center justify-between gap-2 rounded-xl border border-accent-border bg-accent-soft px-3.5 py-2.5 text-left text-xs font-medium text-accent transition hover:bg-[#F3DFD3]"
+                >
+                  <span className="inline-flex items-center gap-2">
+                    <Sparkles size={13} className="shrink-0" />
+                    <span>帮我从前 3 章自动提炼故事核与主角档案</span>
+                  </span>
+                  <ArrowUpRight size={13} className="shrink-0" />
+                </button>
+              )}
               <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
                 {LAUNCHPAD_CARDS.map((card) => {
                   const Icon = card.icon;
@@ -1501,7 +1866,7 @@ export function ContextChatPanel({ projectId }: { projectId: string }) {
               type="button"
               onClick={() => {
                 setChapterBannerDismissed(activeChapter.id);
-                void handleResetSession();
+                void handleNewConversation();
               }}
               className="flex min-w-0 flex-1 items-center gap-1.5 text-left font-medium transition hover:text-[#7C2D12]"
             >

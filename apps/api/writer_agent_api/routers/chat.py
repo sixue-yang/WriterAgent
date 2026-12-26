@@ -26,7 +26,7 @@ def _sse(payload: dict) -> str:
 
 
 def _workspace_snapshot(project_id: str) -> dict:
-    snap = workspace_service().get_workspace(project_id)
+    snap = workspace_service().get_workspace(project_id, include_chapter_content=False)
     return snap.model_dump(by_alias=True) if snap else {}
 
 
@@ -42,23 +42,32 @@ async def chat_status():
     response_model_by_alias=True,
 )
 async def list_chat_messages(
-    projectId: str = Query(...),
+    projectId: str | None = Query(default=None),
+    project_id: str | None = Query(default=None),
     conversationId: str | None = Query(default=None),
+    conversation_id: str | None = Query(default=None),
     before: str | None = Query(default=None),
     limit: int = Query(default=50, ge=1, le=200),
 ):
     """Cursor-paginated conversation message history (newest N by default, returned oldest -> newest)."""
+    effective_project_id = projectId or project_id
+    if not effective_project_id:
+        return JSONResponse(
+            status_code=422,
+            content={"detail": "缺少 projectId 参数。", "code": "VALIDATION_ERROR"},
+        )
+    effective_conv_id = conversationId if conversationId is not None else conversation_id
     ws = workspace_service()
     try:
-        ws.ensure_project(projectId)
-        conv_id = conversationId or ws.get_context(projectId).conversation_id or ws._ensure_conversation(projectId)
+        ws.ensure_project(effective_project_id)
+        conv_id = effective_conv_id or ws.get_context(effective_project_id).conversation_id or ws._ensure_conversation(effective_project_id)
     except KeyError:
         return JSONResponse(
             status_code=404,
             content={"detail": "资源不存在或无权访问。", "code": "RESOURCE_NOT_FOUND"},
         )
     messages, has_more, before_cursor = ws.list_messages_page(
-        projectId,
+        effective_project_id,
         conv_id,
         before=before,
         limit=limit,
@@ -74,8 +83,8 @@ async def list_chat_messages(
 @router.post("/reset")
 async def chat_reset(payload: dict = Body(...)):
     """Clear the persisted DSH session id for a conversation so the next message starts fresh."""
-    project_id = str(payload.get("projectId") or "demo-project")
-    conversation_id = str(payload.get("conversationId") or "")
+    project_id = str(payload.get("projectId") or payload.get("project_id") or "demo-project")
+    conversation_id = str(payload.get("conversationId") or payload.get("conversation_id") or "")
     if not conversation_id:
         try:
             conversation_id = workspace_service().get_context(project_id).conversation_id or ""

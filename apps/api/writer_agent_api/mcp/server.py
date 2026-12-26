@@ -21,8 +21,11 @@ from ..knowledge.context_blocks import build_context_blocks
 from ..llm.prompt_loader import SKILL_REFS_DIR, load_ref
 from ..schemas import MaterialSearchRequest
 from ..services.creation_service import ChapterLockedError, run_coro_blocking
+from ..services.diff_service import DiffService, compute_text_hash
+from ..services.export_service import ExportError, ExportService
 from ..services.summary_service import compute_content_hash
 from ..services.workspace_service import (
+    _UNSET,
     FORESHADOW_LAYER_ALIASES,
     FORESHADOW_STATUS_ALIASES,
     STORY_ROLE_ALIASES,
@@ -31,7 +34,9 @@ from ..services.workspace_service import (
     VALID_FORESHADOW_STATUSES,
     VALID_STORY_ASSET_TYPES,
     VALID_STORY_ROLES,
+    DomainError,
     normalize_enum_value,
+    normalize_lore_category,
 )
 
 logger = logging.getLogger(__name__)
@@ -53,8 +58,9 @@ def _validate_enum(
 _MCP_INSTRUCTIONS = """WriterAgent 小说创作 MCP 服务（渐进式共创原则）：
 1. 渐进落盘、留白优先：按当前讨论只写已确认的最小字段，禁止未获明确要求就一次性编满十几个心理/弧光字段。
 2. 指南按需单份读取：需要方法论时最多调用 1 次 read_writing_guide(topic, max_chars=2500) 读当前最相关的一份，禁止全量拉取。
-3. 长期抗压缩便签：作者的文风偏好、雷区禁忌与暂定否决项可用 upsert_story_spec(asset_type="note") 存为创作便签。
-4. 正文与记忆闭环：get_writing_brief -> 写正文 -> save_chapter_draft -> sync_chapter_memory；locked 章节严禁覆盖正文。"""
+3. 长期抗压缩便签与世界词条/时间线：作者的文风偏好与雷区禁忌存为 upsert_story_spec(asset_type="note")；战力/道具/势力/铁律存为 upsert_lore_entry；关键历史/剧情节点存为 upsert_timeline_event。
+4. 正文与记忆安全闭环：get_writing_brief -> 写正文 -> save_chapter_draft（原章 ≥500 字骤降 >40% 将自动转待审修订）-> sync_chapter_memory；局部精修优先调用 patch_chapter_segment(apply_mode="candidate")；locked 章节严禁直接覆写正文。
+5. 受控导出：export_project 仅允许导出至本机受控导出目录，禁止任何路径穿越字符。"""
 
 
 def _new_id(prefix: str) -> str:
@@ -97,14 +103,34 @@ def build_mcp_server(
     knowledge_fn: Callable[[], Any],
     gate_fn: Callable[[], Any],
     style_fn: Callable[[], Any] | None = None,
+    diff_fn: Callable[[], Any] | None = None,
+    export_fn: Callable[[], Any] | None = None,
+    runtime_dir_fn: Callable[[], Any] | None = None,
 ) -> MCPServer:
     """Construct a configured MCPServer instance bound to domain singletons."""
     server = MCPServer(
         name="writer-agent-novel",
         title="WriterAgent Novel Studio MCP",
-        description="Chinese web-novel workbench MCP server for assets, memory, materials, drafting, and revision.",
+        description="Chinese web-novel workbench MCP server for assets, memory, materials, drafting, diff revision, and sandboxed export.",
         instructions=_MCP_INSTRUCTIONS,
     )
+
+    def _get_runtime_root():
+        if runtime_dir_fn is not None:
+            return runtime_dir_fn()
+        from ..deps import runtime_dir
+
+        return runtime_dir()
+
+    def _get_diff() -> DiffService:
+        if diff_fn is not None:
+            return diff_fn()
+        return DiffService(workspace_fn())
+
+    def _get_export() -> ExportService:
+        if export_fn is not None:
+            return export_fn()
+        return ExportService(workspace_fn(), runtime_root=_get_runtime_root())
 
     @server.tool()
     def list_projects() -> dict:
@@ -156,8 +182,10 @@ def build_mcp_server(
         chars = ws.list_characters(project_id)
         rels = ws.list_relationships(project_id)
         vols = ws.list_volumes(project_id)
-        chapters = ws.list_chapters(project_id)
+        chapters = ws.list_chapters(project_id, include_content=False)
         foreshadows = ws.list_foreshadows(project_id)
+        timeline_events = ws.list_timeline_events(project_id)
+        lore_entries = ws.list_lore_entries(project_id, limit=200)
         linked_libs = ws.get_project_library_ids(project_id)
 
         active_chapter = None
@@ -196,6 +224,8 @@ def build_mcp_server(
                 "volumes": len(vols),
                 "chapters": len(chapters),
                 "foreshadows": len(foreshadows),
+                "timelineEvents": len(timeline_events),
+                "loreEntries": len(lore_entries),
             },
             "storyAssets": [
                 {"id": a.id, "type": a.type, "subtype": a.subtype, "title": a.title, "preview": (a.content or "")[:240]}
@@ -310,11 +340,15 @@ def build_mcp_server(
                         "wordCount": ch.word_count,
                         "volumeId": ch.volume_id,
                     }
-                    for ch in ws.list_chapters(project_id)
+                    for ch in ws.list_chapters(project_id, include_content=False)
                 ],
             }
         if k == "foreshadows":
             return {"kind": k, "items": ws.list_foreshadows(project_id)}
+        if k in ("timeline", "timeline_events"):
+            return {"kind": "timeline", "items": ws.list_timeline_events(project_id)}
+        if k in ("lore", "lore_entries"):
+            return {"kind": "lore", "items": ws.list_lore_entries(project_id, limit=200)}
         if k == "story_assets":
             return {
                 "kind": k,
@@ -330,7 +364,7 @@ def build_mcp_server(
                     for a in ws.list_story_assets(project_id)
                 ],
             }
-        return {"ok": False, "error": f"不支持的资产类别: {kind}，可选 characters/relationships/volumes/chapters/foreshadows/story_assets"}
+        return {"ok": False, "error": f"不支持的资产类别: {kind}，可选 characters/relationships/volumes/chapters/foreshadows/timeline/lore/story_assets"}
 
     @server.tool()
     def upsert_character(
@@ -439,6 +473,7 @@ def build_mcp_server(
                     r
                     for r in ws.list_relationships(project_id)
                     if {r.get("characterIdA"), r.get("characterIdB")} == {id_a, id_b}
+                    and str(r.get("relType") or "") == str(relation_type or "")
                 ),
                 None,
             )
@@ -459,7 +494,10 @@ def build_mcp_server(
         ):
             if val:
                 payload[key] = val
-        saved = ws.upsert_relationship(project_id, rid, payload)
+        try:
+            saved = ws.upsert_relationship(project_id, rid, payload, validate_constraints=True)
+        except DomainError as exc:
+            return {"ok": False, "code": exc.code, "error": exc.detail, **exc.extra}
         return {"ok": True, "relationship": saved}
 
     @server.tool()
@@ -664,8 +702,12 @@ def build_mcp_server(
         volume_id: str | None = None,
         chapter_order: int | None = None,
         status: str = "draft",
+        force_overwrite: bool = False,
     ) -> dict:
-        """保存章节正文草稿（新建或更新）。若目标章节状态为 locked，会拒绝覆盖以保护定稿。"""
+        """保存章节正文草稿（新建或更新）。
+        - 若目标章节状态为 locked，会拒绝覆盖以保护定稿；
+        - 若原章 ≥500 字且新稿字数骤降 >40% 且未传 force_overwrite=True，将自动转为待审修订稿并返回 WORD_COUNT_DROP_GUARD。
+        """
         norm_status, err = _validate_enum("status", status, VALID_CHAPTER_STATUSES)
         if err or norm_status is None:
             return {"ok": False, "error": err or "status 取值非法"}
@@ -689,6 +731,16 @@ def build_mcp_server(
                         "code": "CHAPTER_LOCKED",
                         "error": f"章节《{existing.title}》处于 locked 定稿状态，禁止直接覆盖。请提示作者解锁，或使用 save_chapter_revision(apply_to_chapter=False) 留存修订记录。",
                     }
+                guarded, _rev, guard_payload = _get_diff().guard_chapter_overwrite(
+                    project_id,
+                    chapter_id,
+                    content,
+                    force_overwrite=force_overwrite,
+                    reason=f"save_chapter_draft: {title or existing.title}",
+                    source_engine="dsh",
+                )
+                if guarded:
+                    return guard_payload
                 try:
                     updated = ws.update_chapter(
                         project_id,
@@ -697,6 +749,7 @@ def build_mcp_server(
                         status=status,
                         title=title or existing.title,
                         chapter_order=chapter_order,
+                        volume_id=volume_id if volume_id is not None else _UNSET,
                     )
                 except ChapterLockedError as exc:
                     return {"ok": False, "code": exc.code, "error": f"章节处于 locked 定稿状态：{exc.detail}"}
@@ -740,8 +793,13 @@ def build_mcp_server(
         used_material_ids: list[str] | None = None,
         risk_warnings: list[str] | None = None,
         goal: str = "正文去AI味与润色修订",
+        force_overwrite: bool = False,
     ) -> dict:
-        """保存章节修订记录（含改动说明与引用素材ID），并默认将修订稿写回章节正文。"""
+        """保存章节修订记录（含改动说明与引用素材ID），并默认将修订稿写回章节正文。
+        - 若 apply_to_chapter=True 且原章 ≥500 字、新稿字数骤降 >40% 且未传 force_overwrite=True，
+          将自动转为待审候选修订稿并返回 WORD_COUNT_DROP_GUARD（不覆盖正文）；
+        - 落库与写回正文在同一 SQLite atomic_write 事务内原子完成，并写入 base_content_hash / applied_content_hash 以支持冲突校验与回滚。
+        """
         ws = workspace_fn()
         ch = ws.get_chapter(project_id, chapter_id)
         if apply_to_chapter and ch.status == "locked":
@@ -755,6 +813,21 @@ def build_mcp_server(
                 "code": "CHAPTER_LOCKED",
                 "error": f"章节《{ch.title}》处于 locked 定稿状态，不能直接写回正文；可传 apply_to_chapter=False 仅记录修订稿。",
             }
+        if apply_to_chapter:
+            guarded, _guard_rev, guard_payload = _get_diff().guard_chapter_overwrite(
+                project_id,
+                chapter_id,
+                revised_text,
+                force_overwrite=force_overwrite,
+                reason=goal or "save_chapter_revision",
+                source_engine="dsh",
+            )
+            if guarded:
+                return guard_payload
+
+        orig_content = ch.content or ""
+        base_hash = compute_text_hash(orig_content)
+        applied_hash = compute_text_hash(revised_text) if apply_to_chapter else ""
         ctx = ws.get_context(project_id)
         run = ws.create_run(
             project_id,
@@ -762,27 +835,35 @@ def build_mcp_server(
             "mcp_revision",
             goal,
             ctx,
-            {"chapterId": chapter_id, "applyToChapter": apply_to_chapter},
+            {"chapterId": chapter_id, "applyToChapter": apply_to_chapter, "forceOverwrite": force_overwrite},
         )
         try:
-            rev = ws.save_revision(
-                run.id,
-                project_id,
-                chapter_id,
-                ch.content,
-                revised_text,
-                change_summary or ["优化结构与语言质感"],
-                used_material_ids or [],
-                risk_warnings or [],
-                {"goal": goal},
-                {"usedMaterialIds": used_material_ids or []},
-            )
-            if apply_to_chapter:
-                ws.update_chapter(project_id, chapter_id, content=revised_text, status="revised")
+            with ws.atomic_write():
+                rev = ws.save_revision(
+                    run.id,
+                    project_id,
+                    chapter_id,
+                    orig_content,
+                    revised_text,
+                    change_summary or ["优化结构与语言质感"],
+                    used_material_ids or [],
+                    risk_warnings or [],
+                    {"goal": goal},
+                    {"usedMaterialIds": used_material_ids or []},
+                    status="applied" if apply_to_chapter else "pending",
+                    scope="chapter",
+                    before_snapshot=orig_content,
+                    base_content_hash=base_hash,
+                    applied_content_hash=applied_hash,
+                    source_engine="dsh",
+                )
+                if apply_to_chapter:
+                    ws.update_chapter(project_id, chapter_id, content=revised_text, status="revised")
             ws.complete_run(run.id, {"revisionId": rev.id}, f"已生成修订记录（{len(change_summary)} 项改动）")
             return {
                 "ok": True,
                 "revisionId": rev.id,
+                "chapterId": chapter_id,
                 "appliedToChapter": apply_to_chapter,
                 "wordCount": len(revised_text),
             }
@@ -805,9 +886,9 @@ def build_mcp_server(
         project_id: str,
         chapter_id: str | None = None,
         goal: str = "",
-        token_budget: int = 3500,
+        token_budget: int = 6000,
     ) -> dict:
-        """写前上下文一键装配：自动聚合故事核、世界观、角色、卷/章纲、角色状态、伏笔、近3章摘要与前章结尾。"""
+        """写前上下文 V2 一键装配（默认 6000 tokens）：禁忌便签必保、核心铁律+双路词条召回、动态角色与前 N-1 章跨章回溯状态、防未来剧透摘要、前章 600-800 字尾段（含跨卷转场）、逾期伏笔置顶与近期时间线。"""
         ws = workspace_fn()
         ss = style_fn() if style_fn is not None else None
         assembly = build_context_blocks(
@@ -867,11 +948,12 @@ def build_mcp_server(
                 "chapter_order": ch.chapter_order,
                 "action": ev.get("action"),
                 "description": ev.get("description"),
+                "foreshadow_id": ev.get("foreshadowId") or ev.get("foreshadow_id"),
             }
             for ev in (foreshadow_events or [])
             if isinstance(ev, dict)
         ]
-        ws.replace_foreshadowing_events(chapter_id, project_id, normalized_events)
+        ws.replace_foreshadowing_events(chapter_id, project_id, normalized_events, sync_to_ledger=True)
 
         state_count = 0
         if character_state_changes:
@@ -884,15 +966,20 @@ def build_mcp_server(
                 matched = next((c for c in chars if c.get("id") == cid or c.get("name") == name), None)
                 if not matched:
                     continue
-                payload = {
+                payload: dict[str, Any] = {
                     "character_id": matched["id"],
                     "chapter_id": chapter_id,
                 }
                 mapping = {
                     "currentIdentity": "current_identity",
                     "currentGoal": "current_goal",
+                    "location": "current_location",
+                    "currentLocation": "current_location",
+                    "status": "current_status",
+                    "currentStatus": "current_status",
                     "resource": "current_resource",
                     "currentResource": "current_resource",
+                    "currentResources": "current_resource",
                     "relationshipChange": "current_relationship_change",
                     "currentRelationshipChange": "current_relationship_change",
                     "publicImage": "current_public_image",
@@ -901,8 +988,12 @@ def build_mcp_server(
                     "currentSecret": "current_secret",
                 }
                 for src, dst in mapping.items():
-                    if item.get(src):
+                    if item.get(src) is not None and str(item.get(src)).strip() != "":
                         payload[dst] = str(item[src])
+                if "isFlashback" in item and item["isFlashback"] is not None:
+                    payload["is_flashback"] = bool(item["isFlashback"])
+                elif "is_flashback" in item and item["is_flashback"] is not None:
+                    payload["is_flashback"] = bool(item["is_flashback"])
                 if len(payload) > 2:
                     ws.upsert_character_state(project_id, _new_id("cstate"), payload)
                     state_count += 1
@@ -1069,6 +1160,231 @@ def build_mcp_server(
             return {"ok": False, "error": "请传入 text 或有效的 chapter_id"}
         return {"ok": True, **style_fn().scan_text(target_text, project_id=project_id)}
 
+    # ── v1.2 New MCP Tools (RFC §3.3 / PMO #4 / AUD-06) ──────────
+
+    @server.tool()
+    def upsert_timeline_event(
+        project_id: str,
+        title: str,
+        story_time: str = "",
+        chapter_id: str | None = None,
+        chapter_order: int | None = None,
+        description: str = "",
+        participants: list[str] | None = None,
+        impact: str = "",
+        event_id: str | None = None,
+    ) -> dict:
+        """创建或更新故事时间线事件（用于记录背景史或关键剧情节点，写前按章序防剧透装配）。"""
+        ws = workspace_fn()
+        eid = event_id or _new_id("tl")
+        payload: dict[str, Any] = {
+            "title": title,
+            "story_time": story_time,
+            "description": description,
+            "impact": impact,
+        }
+        if chapter_id is not None:
+            payload["chapter_id"] = chapter_id
+        if chapter_order is not None:
+            payload["chapter_order"] = chapter_order
+        if participants is not None:
+            payload["participants"] = participants
+        try:
+            saved = ws.upsert_timeline_event(project_id, eid, payload)
+        except DomainError as exc:
+            return {"ok": False, "code": exc.code, "error": exc.detail, **exc.extra}
+        except KeyError:
+            return {"ok": False, "code": "RESOURCE_NOT_FOUND", "error": "目标项目、章节或时间线事件不存在。"}
+        except ValueError as exc:
+            return {"ok": False, "code": "VALIDATION_ERROR", "error": str(exc)}
+        return {"ok": True, "timelineEvent": saved}
+
+    @server.tool()
+    def list_timeline_events(
+        project_id: str,
+        chapter_order_max: int | None = None,
+    ) -> dict:
+        """查询项目故事时间线事件列表（可传 chapter_order_max 按当前章序防剧透截断）。"""
+        ws = workspace_fn()
+        try:
+            items = ws.list_timeline_events(project_id, chapter_order_max=chapter_order_max)
+        except KeyError:
+            return {"ok": False, "code": "RESOURCE_NOT_FOUND", "error": "项目不存在。"}
+        return {"ok": True, "items": items}
+
+    @server.tool()
+    def upsert_lore_entry(
+        project_id: str,
+        name: str,
+        category: str = "other",
+        summary: str = "",
+        detail: str = "",
+        is_core_rule: bool = False,
+        aliases: list[str] | None = None,
+        tags: list[str] | None = None,
+        entry_id: str | None = None,
+    ) -> dict:
+        """创建或更新世界词条（战力境界 power_system / 道具宝物 item / 势力宗门 faction / 地理场景 location / 世界铁律 rule / 其他 other；支持中文同义词归一化）。"""
+        try:
+            norm_cat = normalize_lore_category(category)
+        except DomainError as exc:
+            logger.warning("security_guard_triggered guard=mcp_enum field=category")
+            return {"ok": False, "code": exc.code, "error": exc.detail}
+        ws = workspace_fn()
+        try:
+            ws.ensure_project(project_id)
+        except KeyError:
+            return {"ok": False, "code": "RESOURCE_NOT_FOUND", "error": "项目不存在。"}
+
+        eid = entry_id
+        if not eid:
+            existing = next(
+                (e for e in ws.list_lore_entries(project_id, limit=500) if str(e.get("name") or "").strip() == name.strip()),
+                None,
+            )
+            eid = str(existing["id"]) if existing and existing.get("id") else _new_id("lore")
+
+        payload: dict[str, Any] = {
+            "category": norm_cat,
+            "name": name,
+            "summary": summary,
+            "detail": detail,
+            "is_core_rule": bool(is_core_rule),
+        }
+        if aliases is not None:
+            payload["aliases"] = aliases
+        if tags is not None:
+            payload["tags"] = tags
+        try:
+            saved = ws.upsert_lore_entry(project_id, eid, payload)
+        except DomainError as exc:
+            return {"ok": False, "code": exc.code, "error": exc.detail, **exc.extra}
+        except KeyError:
+            return {"ok": False, "code": "RESOURCE_NOT_FOUND", "error": "词条不存在或无权访问。"}
+        except ValueError as exc:
+            return {"ok": False, "code": "VALIDATION_ERROR", "error": str(exc)}
+        return {"ok": True, "loreEntry": saved}
+
+    @server.tool()
+    def search_lore_entries(
+        project_id: str,
+        query: str = "",
+        category: str = "",
+        core_only: bool = False,
+        limit: int = 10,
+    ) -> dict:
+        """双路检索世界词条百科（名称/别名子串直击优先 + FTS5 trigram 全文兜底，完美命中 2 字短词如「金丹」「灵石」）。"""
+        ws = workspace_fn()
+        try:
+            items = ws.search_lore_entries(
+                project_id,
+                query=query,
+                category=category,
+                core_only=core_only,
+                limit=max(1, min(50, int(limit))),
+            )
+        except DomainError as exc:
+            return {"ok": False, "code": exc.code, "error": exc.detail}
+        except KeyError:
+            return {"ok": False, "code": "RESOURCE_NOT_FOUND", "error": "项目不存在。"}
+        return {"ok": True, "items": items}
+
+    @server.tool()
+    def get_effective_character_states(
+        project_id: str,
+        target_chapter_order: int | None = None,
+        character_ids: list[str] | None = None,
+    ) -> dict:
+        """回溯前 N-1 章各角色实时有效状态快照（隔离闪回章、标出已死亡/退场角色）。"""
+        ws = workspace_fn()
+        try:
+            states = ws.get_effective_character_states_before(
+                project_id,
+                target_chapter_order=target_chapter_order,
+                character_ids=character_ids,
+            )
+        except KeyError:
+            return {"ok": False, "code": "RESOURCE_NOT_FOUND", "error": "项目不存在。"}
+        return {"ok": True, "states": states}
+
+    @server.tool()
+    def patch_chapter_segment(
+        project_id: str,
+        chapter_id: str,
+        mode: str = "paragraph_index",
+        replacement_text: str = "",
+        paragraph_index: int | None = None,
+        anchor_text: str = "",
+        context_before: str = "",
+        context_after: str = "",
+        patches: list[dict[str, Any]] | None = None,
+        reason: str = "",
+        apply_mode: str = "candidate",
+    ) -> dict:
+        """段落级精准修改（支持单段或单快照多段 patches，1-based 非空自然段号）。
+        - 短对话（<4 字如“好。”“嗯。”）在携带有效 paragraph_index 时免受最小长度限制；
+        - 默认 apply_mode='candidate' 产出待审红绿 Diff 候选修订稿；locked 章节严禁 direct 写回。
+        """
+        if mode not in ("paragraph_index", "anchor_text"):
+            return {"ok": False, "code": "VALIDATION_ERROR", "error": "mode 仅支持 paragraph_index 或 anchor_text。"}
+        if apply_mode not in ("candidate", "direct"):
+            return {"ok": False, "code": "VALIDATION_ERROR", "error": "apply_mode 仅支持 candidate 或 direct。"}
+        try:
+            res = _get_diff().patch_chapter_segment(
+                project_id,
+                chapter_id,
+                mode=mode,
+                paragraph_index=paragraph_index,
+                anchor_text=anchor_text or None,
+                context_before=context_before or None,
+                context_after=context_after or None,
+                replacement_text=replacement_text,
+                patches=patches,
+                reason=reason,
+                apply_mode=apply_mode,
+                source_engine="dsh",
+            )
+            return res.model_dump(by_alias=True)
+        except ChapterLockedError as exc:
+            return {"ok": False, "code": exc.code, "error": exc.detail}
+        except DomainError as exc:
+            return {"ok": False, "code": exc.code, "error": exc.detail, **exc.extra}
+        except KeyError:
+            return {"ok": False, "code": "RESOURCE_NOT_FOUND", "error": "目标项目或章节不存在。"}
+        except ValueError as exc:
+            return {"ok": False, "code": "VALIDATION_ERROR", "error": str(exc)}
+
+    @server.tool()
+    def export_project(
+        project_id: str,
+        scope: str = "book",
+        format: str = "txt",
+        output_filename: str = "",
+        include_volumes: bool = True,
+        skip_empty: bool = False,
+        chapter_id: str | None = None,
+        sections: list[str] | None = None,
+    ) -> dict:
+        """安全沙箱导出：支持导出整书（book: txt/md/docx）、单章（chapter: txt/md/docx）或设定集备份（bible: md/json）。
+        输出文件严格限定于 <runtime_root>/exports/<safe_project_id>/，拒绝任何路径穿越字符（EXPORT_PATH_FORBIDDEN）。
+        """
+        try:
+            return _get_export().export_to_sandbox(
+                project_id,
+                scope=scope,
+                fmt=format,
+                output_filename=output_filename,
+                include_volumes=include_volumes,
+                skip_empty=skip_empty,
+                chapter_id=chapter_id,
+                sections=sections,
+                runtime_root=_get_runtime_root(),
+            )
+        except ExportError as exc:
+            return {"ok": False, "code": exc.code, "error": exc.detail, **exc.extra}
+        except KeyError:
+            return {"ok": False, "code": "RESOURCE_NOT_FOUND", "error": "目标项目或章节不存在。"}
+
     # ── MCP Resources ────────────────────────────────────
 
     @server.resource("novel://projects")
@@ -1088,6 +1404,18 @@ def build_mcp_server(
         import json
 
         return json.dumps(read_chapter(project_id, chapter_id), ensure_ascii=False, indent=2)
+
+    @server.resource("novel://projects/{project_id}/lore")
+    def res_project_lore(project_id: str) -> str:
+        import json
+
+        return json.dumps(search_lore_entries(project_id, limit=50), ensure_ascii=False, indent=2)
+
+    @server.resource("novel://projects/{project_id}/timeline")
+    def res_project_timeline(project_id: str) -> str:
+        import json
+
+        return json.dumps(list_timeline_events(project_id), ensure_ascii=False, indent=2)
 
     @server.resource("novel://guides/{guide_name}")
     def res_guide(guide_name: str) -> str:
@@ -1150,9 +1478,27 @@ def main() -> None:
         if not (cwd / ".runtime").is_dir() and not (cwd / "apps" / "api" / "writer_agent_api").is_dir():
             os.environ["WRITER_AGENT_RUNTIME"] = str((Path.home() / ".writer-agent").resolve())
 
-    from ..deps import gate_service, knowledge_store, material_service, style_service, workspace_service
+    from ..deps import (
+        diff_service,
+        export_service,
+        gate_service,
+        knowledge_store,
+        material_service,
+        runtime_dir,
+        style_service,
+        workspace_service,
+    )
 
-    server = build_mcp_server(workspace_service, material_service, knowledge_store, gate_service, style_service)
+    server = build_mcp_server(
+        workspace_service,
+        material_service,
+        knowledge_store,
+        gate_service,
+        style_service,
+        diff_fn=diff_service,
+        export_fn=export_service,
+        runtime_dir_fn=runtime_dir,
+    )
     if args.transport == "stdio":
         server.run(transport="stdio")
     else:

@@ -20,11 +20,22 @@ logger = logging.getLogger(__name__)
 _CHARACTER_STATE_FIELD_MAP: dict[str, str] = {
     "currentIdentity": "current_identity",
     "current_identity": "current_identity",
+    "identity": "current_identity",
     "currentGoal": "current_goal",
     "current_goal": "current_goal",
+    "goal": "current_goal",
+    "currentLocation": "current_location",
+    "current_location": "current_location",
+    "location": "current_location",
+    "currentStatus": "current_status",
+    "current_status": "current_status",
+    "status": "current_status",
     "resource": "current_resource",
+    "resources": "current_resource",
     "currentResource": "current_resource",
+    "currentResources": "current_resource",
     "current_resource": "current_resource",
+    "current_resources": "current_resource",
     "relationshipChange": "current_relationship_change",
     "currentRelationshipChange": "current_relationship_change",
     "current_relationship_change": "current_relationship_change",
@@ -34,6 +45,8 @@ _CHARACTER_STATE_FIELD_MAP: dict[str, str] = {
     "secret": "current_secret",
     "currentSecret": "current_secret",
     "current_secret": "current_secret",
+    "isFlashback": "is_flashback",
+    "is_flashback": "is_flashback",
 }
 
 
@@ -74,13 +87,18 @@ def apply_character_state_changes(
         )
         if not matched or not matched.get("id"):
             continue
-        payload: dict[str, str] = {
+        payload: dict[str, object] = {
             "character_id": str(matched["id"]),
             "chapter_id": chapter_id,
         }
         for src_key, dst_col in _CHARACTER_STATE_FIELD_MAP.items():
+            if src_key not in change:
+                continue
             val = change.get(src_key)
-            if val:
+            if dst_col == "is_flashback":
+                if val is not None:
+                    payload[dst_col] = bool(val) if not isinstance(val, str) else val.strip().lower() in ("1", "true", "yes")
+            elif val:
                 payload[dst_col] = str(val)
         if len(payload) > 2:
             try:
@@ -437,13 +455,14 @@ class RealKnowledgeStore:
                             "chapter_order": order,
                             "action": fp.get("action"),
                             "description": fp.get("description"),
+                            "foreshadow_id": fp.get("foreshadowId") or fp.get("foreshadow_id"),
                         }
                     )
-            self._ws.replace_foreshadowing_events(chapter_id, project_id, events)
+            self._ws.replace_foreshadowing_events(chapter_id, project_id, events, sync_to_ledger=True)
             events_added = sum(
                 1
                 for e in events
-                if e.get("action") in ("planted", "resolved")
+                if e.get("action") in ("planted", "advancing", "resolved")
                 and (e.get("description") or "").strip()
             )
             raw_changes = (

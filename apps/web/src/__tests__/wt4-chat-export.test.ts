@@ -472,7 +472,7 @@ describe('WT-4: AppShell 健康状态、切换去重、换源检测、上传边�
     );
     assert.equal(
       homeMod.BOOKSHELF_PRIVACY_FOOTER_COPY,
-      '数据保存在本机，支持随时导出 TXT / Markdown 或接入外部 MCP 客户端'
+      '数据保存在本机，支持随时导出 TXT / Markdown / Word 及设定集备份，或接入外部 MCP 客户端'
     );
   });
 
@@ -622,27 +622,24 @@ describe('WT-4: AppShell 健康状态、切换去重、换源检测、上传边�
     assert.equal(exportSrc.includes('z-[80]'), false, 'ExportModal 不得残留 z-[80]');
     assert.equal(appShellSrc.includes('z-[80]'), false, 'AppShell 不得残留 z-[80]');
 
-    // 三个全局弹窗的 Esc 监听均采用捕获阶段 + stopImmediatePropagation + ConfirmDialog 让行
+    // v1.2 T-02：三个全局弹窗的 Esc 监听均委托全局 LIFO 捕获栈（useModalEscape + ESCAPE_PRIORITY.MODAL），
+    // 底层 modal-escape-stack.ts 统一在 window 捕获阶段注册并执行 stopImmediatePropagation 与 ConfirmDialog 优先让行
     for (const [name, src] of [
       ['ModelApiSettingsModal', settingsSrc],
       ['ExportModal', exportSrc],
       ['AppShell NewBookModal', appShellSrc]
     ] as const) {
       assert.ok(
-        src.includes("window.addEventListener('keydown', onKeyDown, true)"),
-        `${name} 必须在捕获阶段注册 keydown 监听`
+        src.includes("@/lib/modal-escape-stack"),
+        `${name} 必须从 @/lib/modal-escape-stack 接入统一 Esc 栈`
       );
       assert.ok(
-        src.includes("window.removeEventListener('keydown', onKeyDown, true)"),
-        `${name} 必须在捕获阶段清理 keydown 监听`
+        src.includes('useModalEscape('),
+        `${name} 必须通过 useModalEscape 注册到全局捕获栈`
       );
       assert.ok(
-        src.includes('isConfirmDialogOpen()'),
-        `${name} 必须在 ConfirmDialog 打开时让行`
-      );
-      assert.ok(
-        src.includes('event.stopImmediatePropagation()'),
-        `${name} 必须调用 stopImmediatePropagation 防止穿透 DrawerShell`
+        src.includes('ESCAPE_PRIORITY.MODAL'),
+        `${name} 必须声明 ESCAPE_PRIORITY.MODAL 优先级（位于 Drawer 之上、ConfirmDialog 之下）`
       );
     }
   });

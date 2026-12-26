@@ -1,14 +1,18 @@
 import { create } from 'zustand';
 import {
+  fetchChatMessages,
+  getChapterDetail,
   getProjects,
   getReadableErrorMessage,
   getWorkspace,
+  listConversations,
   updateWorkspaceContext
 } from '@/lib/api/writer-agent-api';
 import type {
   ActivePanel,
   AssetSelection,
   ChapterSummary,
+  ConversationSummary,
   MaterialLibrarySummary,
   WorkbenchTab,
   WorkspaceContext,
@@ -33,6 +37,11 @@ const initialContext: WorkspaceContext = {
   activeMaterialLibraryIds: []
 };
 
+export type ChapterContentCacheEntry = {
+  content: string;
+  updatedAt?: string;
+};
+
 type WorkspaceStore = {
   context: WorkspaceContext;
   workspace?: WorkspaceSnapshot;
@@ -43,9 +52,27 @@ type WorkspaceStore = {
   /** 任何资产变更后 +1，面板订阅此版本号触发 re-fetch */
   assetVersion: number;
   bumpAssetVersion: (kind?: string) => void;
+  /** 修订记录变更后 +1，触发编辑器待审角标与修订页刷新 */
+  revisionVersion: number;
+  bumpRevisionVersion: () => void;
   /** LLM API / Key / 模型配置更新后 +1，触发顶栏状态与模型徽标刷新 */
   llmConfigVersion: number;
   bumpLlmConfigVersion: () => void;
+
+  /** v1.2 百章正文按需懒加载缓存（RFC §5.3） */
+  chapterContentCache: Record<string, ChapterContentCacheEntry>;
+  chapterLoadingId: string | null;
+  chapterLoadError: string | null;
+  loadChapterContent: (projectId: string, chapterId: string, force?: boolean) => Promise<string>;
+  patchLocalChapterContent: (chapterId: string, content: string, updatedAt?: string) => void;
+
+  /** v1.2 轻量 SSE workspace_update 变更域消费（RFC §3.4 & §5.3） */
+  applyWorkspaceDomains: (domains: string[], targetId?: string) => void;
+
+  /** v1.2 多会话管理契约（RFC §5.3，供 WT-4 ContextChatPanel 消费） */
+  conversations: ConversationSummary[];
+  refreshConversations: (projectId: string) => Promise<void>;
+  switchConversation: (projectId: string, conversationId: string) => Promise<void>;
 
   /** v1.1 WT-3 / WT-4 共享契约：编辑器脏态、离开守卫、全局唤起模型设置 */
   editorDirty: boolean;
@@ -69,7 +96,7 @@ type WorkspaceStore = {
   hydrateWorkspace: (projectId?: string) => Promise<void>;
   applyWorkspace: (workspace: WorkspaceSnapshot) => void;
   updateChapterInWorkspace: (chapter: ChapterSummary) => void;
-  persistContext: (patch: Partial<WorkspaceContext>) => Promise<void>;
+  persistContext: (patch: Partial<WorkspaceContext>, opts?: { force?: boolean }) => Promise<void>;
   setActivePanel: (activePanel: ActivePanel) => void;
   setProject: (projectId: string) => void;
   setChapter: (chapterId: string) => void;
@@ -103,37 +130,86 @@ function toMaterialSummary(
   return { ...library, projectId, state: library.state ?? 'ready' };
 }
 
-/** 始终基于 chapters 与目标 chapterId 解析唯一的 activeChapter，彻底杜绝切章串文。 */
+/** 始终基于 chapters 与目标 chapterId 解析唯一的 activeChapter，并优先合并已加载正文，彻底杜绝切章串文。 */
 export function resolveActiveChapter(
   workspace: WorkspaceSnapshot | undefined,
-  chapterId?: string
+  chapterId?: string,
+  cache?: Record<string, ChapterContentCacheEntry>
 ): ChapterSummary | null {
   if (!workspace) return null;
+  const enrichWithCache = (chapter: ChapterSummary | null): ChapterSummary | null => {
+    if (!chapter) return null;
+    if (workspace.activeChapter?.id === chapter.id && workspace.activeChapter.contentLoaded !== false) {
+      if (chapter.contentLoaded === false && typeof workspace.activeChapter.content === 'string') {
+        return {
+          ...chapter,
+          content: workspace.activeChapter.content,
+          contentLoaded: true
+        };
+      }
+    }
+    const cached = cache?.[chapter.id];
+    if (
+      cached &&
+      chapter.contentLoaded === false &&
+      (!chapter.updatedAt || !cached.updatedAt || cached.updatedAt === chapter.updatedAt)
+    ) {
+      return {
+        ...chapter,
+        content: cached.content,
+        contentLoaded: true
+      };
+    }
+    return chapter;
+  };
+
   if (chapterId) {
     const matched = workspace.chapters.find((chapter) => chapter.id === chapterId);
-    if (matched) return matched;
-    if (workspace.activeChapter?.id === chapterId) return workspace.activeChapter;
+    if (matched) return enrichWithCache(matched);
+    if (workspace.activeChapter?.id === chapterId) return enrichWithCache(workspace.activeChapter);
     return null;
   }
   if (workspace.activeChapter) {
     const fresh = workspace.chapters.find((chapter) => chapter.id === workspace.activeChapter?.id);
-    return fresh ?? workspace.activeChapter;
+    return enrichWithCache(fresh ?? workspace.activeChapter);
   }
-  return workspace.chapters[0] ?? null;
+  return enrichWithCache(workspace.chapters[0] ?? null);
 }
 
 let contextPersistSeq = 0;
 let hydrateSeq = 0;
+let chapterLoadSeq = 0;
+let conversationsSeq = 0;
 let registeredLeaveGuard: LeaveGuardFn | null = null;
+
+const ASSET_DOMAINS = new Set([
+  'project',
+  'story_assets',
+  'characters',
+  'relationships',
+  'volumes',
+  'chapters',
+  'chapter_outlines',
+  'foreshadows',
+  'timeline',
+  'lore',
+  'character_states'
+]);
 
 export const useWorkspaceStore = create<WorkspaceStore>((set, get) => {
   const applyProjectSwitch = (projectId: string) => {
-    // 立即作废旧项目在途的 hydrate 与 context 写回请求
+    // 立即作废旧项目在途的 hydrate、懒加载与 context 写回请求
     hydrateSeq += 1;
     contextPersistSeq += 1;
+    chapterLoadSeq += 1;
+    conversationsSeq += 1;
     set((state) => ({
       workspace: undefined,
       editorDirty: false,
+      chapterContentCache: {},
+      chapterLoadingId: null,
+      chapterLoadError: null,
+      conversations: [],
       context: {
         ...state.context,
         projectId,
@@ -158,9 +234,14 @@ export const useWorkspaceStore = create<WorkspaceStore>((set, get) => {
         selectedText: '',
         selectedParagraphIds: []
       };
-      const nextActiveChapter = resolveActiveChapter(state.workspace, chapterId);
+      const nextActiveChapter = resolveActiveChapter(
+        state.workspace,
+        chapterId,
+        state.chapterContentCache
+      );
       return {
         editorDirty: false,
+        chapterLoadError: null,
         context: nextContext,
         workspace: state.workspace
           ? {
@@ -171,12 +252,15 @@ export const useWorkspaceStore = create<WorkspaceStore>((set, get) => {
           : state.workspace
       };
     });
-    void get().persistContext({
-      chapterId,
-      activePanel: 'editor',
-      selectedText: '',
-      selectedParagraphIds: []
-    });
+    void get().persistContext(
+      {
+        chapterId,
+        activePanel: 'editor',
+        selectedText: '',
+        selectedParagraphIds: []
+      },
+      { force: true }
+    );
   };
 
   return {
@@ -186,8 +270,223 @@ export const useWorkspaceStore = create<WorkspaceStore>((set, get) => {
     isWorkspaceLoading: false,
     assetVersion: 0,
     bumpAssetVersion: (_kind) => set((s) => ({ assetVersion: s.assetVersion + 1 })),
+    revisionVersion: 0,
+    bumpRevisionVersion: () => set((s) => ({ revisionVersion: s.revisionVersion + 1 })),
     llmConfigVersion: 0,
     bumpLlmConfigVersion: () => set((s) => ({ llmConfigVersion: s.llmConfigVersion + 1 })),
+
+    chapterContentCache: {},
+    chapterLoadingId: null,
+    chapterLoadError: null,
+
+    loadChapterContent: async (projectId, chapterId, force = false) => {
+      const state = get();
+      const cached = state.chapterContentCache[chapterId];
+      const meta = state.workspace?.chapters.find((c) => c.id === chapterId);
+      if (!force) {
+        if (
+          cached &&
+          (!meta?.updatedAt || !cached.updatedAt || cached.updatedAt === meta.updatedAt)
+        ) {
+          if (state.workspace?.activeChapter?.id === chapterId && state.workspace.activeChapter.contentLoaded === false) {
+            get().patchLocalChapterContent(chapterId, cached.content, cached.updatedAt);
+          }
+          return cached.content;
+        }
+        if (meta && meta.contentLoaded !== false && typeof meta.content === 'string') {
+          const content = meta.content;
+          set((s) => ({
+            chapterContentCache: {
+              ...s.chapterContentCache,
+              [chapterId]: { content, updatedAt: meta.updatedAt }
+            },
+            chapterLoadError: null
+          }));
+          return content;
+        }
+      }
+
+      const seq = ++chapterLoadSeq;
+      set({ chapterLoadingId: chapterId, chapterLoadError: null });
+      try {
+        const detail = await getChapterDetail(projectId, chapterId);
+        if (seq !== chapterLoadSeq || get().context.projectId !== projectId) {
+          return detail.content ?? '';
+        }
+        const normalizedContent = detail.content ?? '';
+        const enriched: ChapterSummary = {
+          ...detail,
+          content: normalizedContent,
+          contentLoaded: true
+        };
+        set((s) => {
+          const nextCache: Record<string, ChapterContentCacheEntry> = {
+            ...s.chapterContentCache,
+            [chapterId]: { content: normalizedContent, updatedAt: detail.updatedAt }
+          };
+          if (!s.workspace || s.workspace.project.id !== projectId) {
+            return {
+              chapterContentCache: nextCache,
+              chapterLoadingId: s.chapterLoadingId === chapterId ? null : s.chapterLoadingId,
+              chapterLoadError: null
+            };
+          }
+          const nextChapters = s.workspace.chapters.map((item) =>
+            item.id === chapterId ? { ...item, ...enriched } : item
+          );
+          const isCurrentActive =
+            s.context.chapterId === chapterId || s.workspace.activeChapter?.id === chapterId;
+          return {
+            chapterContentCache: nextCache,
+            chapterLoadingId: s.chapterLoadingId === chapterId ? null : s.chapterLoadingId,
+            chapterLoadError: null,
+            workspace: {
+              ...s.workspace,
+              chapters: nextChapters,
+              activeChapter: isCurrentActive ? enriched : s.workspace.activeChapter
+            }
+          };
+        });
+        return normalizedContent;
+      } catch (error) {
+        if (seq === chapterLoadSeq && get().context.projectId === projectId) {
+          set({
+            chapterLoadingId: null,
+            chapterLoadError: getReadableErrorMessage(error)
+          });
+        }
+        throw error;
+      }
+    },
+
+    patchLocalChapterContent: (chapterId, content, updatedAt) =>
+      set((s) => {
+        const nextCache: Record<string, ChapterContentCacheEntry> = {
+          ...s.chapterContentCache,
+          [chapterId]: { content, updatedAt: updatedAt ?? s.chapterContentCache[chapterId]?.updatedAt }
+        };
+        if (!s.workspace) {
+          return { chapterContentCache: nextCache };
+        }
+        const nextChapters = s.workspace.chapters.map((item) =>
+          item.id === chapterId
+            ? {
+                ...item,
+                content,
+                contentLoaded: true,
+                wordCount: content.length,
+                ...(updatedAt ? { updatedAt } : {})
+              }
+            : item
+        );
+        const isCurrentActive =
+          s.context.chapterId === chapterId || s.workspace.activeChapter?.id === chapterId;
+        const nextActive = isCurrentActive
+          ? nextChapters.find((item) => item.id === chapterId) ??
+            (s.workspace.activeChapter
+              ? {
+                  ...s.workspace.activeChapter,
+                  content,
+                  contentLoaded: true,
+                  wordCount: content.length,
+                  ...(updatedAt ? { updatedAt } : {})
+                }
+              : s.workspace.activeChapter)
+          : s.workspace.activeChapter;
+        return {
+          chapterContentCache: nextCache,
+          workspace: {
+            ...s.workspace,
+            chapters: nextChapters,
+            activeChapter: nextActive
+          }
+        };
+      }),
+
+    applyWorkspaceDomains: (domains, targetId) => {
+      if (!Array.isArray(domains) || domains.length === 0) return;
+      const shouldBumpAssets = domains.some((d) => ASSET_DOMAINS.has(d));
+      const shouldBumpRevisions = domains.includes('revisions');
+      const hasChaptersDomain = domains.includes('chapters');
+      const hasConversationsDomain = domains.includes('conversations');
+
+      set((s) => {
+        let nextCache = s.chapterContentCache;
+        if (hasChaptersDomain) {
+          const invalidateId = targetId ?? s.context.chapterId;
+          if (invalidateId && invalidateId in s.chapterContentCache) {
+            nextCache = { ...s.chapterContentCache };
+            delete nextCache[invalidateId];
+          }
+        }
+        return {
+          chapterContentCache: nextCache,
+          assetVersion: shouldBumpAssets ? s.assetVersion + 1 : s.assetVersion,
+          revisionVersion: shouldBumpRevisions ? s.revisionVersion + 1 : s.revisionVersion
+        };
+      });
+
+      const current = get();
+      const pid = current.context.projectId;
+      if (hasChaptersDomain && pid) {
+        const activeId = current.context.chapterId ?? current.workspace?.activeChapter?.id;
+        if (targetId && activeId && targetId === activeId) {
+          void current.loadChapterContent(pid, targetId, true).catch(() => {
+            // 局部刷新失败时交由编辑器重试态处理
+          });
+        }
+      }
+      if (hasConversationsDomain && pid) {
+        void current.refreshConversations(pid).catch(() => {
+          // 忽略后台列表刷新瞬时异常
+        });
+      }
+    },
+
+    conversations: [],
+    refreshConversations: async (projectId) => {
+      if (!projectId) return;
+      const seq = ++conversationsSeq;
+      try {
+        const list = await listConversations(projectId);
+        if (seq !== conversationsSeq || get().context.projectId !== projectId) return;
+        set({ conversations: list });
+      } catch {
+        // 保持旧列表，由调用方按需展示错误
+      }
+    },
+
+    switchConversation: async (projectId, conversationId) => {
+      if (!projectId || !conversationId) return;
+      set((s) => ({
+        context: { ...s.context, conversationId },
+        workspace: s.workspace
+          ? {
+              ...s.workspace,
+              context: { ...s.workspace.context, conversationId }
+            }
+          : s.workspace
+      }));
+      await get().persistContext({ projectId, conversationId }, { force: true });
+      try {
+        const page = await fetchChatMessages(projectId, { conversationId, limit: 50 });
+        if (get().context.projectId !== projectId || get().context.conversationId !== conversationId) {
+          return;
+        }
+        set((s) => ({
+          workspace: s.workspace
+            ? {
+                ...s.workspace,
+                messages: page.messages,
+                hasMoreMessages: page.hasMore,
+                messagesBeforeCursor: page.beforeCursor
+              }
+            : s.workspace
+        }));
+      } catch (error) {
+        set({ workspaceError: getReadableErrorMessage(error) });
+      }
+    },
 
     editorDirty: false,
     setEditorDirty: (editorDirty) => set({ editorDirty }),
@@ -224,19 +523,31 @@ export const useWorkspaceStore = create<WorkspaceStore>((set, get) => {
     clearQueuedPrompt: () => set({ queuedPrompt: null }),
     canvasFocus: null,
     navigateCanvas: (target) => {
+      const patch: Partial<WorkspaceContext> = {
+        activePanel: target.panel,
+        ...(target.chapterId ? { chapterId: target.chapterId } : {})
+      };
+      // AC-26：先以 force: true 触发后端持久化，再同步更新本地 studioLayout / canvasFocus，
+      // 彻底修复旧版先改本地 context 导致 isSameContextPatch 短路跳过持久化的问题。
+      void get().persistContext(patch, { force: true });
       set((s) => {
         const nextLayout = s.studioLayout === 'chat' ? 'split' : s.studioLayout;
         const nextContext: WorkspaceContext = {
           ...s.context,
-          activePanel: target.panel,
-          ...(target.chapterId ? { chapterId: target.chapterId } : {})
+          ...patch
         };
         const nextWorkspace = s.workspace
           ? {
               ...s.workspace,
               context: nextContext,
               ...(target.chapterId
-                ? { activeChapter: resolveActiveChapter(s.workspace, target.chapterId) }
+                ? {
+                    activeChapter: resolveActiveChapter(
+                      s.workspace,
+                      target.chapterId,
+                      s.chapterContentCache
+                    )
+                  }
                 : {})
             }
           : s.workspace;
@@ -246,10 +557,6 @@ export const useWorkspaceStore = create<WorkspaceStore>((set, get) => {
           workspace: nextWorkspace,
           canvasFocus: { ...target, seq: (s.canvasFocus?.seq ?? 0) + 1 }
         };
-      });
-      void get().persistContext({
-        activePanel: target.panel,
-        ...(target.chapterId ? { chapterId: target.chapterId } : {})
       });
     },
 
@@ -319,6 +626,25 @@ export const useWorkspaceStore = create<WorkspaceStore>((set, get) => {
       set((s) => {
         const sameProject =
           (s.workspace?.project.id || s.context.projectId) === workspace.project.id;
+        const baseCache: Record<string, ChapterContentCacheEntry> = sameProject
+          ? { ...s.chapterContentCache }
+          : {};
+        for (const ch of workspace.chapters) {
+          if (ch.contentLoaded !== false && typeof ch.content === 'string') {
+            baseCache[ch.id] = { content: ch.content, updatedAt: ch.updatedAt };
+          }
+        }
+        if (
+          workspace.activeChapter &&
+          workspace.activeChapter.contentLoaded !== false &&
+          typeof workspace.activeChapter.content === 'string'
+        ) {
+          baseCache[workspace.activeChapter.id] = {
+            content: workspace.activeChapter.content,
+            updatedAt: workspace.activeChapter.updatedAt
+          };
+        }
+
         const preferredChapterId = sameProject
           ? s.context.chapterId &&
             workspace.chapters.some((c) => c.id === s.context.chapterId)
@@ -335,7 +661,7 @@ export const useWorkspaceStore = create<WorkspaceStore>((set, get) => {
               ...workspace.context,
               ...(preferredChapterId ? { chapterId: preferredChapterId } : {})
             };
-        const syncedActiveChapter = resolveActiveChapter(workspace, mergedContext.chapterId);
+        const syncedActiveChapter = resolveActiveChapter(workspace, mergedContext.chapterId, baseCache);
         return {
           workspace: {
             ...workspace,
@@ -343,6 +669,10 @@ export const useWorkspaceStore = create<WorkspaceStore>((set, get) => {
             context: mergedContext
           },
           context: mergedContext,
+          chapterContentCache: baseCache,
+          chapterLoadError: sameProject ? s.chapterLoadError : null,
+          chapterLoadingId: sameProject ? s.chapterLoadingId : null,
+          conversations: sameProject ? s.conversations : [],
           materialLibraries: workspace.materialLibraries.map((library) =>
             toMaterialSummary(library, workspace.project.id)
           ),
@@ -359,23 +689,40 @@ export const useWorkspaceStore = create<WorkspaceStore>((set, get) => {
         if (!state.workspace || state.workspace.project.id !== chapter.projectId) {
           return state;
         }
-        const exists = state.workspace.chapters.some((item) => item.id === chapter.id);
+        const normalizedChapter: ChapterSummary =
+          chapter.content !== undefined && chapter.contentLoaded === undefined
+            ? { ...chapter, contentLoaded: true }
+            : chapter;
+        const nextCache =
+          normalizedChapter.contentLoaded !== false && typeof normalizedChapter.content === 'string'
+            ? {
+                ...state.chapterContentCache,
+                [normalizedChapter.id]: {
+                  content: normalizedChapter.content,
+                  updatedAt: normalizedChapter.updatedAt
+                }
+              }
+            : state.chapterContentCache;
+        const exists = state.workspace.chapters.some((item) => item.id === normalizedChapter.id);
         const nextChapters = exists
-          ? state.workspace.chapters.map((item) => (item.id === chapter.id ? chapter : item))
-          : [...state.workspace.chapters, chapter];
+          ? state.workspace.chapters.map((item) =>
+              item.id === normalizedChapter.id ? normalizedChapter : item
+            )
+          : [...state.workspace.chapters, normalizedChapter];
         const isCurrentActive =
-          state.context.chapterId === chapter.id ||
-          state.workspace.activeChapter?.id === chapter.id;
+          state.context.chapterId === normalizedChapter.id ||
+          state.workspace.activeChapter?.id === normalizedChapter.id;
         return {
+          chapterContentCache: nextCache,
           workspace: {
             ...state.workspace,
             chapters: nextChapters,
-            activeChapter: isCurrentActive ? chapter : state.workspace.activeChapter
+            activeChapter: isCurrentActive ? normalizedChapter : state.workspace.activeChapter
           }
         };
       }),
 
-    persistContext: async (patch) => {
+    persistContext: async (patch, opts) => {
       const currentContext = get().context;
       const samePatch = isSameContextPatch(currentContext, patch);
       const nextContext = samePatch
@@ -391,7 +738,13 @@ export const useWorkspaceStore = create<WorkspaceStore>((set, get) => {
                 ...state.workspace,
                 context: nextContext,
                 ...(patch.chapterId !== undefined
-                  ? { activeChapter: resolveActiveChapter(state.workspace, targetChapterId) }
+                  ? {
+                      activeChapter: resolveActiveChapter(
+                        state.workspace,
+                        targetChapterId,
+                        state.chapterContentCache
+                      )
+                    }
                   : {})
               }
             : state.workspace
@@ -399,7 +752,7 @@ export const useWorkspaceStore = create<WorkspaceStore>((set, get) => {
       }
 
       if (!nextContext.projectId) return;
-      if (samePatch && !patch.chapterId) return;
+      if (!opts?.force && samePatch && !patch.chapterId) return;
 
       const reqProjectId = nextContext.projectId;
       const seq = ++contextPersistSeq;
@@ -409,7 +762,7 @@ export const useWorkspaceStore = create<WorkspaceStore>((set, get) => {
         set((state) => {
           const syncedChapter =
             saved.chapterId && state.workspace
-              ? resolveActiveChapter(state.workspace, saved.chapterId)
+              ? resolveActiveChapter(state.workspace, saved.chapterId, state.chapterContentCache)
               : state.workspace?.activeChapter;
           return {
             context: saved,

@@ -1,4 +1,4 @@
-"""REST API router for single-chapter and full-book TXT/Markdown export (RFC §3.2.4)."""
+"""REST API router for single-chapter, full-book (TXT/MD/DOCX), and Story Bible (MD/JSON) export (v1.2 M2-4)."""
 
 from __future__ import annotations
 
@@ -13,7 +13,7 @@ router = APIRouter(prefix="/api", tags=["export"])
 
 def _build_export_response(artifact: ExportArtifact) -> Response:
     return Response(
-        content=artifact.content.encode("utf-8"),
+        content=artifact.payload_bytes,
         media_type=artifact.media_type,
         headers={
             "Content-Disposition": artifact.content_disposition,
@@ -27,16 +27,21 @@ def _build_export_response(artifact: ExportArtifact) -> Response:
 def export_project(
     project_id: str,
     format: str = Query(default="txt"),
-    includeVolumes: bool = Query(default=True),
-    skipEmpty: bool = Query(default=False),
+    includeVolumes: bool | None = Query(default=None),
+    include_volumes: bool = Query(default=True),
+    skipEmpty: bool | None = Query(default=None),
+    skip_empty: bool = Query(default=False),
 ) -> Response:
-    """导出整书为 UTF-8 纯文本（.txt）或 Markdown（.md）。"""
+    """导出整书为 UTF-8 纯文本（.txt）、Markdown（.md）或 Word（.docx）。"""
+    effective_include_volumes = includeVolumes if includeVolumes is not None else include_volumes
+    effective_skip_empty = skipEmpty if skipEmpty is not None else skip_empty
     try:
         artifact = export_service().export_project(
             project_id,
             fmt=format,
-            include_volumes=includeVolumes,
-            skip_empty=skipEmpty,
+            include_volumes=effective_include_volumes,
+            skip_empty=effective_skip_empty,
+            channel="web",
         )
     except KeyError:
         return JSONResponse(
@@ -46,7 +51,7 @@ def export_project(
     except ExportError as exc:
         return JSONResponse(
             status_code=exc.status_code,
-            content={"detail": exc.detail, "code": exc.code},
+            content=exc.to_payload(),
         )
     return _build_export_response(artifact)
 
@@ -57,9 +62,9 @@ def export_chapter(
     chapter_id: str,
     format: str = Query(default="txt"),
 ) -> Response:
-    """导出单章为 UTF-8 纯文本（.txt）或 Markdown（.md），空章允许仅导出标题。"""
+    """导出单章为 UTF-8 纯文本（.txt）、Markdown（.md）或 Word（.docx），空章允许仅导出标题。"""
     try:
-        artifact = export_service().export_chapter(project_id, chapter_id, fmt=format)
+        artifact = export_service().export_chapter(project_id, chapter_id, fmt=format, channel="web")
     except KeyError:
         return JSONResponse(
             status_code=404,
@@ -68,6 +73,33 @@ def export_chapter(
     except ExportError as exc:
         return JSONResponse(
             status_code=exc.status_code,
-            content={"detail": exc.detail, "code": exc.code},
+            content=exc.to_payload(),
+        )
+    return _build_export_response(artifact)
+
+
+@router.get("/projects/{project_id}/export-bible")
+def export_story_bible(
+    project_id: str,
+    format: str = Query(default="md"),
+    sections: str | None = Query(default=None),
+) -> Response:
+    """导出设定集备份（.md 或 .json，含 schemaVersion: 1.2，0 章作品也允许正常导出）。"""
+    try:
+        artifact = export_service().export_story_bible(
+            project_id,
+            fmt=format,
+            sections=sections,
+            channel="web",
+        )
+    except KeyError:
+        return JSONResponse(
+            status_code=404,
+            content={"detail": "资源不存在或无权访问。", "code": "RESOURCE_NOT_FOUND"},
+        )
+    except ExportError as exc:
+        return JSONResponse(
+            status_code=exc.status_code,
+            content=exc.to_payload(),
         )
     return _build_export_response(artifact)
