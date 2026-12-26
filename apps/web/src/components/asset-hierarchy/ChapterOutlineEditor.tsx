@@ -209,9 +209,23 @@ export function ChapterOutlineEditor({ projectId, chapterId }: Props) {
       return;
     }
 
+    const wirePayload =
+      Object.keys(cleaned).length === 0
+        ? null
+        : {
+            targetWordsPerChapter: cleaned.targetWordsPerChapter ?? null,
+            povMode: cleaned.povMode ?? null,
+            povCharacterName: cleaned.povCharacterName ?? null,
+            platformPacing: cleaned.platformPacing ?? null,
+            customStyleNote: cleaned.customStyleNote ?? null,
+            ...(cleaned.chapterTag
+              ? { chapterTag: cleaned.chapterTag, chapterPacingRole: cleaned.chapterTag }
+              : { chapterPacingRole: null })
+          };
+
     setSavingParams(true);
     try {
-      const updated = await updateChapterWritingParams(projectId, chapterId, cleaned);
+      const updated = await updateChapterWritingParams(projectId, chapterId, wirePayload);
       setBookParams({ ...DEFAULT_WRITING_PARAMS, ...(updated.bookParams ?? bookParams) });
       setChapterOverride(updated.chapterOverride ?? {});
       bumpAssetVersion('writing_params');

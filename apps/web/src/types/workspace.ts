@@ -536,6 +536,8 @@ export interface PlagiarismGuardReport {
   thresholdChars: number;
   matches: PlagiarismMatch[];
   disabled?: boolean;
+  guardDisabled?: boolean;
+  shortTextExempt?: boolean;
 }
 
 /** 溯源卡生效风格包摘要。 */
@@ -585,7 +587,7 @@ export interface SourceExtractMaterialItem {
   text: string;
   usage: string;
   painPoints: string[];
-  avoidAiWords: string[];
+  avoidAiWords?: string | string[];
   qualityScore: number;
   copyRisk: string;
   isNoise: boolean;
@@ -595,6 +597,8 @@ export interface SourceExtractMaterialItem {
 
 /** 原文双提炼 Step 2 风格指纹预览。 */
 export interface SourceExtractStylePreview {
+  name?: string;
+  sourceWork?: string;
   suggestedName?: string;
   summary?: string;
   exemplarCount?: number;
@@ -625,7 +629,7 @@ export interface SourceExtractCommitItem {
   text: string;
   usage: string;
   painPoints?: string[];
-  avoidAiWords?: string[];
+  avoidAiWords?: string | string[];
 }
 
 /** POST /api/materials/extract-from-source/commit 请求体。 */
@@ -668,6 +672,11 @@ export interface WritingParams {
 /** 章级网文参数覆写（全字段可选，含 S-01 povCharacterName 与 B-05 chapterTag）。 */
 export type WritingParamsOverride = Partial<WritingParams>;
 
+/** 章级网文参数覆写提交补丁（支持单字段传 null 清除该项覆写并恢复继承全书）。 */
+export type WritingParamsOverridePatch = {
+  [K in keyof WritingParams]?: WritingParams[K] | null;
+};
+
 /** GET/PUT writing-params 响应体。 */
 export interface WritingParamsResponse {
   bookParams: WritingParams;
@@ -690,14 +699,25 @@ export interface EditorReviewAnnotation {
   actionableAdvice: string;
 }
 
+export interface EditorReviewDimensionDetail {
+  score: number;
+  label?: string;
+  weight?: number;
+  comment?: string;
+  hasCriticalOoc?: boolean;
+  fakeHookPenalized?: boolean;
+}
+
+export type EditorReviewDimensionValue = number | EditorReviewDimensionDetail;
+
 export interface EditorReviewDimensions {
-  ooc?: number;
-  pacingPayoff?: number;
-  densityBloat?: number;
-  endingHook?: number;
-  pacing_payoff?: number;
-  density_bloat?: number;
-  ending_hook?: number;
+  ooc?: EditorReviewDimensionValue;
+  pacingPayoff?: EditorReviewDimensionValue;
+  densityBloat?: EditorReviewDimensionValue;
+  endingHook?: EditorReviewDimensionValue;
+  pacing_payoff?: EditorReviewDimensionValue;
+  density_bloat?: EditorReviewDimensionValue;
+  ending_hook?: EditorReviewDimensionValue;
 }
 
 export interface EditorReviewQuickMetrics {

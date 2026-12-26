@@ -419,5 +419,15 @@ describe('WT-4 v1.3: M3-2 创作参数、M3-4 去黑话/示例书/窄屏抽屉�
     assert.ok(
       boardSrc.includes('inline-flex shrink-0 items-center gap-1 whitespace-nowrap text-[11px]')
     );
+
+    // 集成契约回归：SourceDualExtractModal 兼容后端 avoidAiWords 字符串与数组双形态
+    assert.deepEqual(
+      extractMod.normalizeAvoidAiWords('眼神坚定、嘴角勾起，空气仿佛凝固'),
+      ['眼神坚定', '嘴角勾起', '空气仿佛凝固']
+    );
+    assert.deepEqual(extractMod.normalizeAvoidAiWords(['眼神坚定', '']), ['眼神坚定']);
+    assert.deepEqual(extractMod.normalizeAvoidAiWords(''), []);
+    assert.equal(extractMod.serializeAvoidAiWords(['眼神坚定', '嘴角勾起']), '眼神坚定、嘴角勾起');
+    assert.equal(extractMod.serializeAvoidAiWords(' 眼神坚定 '), '眼神坚定');
   });
 });

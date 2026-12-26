@@ -722,7 +722,7 @@ export function RevisionProvenanceCard({
           {guard && (
             <div className="flex flex-wrap items-center gap-1.5 pt-0.5 text-[11.5px]">
               <span className="font-medium text-ink">防洗稿校验：</span>
-              {guard.disabled ? (
+              {guard.disabled || guard.guardDisabled ? (
                 <span className="text-ink-muted">防洗稿护栏已关闭</span>
               ) : guard.level === 'high' ? (
                 <span className="font-medium text-danger-ink">

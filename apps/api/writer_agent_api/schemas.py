@@ -1290,6 +1290,16 @@ class SourceExtractCommitItem(BaseModel):
 
     model_config = {"populate_by_name": True}
 
+    @field_validator("avoid_ai_words", mode="before")
+    @classmethod
+    def _coerce_avoid_ai_words(cls, value: Any) -> str:
+        if value is None:
+            return ""
+        if isinstance(value, list):
+            parts = [str(v).strip() for v in value if str(v).strip()]
+            return "、".join(parts)
+        return str(value).strip()
+
 
 class SourceExtractCommitRequest(BaseModel):
     preview_id: str = Field(alias="previewId")
@@ -1363,6 +1373,7 @@ class WritingParamsUpdateRequest(BaseModel):
     custom_style_note: str | None = Field(default=None, alias="customStyleNote", max_length=200)
     chapter_pacing_role: str | None = Field(default=None, alias="chapterPacingRole")
     chapter_tag: str | None = Field(default=None, alias="chapterTag")
+    pacing_role: str | None = Field(default=None, alias="pacingRole")
 
     model_config = {"populate_by_name": True}
 

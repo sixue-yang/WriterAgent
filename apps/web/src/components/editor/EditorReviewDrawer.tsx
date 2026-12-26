@@ -110,15 +110,25 @@ export function formatReviewScoreDelta(
   return '与上次持平';
 }
 
-function resolveDimensionScore(
+function extractScoreValue(raw: unknown): number {
+  if (typeof raw === 'number' && Number.isFinite(raw)) return raw;
+  if (raw && typeof raw === 'object' && 'score' in raw) {
+    const score = Number((raw as { score?: unknown }).score);
+    return Number.isFinite(score) ? score : 0;
+  }
+  const num = Number(raw);
+  return Number.isFinite(num) ? num : 0;
+}
+
+export function resolveDimensionScore(
   review: EditorReviewRecord,
   key: EditorReviewDimensionKey
 ): number {
   const dims = review.dimensions ?? {};
-  if (key === 'ooc') return Number(dims.ooc ?? 0);
-  if (key === 'pacing_payoff') return Number(dims.pacingPayoff ?? dims.pacing_payoff ?? 0);
-  if (key === 'density_bloat') return Number(dims.densityBloat ?? dims.density_bloat ?? 0);
-  return Number(dims.endingHook ?? dims.ending_hook ?? 0);
+  if (key === 'ooc') return extractScoreValue(dims.ooc ?? 0);
+  if (key === 'pacing_payoff') return extractScoreValue(dims.pacingPayoff ?? dims.pacing_payoff ?? 0);
+  if (key === 'density_bloat') return extractScoreValue(dims.densityBloat ?? dims.density_bloat ?? 0);
+  return extractScoreValue(dims.endingHook ?? dims.ending_hook ?? 0);
 }
 
 function getDimensionLabel(raw: string): string {

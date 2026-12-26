@@ -731,3 +731,39 @@ def test_dsh_prompt_writing_params_injection_and_4_new_v13_mcp_tools(monkeypatch
         assert ext_ok["materialLibrary"] is not None
 
     asyncio.run(_run_mcp_tools())
+
+
+def test_v13_integration_contract_regression_avoid_ai_words_and_g04_pydantic():
+    from writer_agent_api.schemas import (
+        ChapterWritingParamsUpdateRequest,
+        SourceExtractCommitItem,
+        WritingParamsUpdateRequest,
+    )
+
+    # Contract #1/#2: SourceExtractCommitItem accepts both str and list[str] for avoidAiWords
+    item_from_str = SourceExtractCommitItem.model_validate(
+        {
+            "tempId": "ext-1",
+            "category": "环境渲染",
+            "text": "夜雨敲在锈蚀铁门上。",
+            "avoidAiWords": "眼神坚定、嘴角勾起",
+        }
+    )
+    assert item_from_str.avoid_ai_words == "眼神坚定、嘴角勾起"
+
+    item_from_list = SourceExtractCommitItem.model_validate(
+        {
+            "tempId": "ext-2",
+            "category": "动作打斗",
+            "text": "他反手扣住对方手腕。",
+            "avoidAiWords": ["眼神坚定", "嘴角勾起"],
+        }
+    )
+    assert item_from_list.avoid_ai_words == "眼神坚定、嘴角勾起"
+
+    # G-04: WritingParamsUpdateRequest & ChapterWritingParamsUpdateRequest support all 4 role aliases
+    for key in ("chapterTag", "chapterPacingRole", "pacingRole", "pacing_role"):
+        req = ChapterWritingParamsUpdateRequest.model_validate({key: "transition"})
+        assert (req.chapter_tag or req.chapter_pacing_role or req.pacing_role) == "transition"
+        base_req = WritingParamsUpdateRequest.model_validate({key: "volume_finale"})
+        assert (base_req.chapter_tag or base_req.chapter_pacing_role or base_req.pacing_role) == "volume_finale"

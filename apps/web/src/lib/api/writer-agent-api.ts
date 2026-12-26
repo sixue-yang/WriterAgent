@@ -18,6 +18,7 @@ import type {
   LocalStatsResponse,
   LoreEntry,
   MemorySyncStatus,
+  PlagiarismGuardReport,
   PlagiarismLevel,
   PlagiarismMatch,
   PolishIntensity,
@@ -38,6 +39,7 @@ import type {
   WorkspaceSnapshot,
   WritingParams,
   WritingParamsOverride,
+  WritingParamsOverridePatch,
   WritingParamsResponse
 } from '@/types/workspace';
 
@@ -1676,10 +1678,11 @@ export type DeAiScanResult = {
   styleDeviations: Array<{ metric: string; draft: string; target: string; advice: string }>;
   plagiarismMatches: Array<{ paragraphIndex: number; snippet: string; sceneType: string }>;
   hotspotParagraphs: Array<{ index: number; preview: string; text: string; severity: number; reasons: string[] }>;
-  /** v1.3 每千字归一化扩展字段（向后兼容） */
+  /** v1.3 每千字归一化与统一防洗稿扩展字段（向后兼容） */
   effectiveChars?: number;
   weightedDensityPer1k?: number;
   scoringVersion?: string;
+  plagiarismGuard?: PlagiarismGuardReport;
 };
 
 export async function listStyleProfiles(): Promise<StyleProfileSummary[]> {
@@ -2170,7 +2173,7 @@ export async function updateBookWritingParams(
 export async function updateChapterWritingParams(
   projectId: string,
   chapterId: string,
-  payload: WritingParamsOverride | null
+  payload: WritingParamsOverride | WritingParamsOverridePatch | null
 ): Promise<WritingParamsResponse> {
   return putJson<WritingParamsResponse>(
     PROJECT_BASE(projectId) + '/chapters/' + encodeURIComponent(chapterId) + '/writing-params',

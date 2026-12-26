@@ -633,6 +633,42 @@ describe('WT-3 v1.3: Diff 防洗稿护栏、主编审稿三段门槛与 G-02 字
     assert.ok(reviewSrc.includes('去功能开关'));
     assert.ok(reviewSrc.includes('重新审稿'));
     assert.ok(reviewSrc.includes('0-Token 基础快览'));
+
+    // 集成契约回归：dimensions 支持 FastAPI 嵌套 EditorReviewDimensionScore 对象与平铺数值双形态
+    const nestedReview = {
+      id: 'rev-1',
+      projectId: 'p1',
+      chapterId: 'c1',
+      overallScore: 81,
+      dimensions: {
+        ooc: { score: 88, label: '角色 OOC', weight: 0.25, comment: '贴合人设', hasCriticalOoc: false },
+        pacing_payoff: { score: 79, label: '爽点节奏', weight: 0.3 },
+        density_bloat: { score: 82, label: '信息密度', weight: 0.25 },
+        ending_hook: { score: 74, label: '追读钩子', weight: 0.2, fakeHookPenalized: false }
+      },
+      summary: '整体稳健',
+      annotations: [],
+      createdAt: '2026-12-26T00:00:00Z'
+    };
+    assert.equal(reviewMod.resolveDimensionScore(nestedReview, 'ooc'), 88);
+    assert.equal(reviewMod.resolveDimensionScore(nestedReview, 'pacing_payoff'), 79);
+    assert.equal(reviewMod.resolveDimensionScore(nestedReview, 'density_bloat'), 82);
+    assert.equal(reviewMod.resolveDimensionScore(nestedReview, 'ending_hook'), 74);
+
+    const flatReview = {
+      ...nestedReview,
+      dimensions: { ooc: 90, pacingPayoff: 84, densityBloat: 77, endingHook: 71 }
+    };
+    assert.equal(reviewMod.resolveDimensionScore(flatReview, 'ooc'), 90);
+    assert.equal(reviewMod.resolveDimensionScore(flatReview, 'pacing_payoff'), 84);
+    assert.equal(reviewMod.resolveDimensionScore(flatReview, 'density_bloat'), 77);
+    assert.equal(reviewMod.resolveDimensionScore(flatReview, 'ending_hook'), 71);
+
+    const diffSrc = fs.readFileSync(
+      path.join(SRC_ROOT, 'components', 'diff', 'RevisionDiffPanel.tsx'),
+      'utf8'
+    );
+    assert.ok(diffSrc.includes('guard.disabled || guard.guardDisabled'));
   });
 
   it('ChapterEditorClient G-02 目标字数进度微条（>130% 超长警示）与 3 档润色力度选项', () => {

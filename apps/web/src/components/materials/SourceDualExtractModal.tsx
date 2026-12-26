@@ -140,6 +140,23 @@ export function normalizePreviewMaterialItems(
   });
 }
 
+export function normalizeAvoidAiWords(raw?: string | string[] | null): string[] {
+  if (!raw) return [];
+  if (Array.isArray(raw)) {
+    return raw.map((w) => String(w ?? '').trim()).filter(Boolean);
+  }
+  return String(raw)
+    .split(/[、,，;；\n]+/)
+    .map((w) => w.trim())
+    .filter(Boolean);
+}
+
+export function serializeAvoidAiWords(raw?: string | string[] | null): string {
+  if (!raw) return '';
+  if (typeof raw === 'string') return raw.trim();
+  return normalizeAvoidAiWords(raw).join('、');
+}
+
 export function uncheckAllNoiseItems(
   items: ReadonlyArray<SourceExtractMaterialItem>
 ): SourceExtractMaterialItem[] {
@@ -376,7 +393,13 @@ export function SourceDualExtractModal({
         const noiseCount = normalizedItems.filter((it) => isNoiseExtractItem(it)).length;
         setPreview(res);
         setItems(normalizedItems);
-        setStyleName((prev) => prev.trim() || res.stylePreview?.suggestedName || `${res.sourceName || sourceWork}风格`);
+        setStyleName(
+          (prev) =>
+            prev.trim() ||
+            res.stylePreview?.suggestedName ||
+            res.stylePreview?.name ||
+            `${res.sourceName || sourceWork}风格`
+        );
         setLibraryName((prev) => prev.trim() || `${res.sourceName || sourceWork}文笔素材库`);
         setActiveCategory('全部');
         setOnlyNoise(false);
@@ -468,7 +491,11 @@ export function SourceDualExtractModal({
         projectId,
         autoBindToProject: Boolean(projectId && autoBindToProject),
         extractStyle,
-        styleName: styleName.trim() || preview.stylePreview?.suggestedName || '未命名风格包',
+        styleName:
+          styleName.trim() ||
+          preview.stylePreview?.suggestedName ||
+          preview.stylePreview?.name ||
+          '未命名风格包',
         extractMaterials,
         libraryName: libraryName.trim() || `${preview.sourceName || '标杆原文'}文笔素材库`,
         items: items.map((item) => ({
@@ -478,7 +505,7 @@ export function SourceDualExtractModal({
           text: item.text,
           usage: item.usage,
           painPoints: item.painPoints,
-          avoidAiWords: item.avoidAiWords
+          avoidAiWords: serializeAvoidAiWords(item.avoidAiWords)
         }))
       });
 
@@ -542,6 +569,12 @@ export function SourceDualExtractModal({
     typeof preview.stylePreview.fingerprint.avgSentenceLen === 'number'
       ? Math.round(preview.stylePreview.fingerprint.avgSentenceLen)
       : null;
+
+  const styleSummaryText =
+    preview?.stylePreview?.summary ||
+    (typeof preview?.stylePreview?.voiceConstitution?.toneSummary === 'string'
+      ? preview.stylePreview.voiceConstitution.toneSummary
+      : '');
 
   return (
     <div
@@ -931,9 +964,7 @@ export function SourceDualExtractModal({
                       风格摘要
                     </span>
                     {avgSentLen !== null && <span>均句约 {avgSentLen} 字</span>}
-                    {preview.stylePreview.summary && (
-                      <span className="truncate">{preview.stylePreview.summary}</span>
-                    )}
+                    {styleSummaryText && <span className="truncate">{styleSummaryText}</span>}
                     <span>有效样本 {preview.charCount.toLocaleString('zh-CN')} 字</span>
                   </div>
                 )}
@@ -1106,19 +1137,23 @@ export function SourceDualExtractModal({
                                 </>
                               )}
 
-                              {item.avoidAiWords && item.avoidAiWords.length > 0 && (
-                                <div className="flex flex-wrap items-center gap-1 pt-0.5">
-                                  <span className="text-[10.5px] text-ink-muted">可替换 AI 套话：</span>
-                                  {item.avoidAiWords.slice(0, 4).map((w) => (
-                                    <span
-                                      key={w}
-                                      className="rounded border border-border bg-card px-1.5 py-0.5 text-[10.5px] text-ink-muted"
-                                    >
-                                      {w}
-                                    </span>
-                                  ))}
-                                </div>
-                              )}
+                              {(() => {
+                                const avoidWords = normalizeAvoidAiWords(item.avoidAiWords);
+                                if (avoidWords.length === 0) return null;
+                                return (
+                                  <div className="flex flex-wrap items-center gap-1 pt-0.5">
+                                    <span className="text-[10.5px] text-ink-muted">可替换 AI 套话：</span>
+                                    {avoidWords.slice(0, 4).map((w) => (
+                                      <span
+                                        key={w}
+                                        className="rounded border border-border bg-card px-1.5 py-0.5 text-[10.5px] text-ink-muted"
+                                      >
+                                        {w}
+                                      </span>
+                                    ))}
+                                  </div>
+                                );
+                              })()}
                             </div>
                           </div>
                         </div>
