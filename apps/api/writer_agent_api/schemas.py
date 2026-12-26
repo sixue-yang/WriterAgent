@@ -136,6 +136,8 @@ class ReviseRequest(BaseModel):
     source_text: str = Field(alias="sourceText")
     diagnosis: dict[str, Any] | None = None
     fusion_hints: dict[str, Any] = Field(default_factory=dict, alias="fusionHints")
+    context_before: str | None = Field(default=None, alias="contextBefore")
+    context_after: str | None = Field(default=None, alias="contextAfter")
     context: WorkspaceContext | None = None
 
     model_config = {"populate_by_name": True}
@@ -190,6 +192,7 @@ class ChapterCreateRequest(BaseModel):
     chapter_order: int | None = Field(default=None, alias="chapterOrder")
     content: str = ""
     status: Literal["draft", "reviewing", "revised", "locked"] = "draft"
+    volume_id: str | None = Field(default=None, alias="volumeId")
 
     model_config = {"populate_by_name": True}
 
@@ -202,6 +205,7 @@ class ChapterResponse(BaseModel):
     word_count: int = Field(alias="wordCount")
     status: Literal["draft", "reviewing", "revised", "locked"] = "draft"
     content: str = ""
+    content_loaded: bool = Field(default=True, alias="contentLoaded")
     volume_id: str | None = Field(default=None, alias="volumeId")
     updated_at: str = Field(default="", alias="updatedAt")
 
@@ -275,7 +279,15 @@ class RevisionRecordResponse(BaseModel):
     change_summary: list[str] = Field(default_factory=list, alias="changeSummary")
     used_material_ids: list[str] = Field(default_factory=list, alias="usedMaterialIds")
     risk_warnings: list[str] = Field(default_factory=list, alias="riskWarnings")
+    status: Literal["pending", "applied", "rejected", "rolled_back"] = "applied"
+    scope: Literal["segment", "chapter"] = "chapter"
+    before_snapshot: str = Field(default="", alias="beforeSnapshot")
+    base_content_hash: str = Field(default="", alias="baseContentHash")
+    applied_content_hash: str = Field(default="", alias="appliedContentHash")
+    source_engine: str = Field(default="fusion", alias="sourceEngine")
+    anchor_meta: dict[str, Any] = Field(default_factory=dict, alias="anchorMeta")
     created_at: str = Field(alias="createdAt")
+    updated_at: str = Field(default="", alias="updatedAt")
 
     model_config = {"populate_by_name": True}
 
@@ -334,6 +346,7 @@ class ChapterUpdateRequest(BaseModel):
     status: Literal["draft", "reviewing", "revised", "locked"] | None = None
     title: str | None = None
     chapter_order: int | None = Field(default=None, alias="chapterOrder", ge=1)
+    volume_id: str | None = Field(default=None, alias="volumeId")
 
     model_config = {"populate_by_name": True}
 
@@ -393,6 +406,8 @@ class FusionWorkflowRequest(BaseModel):
     paragraph_ids: list[str] = Field(default_factory=list, alias="paragraphIds")
     user_goal: str = Field(default="降低 AI 味，融合素材修订", alias="userGoal")
     library_ids: list[str] = Field(default_factory=list, alias="libraryIds")
+    context_before: str | None = Field(default=None, alias="contextBefore")
+    context_after: str | None = Field(default=None, alias="contextAfter")
     context: WorkspaceContext | None = None
 
     model_config = {"populate_by_name": True}
@@ -560,6 +575,8 @@ class ForeshadowingEventResponse(BaseModel):
     chapter_order: int | None = Field(default=None, alias="chapterOrder")
     action: str
     description: str
+    foreshadow_id: str | None = Field(default=None, alias="foreshadowId")
+    sync_status: str = Field(default="pending", alias="syncStatus")
 
     model_config = {"populate_by_name": True}
 
@@ -654,10 +671,16 @@ class CharacterStateResponse(_HierBase):
     chapter_id: str = Field(alias="chapterId")
     current_identity: str = Field(default="", alias="currentIdentity")
     current_goal: str = Field(default="", alias="currentGoal")
+    current_location: str = Field(default="", alias="currentLocation")
+    current_status: str = Field(default="", alias="currentStatus")
     current_resource: str = Field(default="", alias="currentResource")
+    current_resources: str = Field(default="", alias="currentResources")
     current_relationship_change: str = Field(default="", alias="currentRelationshipChange")
     current_public_image: str = Field(default="", alias="currentPublicImage")
+    public_image: str = Field(default="", alias="publicImage")
     current_secret: str = Field(default="", alias="currentSecret")
+    is_flashback: bool = Field(default=False, alias="isFlashback")
+    updated_at: str = Field(default="", alias="updatedAt")
 
 
 class ChapterOutlineResponse(_HierBase):
@@ -698,6 +721,7 @@ class ForeshadowResponse(_HierBase):
     planted_chapter_id: str | None = Field(default=None, alias="plantedChapterId")
     advance_nodes: list = Field(default_factory=list, alias="advanceNodes")
     target_resolve_chapter_id: str | None = Field(default=None, alias="targetResolveChapterId")
+    actual_resolve_chapter_id: str | None = Field(default=None, alias="actualResolveChapterId")
     sort_order: int = Field(default=0, alias="sortOrder")
 
 
@@ -735,5 +759,379 @@ class PhaseStatusResponse(BaseModel):
     current_missing: list[str] = Field(default_factory=list, alias="currentMissing")
     current_allowed_tools: list[str] = Field(default_factory=list, alias="currentAllowedTools")
     score: dict | None = None
+
+    model_config = {"populate_by_name": True}
+
+
+# ─── v1.2 动态记忆、时间线、词条百科、伏笔审批 ───────────────────
+
+
+class EffectiveCharacterStateResponse(_HierBase):
+    """截至第 N-1 章跨章回溯后的角色当前有效状态快照（B-02）。"""
+
+    character_id: str = Field(alias="characterId")
+    name: str = ""
+    story_role: str = Field(default="supporting", alias="storyRole")
+    chapter_id: str | None = Field(default=None, alias="chapterId")
+    last_updated_chapter_order: int | None = Field(default=None, alias="lastUpdatedChapterOrder")
+    current_identity: str = Field(default="", alias="currentIdentity")
+    current_goal: str = Field(default="", alias="currentGoal")
+    current_location: str = Field(default="", alias="currentLocation")
+    current_status: str = Field(default="", alias="currentStatus")
+    current_resource: str = Field(default="", alias="currentResource")
+    current_resources: str = Field(default="", alias="currentResources")
+    current_relationship_change: str = Field(default="", alias="currentRelationshipChange")
+    current_public_image: str = Field(default="", alias="currentPublicImage")
+    public_image: str = Field(default="", alias="publicImage")
+    current_secret: str = Field(default="", alias="currentSecret")
+    is_flashback: bool = Field(default=False, alias="isFlashback")
+    is_deceased: bool = Field(default=False, alias="isDeceased")
+    field_sources: dict[str, int] = Field(default_factory=dict, alias="fieldSources")
+    updated_at: str = Field(default="", alias="updatedAt")
+
+
+class TimelineEventUpsertRequest(BaseModel):
+    story_time: str = Field(default="", alias="storyTime")
+    chapter_id: str | None = Field(default=None, alias="chapterId")
+    chapter_order: int | None = Field(default=None, alias="chapterOrder")
+    title: str | None = None
+    description: str = ""
+    participants: list[str] = Field(default_factory=list)
+    impact: str = ""
+    sort_order: int | None = Field(default=None, alias="sortOrder")
+
+    model_config = {"populate_by_name": True}
+
+    @field_validator("title")
+    @classmethod
+    def _validate_title(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        stripped = value.strip()
+        if not stripped or len(stripped) > 120:
+            raise ValueError("时间线事件标题需在 1～120 字之间")
+        return stripped
+
+    @field_validator("story_time")
+    @classmethod
+    def _validate_story_time(cls, value: str) -> str:
+        stripped = (value or "").strip()
+        if len(stripped) > 60:
+            raise ValueError("故事内时间不能超过 60 字")
+        return stripped
+
+
+class TimelineEventCreateRequest(TimelineEventUpsertRequest):
+    title: str
+
+    @field_validator("title")
+    @classmethod
+    def _validate_required_title(cls, value: str) -> str:
+        stripped = (value or "").strip()
+        if not stripped or len(stripped) > 120:
+            raise ValueError("时间线事件标题需在 1～120 字之间")
+        return stripped
+
+
+class TimelineEventResponse(BaseModel):
+    id: str
+    project_id: str = Field(alias="projectId")
+    story_time: str = Field(default="", alias="storyTime")
+    chapter_id: str | None = Field(default=None, alias="chapterId")
+    chapter_order: int | None = Field(default=None, alias="chapterOrder")
+    title: str
+    description: str = ""
+    participants: list[str] = Field(default_factory=list)
+    impact: str = ""
+    sort_order: int = Field(default=0, alias="sortOrder")
+    created_at: str = Field(default="", alias="createdAt")
+    updated_at: str = Field(default="", alias="updatedAt")
+
+    model_config = {"populate_by_name": True}
+
+
+class LoreEntryUpsertRequest(BaseModel):
+    category: str | None = None
+    name: str | None = None
+    aliases: list[str] | None = None
+    summary: str | None = None
+    detail: str | None = None
+    is_core_rule: bool | None = Field(default=None, alias="isCoreRule")
+    tags: list[str] | None = None
+    sort_order: int | None = Field(default=None, alias="sortOrder")
+
+    model_config = {"populate_by_name": True}
+
+    @field_validator("name")
+    @classmethod
+    def _validate_name(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        stripped = value.strip()
+        if not stripped or len(stripped) > 80:
+            raise ValueError("词条名称需在 1～80 字之间")
+        return stripped
+
+
+class LoreEntryCreateRequest(LoreEntryUpsertRequest):
+    category: str = "other"
+    name: str
+    aliases: list[str] = Field(default_factory=list)
+    summary: str = ""
+    detail: str = ""
+    is_core_rule: bool = Field(default=False, alias="isCoreRule")
+    tags: list[str] = Field(default_factory=list)
+
+    @field_validator("name")
+    @classmethod
+    def _validate_required_name(cls, value: str) -> str:
+        stripped = (value or "").strip()
+        if not stripped or len(stripped) > 80:
+            raise ValueError("词条名称需在 1～80 字之间")
+        return stripped
+
+
+class LoreEntryResponse(BaseModel):
+    id: str
+    project_id: str = Field(alias="projectId")
+    category: str = "other"
+    name: str
+    aliases: list[str] = Field(default_factory=list)
+    summary: str = ""
+    detail: str = ""
+    is_core_rule: bool = Field(default=False, alias="isCoreRule")
+    tags: list[str] = Field(default_factory=list)
+    sort_order: int = Field(default=0, alias="sortOrder")
+    created_at: str = Field(default="", alias="createdAt")
+    updated_at: str = Field(default="", alias="updatedAt")
+
+    model_config = {"populate_by_name": True}
+
+
+class ForeshadowEventResolveSyncRequest(BaseModel):
+    action: Literal["confirm_resolve", "mark_advancing", "link", "promote", "ignore"]
+    foreshadow_id: str | None = Field(default=None, alias="foreshadowId")
+    title: str | None = None
+    layer: str | None = None
+
+    model_config = {"populate_by_name": True}
+
+
+# ─── v1.2 段落级 Patch、红绿 Diff 审阅与修订分页（M2-2 + B-04） ────
+
+
+class SegmentPatchItem(BaseModel):
+    mode: Literal["paragraph_index", "anchor_text"] = "paragraph_index"
+    paragraph_index: int | None = Field(default=None, alias="paragraphIndex", ge=1)
+    anchor_text: str | None = Field(default=None, alias="anchorText")
+    context_before: str | None = Field(default=None, alias="contextBefore")
+    context_after: str | None = Field(default=None, alias="contextAfter")
+    replacement_text: str = Field(default="", alias="replacementText")
+
+    model_config = {"populate_by_name": True}
+
+
+class PatchChapterSegmentRequest(BaseModel):
+    mode: Literal["paragraph_index", "anchor_text"] = "paragraph_index"
+    paragraph_index: int | None = Field(default=None, alias="paragraphIndex", ge=1)
+    anchor_text: str | None = Field(default=None, alias="anchorText")
+    context_before: str | None = Field(default=None, alias="contextBefore")
+    context_after: str | None = Field(default=None, alias="contextAfter")
+    replacement_text: str = Field(default="", alias="replacementText")
+    patches: list[SegmentPatchItem] | None = None
+    reason: str = ""
+    apply_mode: Literal["candidate", "direct"] = Field(default="candidate", alias="applyMode")
+
+    model_config = {"populate_by_name": True}
+
+
+class DiffSpan(BaseModel):
+    op: Literal["equal", "delete", "insert"]
+    text: str
+
+    model_config = {"populate_by_name": True}
+
+
+class DiffHunk(BaseModel):
+    id: str
+    op: Literal["replace", "delete", "insert"]
+    paragraph_index: int = Field(alias="paragraphIndex")
+    orig_start: int = Field(alias="origStart")
+    orig_end: int = Field(alias="origEnd")
+    new_start: int = Field(alias="newStart")
+    new_end: int = Field(alias="newEnd")
+    original_paragraphs: list[str] = Field(default_factory=list, alias="originalParagraphs")
+    revised_paragraphs: list[str] = Field(default_factory=list, alias="revisedParagraphs")
+    original_text: str = Field(default="", alias="originalText")
+    revised_text: str = Field(default="", alias="revisedText")
+    context_before: list[str] = Field(default_factory=list, alias="contextBefore")
+    context_after: list[str] = Field(default_factory=list, alias="contextAfter")
+    inline_spans: list[DiffSpan] = Field(default_factory=list, alias="inlineSpans")
+    default_accepted: bool = Field(default=True, alias="defaultAccepted")
+
+    model_config = {"populate_by_name": True}
+
+
+class DiffStats(BaseModel):
+    original_chars: int = Field(default=0, alias="originalChars")
+    revised_chars: int = Field(default=0, alias="revisedChars")
+    delta_chars: int = Field(default=0, alias="deltaChars")
+    drop_ratio_pct: float = Field(default=0.0, alias="dropRatioPct")
+    hunk_count: int = Field(default=0, alias="hunkCount")
+    unchanged_paragraphs: int = Field(default=0, alias="unchangedParagraphs")
+
+    model_config = {"populate_by_name": True}
+
+
+class RevisionDiffResponse(BaseModel):
+    revision_id: str = Field(alias="revisionId")
+    chapter_id: str | None = Field(default=None, alias="chapterId")
+    status: str = "pending"
+    scope: str = "chapter"
+    source_engine: str = Field(default="fusion", alias="sourceEngine")
+    hunks: list[DiffHunk] = Field(default_factory=list)
+    original_paragraphs: list[str] = Field(default_factory=list, alias="originalParagraphs")
+    revised_paragraphs: list[str] = Field(default_factory=list, alias="revisedParagraphs")
+    has_conflict: bool = Field(default=False, alias="hasConflict")
+    base_content_hash: str = Field(default="", alias="baseContentHash")
+    current_content_hash: str = Field(default="", alias="currentContentHash")
+    word_drop_triggered: bool = Field(default=False, alias="wordDropTriggered")
+    stats: DiffStats = Field(default_factory=DiffStats)
+
+    model_config = {"populate_by_name": True}
+
+
+class PatchChapterSegmentResponse(BaseModel):
+    ok: bool = True
+    revision: RevisionRecordResponse
+    diff: RevisionDiffResponse
+    applied: bool = False
+    chapter: ChapterResponse | None = None
+
+    model_config = {"populate_by_name": True}
+
+
+class RevisionListPageResponse(BaseModel):
+    items: list[RevisionRecordResponse] = Field(default_factory=list)
+    has_more: bool = Field(default=False, alias="hasMore")
+    before_cursor: str | None = Field(default=None, alias="beforeCursor")
+    total: int = 0
+
+    model_config = {"populate_by_name": True}
+
+
+class RevisionApplyRequest(BaseModel):
+    accepted_hunk_ids: list[str] | None = Field(default=None, alias="acceptedHunkIds")
+    force: bool = False
+    force_overwrite: bool = Field(default=False, alias="forceOverwrite")
+
+    model_config = {"populate_by_name": True}
+
+
+class RevisionRollbackRequest(BaseModel):
+    force: bool = False
+    force_overwrite: bool = Field(default=False, alias="forceOverwrite")
+
+    model_config = {"populate_by_name": True}
+
+    @property
+    def effective_force(self) -> bool:
+        return bool(self.force or self.force_overwrite)
+
+
+class RevisionActionResponse(BaseModel):
+    revision: RevisionRecordResponse
+    chapter: ChapterResponse | None = None
+
+    model_config = {"populate_by_name": True}
+
+
+# ─── v1.2 多会话管理（M2-4） ───────────────────────────────
+
+
+class ConversationSummaryResponse(BaseModel):
+    id: str
+    project_id: str = Field(alias="projectId")
+    title: str = ""
+    message_count: int = Field(default=0, alias="messageCount")
+    created_at: str = Field(default="", alias="createdAt")
+    updated_at: str = Field(default="", alias="updatedAt")
+
+    model_config = {"populate_by_name": True}
+
+
+class ConversationCreateRequest(BaseModel):
+    title: str | None = None
+
+    model_config = {"populate_by_name": True}
+
+
+class ConversationRenameRequest(BaseModel):
+    title: str
+
+    model_config = {"populate_by_name": True}
+
+    @field_validator("title")
+    @classmethod
+    def _validate_title(cls, value: str) -> str:
+        stripped = (value or "").strip()
+        if not stripped or len(stripped) > 60:
+            raise ValueError("对话标题需在 1～60 字之间")
+        return stripped
+
+
+class ConversationDeleteResponse(BaseModel):
+    status: str = "deleted"
+    active_conversation_id: str = Field(alias="activeConversationId")
+
+    model_config = {"populate_by_name": True}
+
+
+# ─── v1.2 老书 .txt 自动分章导入（M2-4 + B-05） ───────────────────
+
+
+class TxtImportPreviewChapter(BaseModel):
+    temp_id: str = Field(alias="tempId")
+    volume_title: str | None = Field(default=None, alias="volumeTitle")
+    title: str
+    char_count: int = Field(default=0, alias="charCount")
+    preview_snippet: str = Field(default="", alias="previewSnippet")
+    warning: str | None = None
+    is_short_or_notice: bool = Field(default=False, alias="isShortOrNotice")
+
+    model_config = {"populate_by_name": True}
+
+
+class TxtImportPreviewResponse(BaseModel):
+    preview_id: str = Field(alias="previewId")
+    book_name: str = Field(alias="bookName")
+    encoding: str
+    total_chars: int = Field(default=0, alias="totalChars")
+    volume_count: int = Field(default=0, alias="volumeCount")
+    chapter_count: int = Field(default=0, alias="chapterCount")
+    used_fallback_split: bool = Field(default=False, alias="usedFallbackSplit")
+    has_detected_headings: bool = Field(default=True, alias="hasDetectedHeadings")
+    chapters: list[TxtImportPreviewChapter] = Field(default_factory=list)
+
+    model_config = {"populate_by_name": True}
+
+
+class TxtImportCommitChapterItem(BaseModel):
+    temp_id: str = Field(alias="tempId")
+    included: bool = True
+    title: str
+    volume_title: str | None = Field(default=None, alias="volumeTitle")
+    merge_with_prev: bool = Field(default=False, alias="mergeWithPrev")
+
+    model_config = {"populate_by_name": True}
+
+
+class TxtImportCommitRequest(BaseModel):
+    preview_id: str = Field(alias="previewId")
+    name: str
+    genre: str = ""
+    state: str = "连载中"
+    split_mode: Literal["detected", "single", "chunk"] | None = Field(default=None, alias="splitMode")
+    chapters: list[TxtImportCommitChapterItem] = Field(default_factory=list)
 
     model_config = {"populate_by_name": True}

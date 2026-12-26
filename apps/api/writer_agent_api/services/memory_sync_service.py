@@ -17,6 +17,7 @@ import logging
 import os
 import threading
 import time
+from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Literal
 
@@ -86,6 +87,18 @@ class MemorySyncService:
         self._timers: dict[tuple[str, str], asyncio.TimerHandle] = {}
         self._tasks: dict[tuple[str, str], asyncio.Task[None]] = {}
         self._chapter_locks: dict[tuple[str, str], asyncio.Lock] = {}
+        self._suppressed_projects: set[str] = set()
+
+    @contextmanager
+    def suppress_project(self, project_id: str):
+        """Temporarily suppress background auto memory sync for a project (e.g. bulk .txt import)."""
+        with self._guard:
+            self._suppressed_projects.add(project_id)
+        try:
+            yield
+        finally:
+            with self._guard:
+                self._suppressed_projects.discard(project_id)
 
     def _debounce_window(self) -> float | None:
         if self._explicit_debounce is not None:
@@ -126,8 +139,24 @@ class MemorySyncService:
                 )
         return MemorySyncRecord(project_id=project_id, chapter_id=chapter_id, status="idle")
 
-    def schedule(self, project_id: str, chapter_id: str, content: str) -> MemorySyncRecord:
-        """Queue or debounce a chapter memory sync task (< 1 ms, never blocks HTTP)."""
+    def schedule(
+        self,
+        project_id: str,
+        chapter_id: str,
+        content: str,
+        *,
+        source: str = "manual",
+    ) -> MemorySyncRecord:
+        """Queue or debounce a chapter memory sync task (< 1 ms, never blocks HTTP).
+
+        Hard anti-token-storm guard (PMO Ruling #4 / OPS §6.1): bulk import paths
+        (``source in ("import", "bulk_import")`` or suppressed projects) are always skipped.
+        """
+        if source in ("import", "bulk_import"):
+            return self.get_status(project_id, chapter_id)
+        with self._guard:
+            if project_id in self._suppressed_projects:
+                return self.get_status(project_id, chapter_id)
         if not (content or "").strip():
             return self.get_status(project_id, chapter_id)
 
@@ -401,20 +430,26 @@ class MemorySyncService:
                 for fp in raw_events:
                     if not isinstance(fp, dict):
                         continue
-                    action = fp.get("action")
+                    action = str(fp.get("action") or "").strip().lower()
                     desc = (fp.get("description") or "").strip()
-                    if action in ("planted", "resolved") and desc:
+                    if action in ("planted", "advancing", "resolved") and desc:
                         valid_events.append(
                             {
                                 "chapter_order": getattr(latest, "chapter_order", None),
                                 "action": action,
                                 "description": desc,
+                                "foreshadow_id": fp.get("foreshadowId") or fp.get("foreshadow_id"),
                             }
                         )
                 # Only replace foreshadowing events when valid events were extracted,
                 # avoiding accidental wipe of existing DSH-authored foreshadowing events.
                 if valid_events:
-                    self._ws.replace_foreshadowing_events(chapter_id, project_id, valid_events)
+                    self._ws.replace_foreshadowing_events(
+                        chapter_id,
+                        project_id,
+                        valid_events,
+                        sync_to_ledger=True,
+                    )
 
                 raw_changes = (
                     result.get("characterStateChanges")
