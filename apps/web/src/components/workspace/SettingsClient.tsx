@@ -10,7 +10,11 @@ import {
 } from '@/lib/api/writer-agent-api';
 import { useWorkspaceStore } from '@/stores/workspace-store';
 import { useToast } from '@/components/ui/toast';
+import { ThemeToggle } from '@/components/ui/ThemeToggle';
 import { ModelApiSettingsPanel } from '@/components/settings/ModelApiSettingsPanel';
+import { WritingParamsCard } from '@/components/settings/WritingParamsCard';
+import { FeatureFlagsPanel } from '@/components/settings/FeatureFlagsPanel';
+import type { SettingsFocusSection } from '@/types/workspace';
 
 /**
  * 项目与全局设置页（DESIGN.md v1.2 语义 Token + AC-26 素材库关联与启用状态三页统一）。
@@ -23,9 +27,13 @@ export function SettingsClient() {
     bumpAssetVersion,
     hydrateWorkspace,
     setActivePanel,
-    setMaterialLibraries
+    setMaterialLibraries,
+    settingsFocusSection,
+    clearSettingsFocusSection
   } = useWorkspaceStore();
   const { show } = useToast();
+
+  const [highlightedSection, setHighlightedSection] = useState<SettingsFocusSection | null>(null);
 
   const [name, setName] = useState('');
   const [genre, setGenre] = useState('');
@@ -45,6 +53,25 @@ export function SettingsClient() {
     setActivePanel('settings');
     if (!workspace && context.projectId) void hydrateWorkspace(context.projectId);
   }, [context.projectId, hydrateWorkspace, setActivePanel, workspace]);
+
+  useEffect(() => {
+    if (!settingsFocusSection) return;
+    setHighlightedSection(settingsFocusSection);
+    const idMap: Record<SettingsFocusSection, string> = {
+      api: 'settings-api',
+      'writing-params': 'settings-writing-params',
+      'feature-flags': 'settings-feature-flags'
+    };
+    const targetId = idMap[settingsFocusSection];
+    if (typeof document !== 'undefined') {
+      requestAnimationFrame(() => {
+        document.getElementById(targetId)?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      });
+    }
+    clearSettingsFocusSection();
+    const timer = setTimeout(() => setHighlightedSection(null), 3200);
+    return () => clearTimeout(timer);
+  }, [settingsFocusSection, clearSettingsFocusSection]);
 
   useEffect(() => {
     if (!workspace?.project) return;
@@ -129,20 +156,36 @@ export function SettingsClient() {
   return (
     <div className="min-h-full bg-paper">
       <div className="mx-auto max-w-[720px] space-y-6 px-6 py-8">
-        <header>
-          <h1 className="text-[24px] font-semibold tracking-tight text-ink">设置</h1>
-          <p className="mt-1 text-[13px] text-ink-muted">
-            配置模型接口与 API Key，并编辑当前小说的核心信息与默认素材库。
-          </p>
+        <header className="flex flex-wrap items-start justify-between gap-3">
+          <div>
+            <h1 className="text-[24px] font-semibold tracking-tight text-ink">设置</h1>
+            <p className="mt-1 text-[13px] text-ink-muted">
+              配置模型接口与 API Key、网文创作参数、功能开关与护栏，并编辑当前小说的核心信息。
+            </p>
+          </div>
+          <ThemeToggle />
         </header>
 
-        <section className="space-y-4 rounded-2xl border border-border bg-card p-6 shadow-[0_1px_3px_rgba(28,25,23,0.03)]">
+        <section
+          id="settings-api"
+          className={[
+            'space-y-4 rounded-2xl border bg-card p-6 shadow-[0_1px_3px_rgba(28,25,23,0.03)] transition',
+            highlightedSection === 'api' ? 'border-accent ring-2 ring-accent/25' : 'border-border'
+          ].join(' ')}
+        >
           <div className="flex items-center gap-2 text-sm font-semibold text-ink">
             <KeyRound size={15} className="text-accent" />
             模型与 API 配置
           </div>
           <ModelApiSettingsPanel />
         </section>
+
+        <WritingParamsCard
+          projectId={projectId || undefined}
+          highlighted={highlightedSection === 'writing-params'}
+        />
+
+        <FeatureFlagsPanel highlighted={highlightedSection === 'feature-flags'} />
 
         <section className="space-y-4 rounded-2xl border border-border bg-card p-6 shadow-[0_1px_3px_rgba(28,25,23,0.03)]">
           <div className="text-sm font-semibold text-ink">作品信息</div>
@@ -193,7 +236,7 @@ export function SettingsClient() {
               onClick={() => void handleSave()}
               disabled={saving || !workspace?.project}
               title={!workspace?.project ? '请先打开或创建一部作品' : '保存当前作品信息'}
-              className="inline-flex items-center gap-1.5 rounded-xl bg-ink px-4 py-2 text-xs font-medium text-white transition hover:bg-[#292524] disabled:cursor-not-allowed disabled:opacity-45"
+              className="inline-flex items-center gap-1.5 rounded-xl bg-btn-primary px-4 py-2 text-xs font-medium text-btn-primary-fg transition hover:bg-btn-primary-hover disabled:cursor-not-allowed disabled:opacity-45"
             >
               {saving ? <Loader2 size={13} className="animate-spin" /> : <Save size={13} />}
               保存更改
@@ -230,7 +273,7 @@ export function SettingsClient() {
               <button
                 type="button"
                 onClick={() => void loadLinkedLibraries()}
-                className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-danger-border bg-card px-2.5 py-1 text-[11px] font-medium text-danger-ink transition hover:bg-white"
+                className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-danger-border bg-card px-2.5 py-1 text-[11px] font-medium text-danger-ink transition hover:bg-sunken"
               >
                 <RefreshCw size={11} />
                 重试

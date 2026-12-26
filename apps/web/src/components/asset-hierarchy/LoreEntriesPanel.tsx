@@ -361,7 +361,7 @@ export function LoreEntriesPanel({ projectId, selectedId, onSelect }: Props) {
           <button
             type="button"
             onClick={() => void openCreateDrawer()}
-            className="inline-flex items-center gap-1.5 whitespace-nowrap rounded-xl bg-ink px-3.5 py-1.5 text-xs font-medium text-white transition hover:bg-[#292524]"
+            className="inline-flex items-center gap-1.5 whitespace-nowrap rounded-xl bg-btn-primary px-3.5 py-1.5 text-xs font-medium text-btn-primary-fg transition hover:bg-btn-primary-hover"
           >
             <Plus size={13} />
             新建词条
@@ -477,7 +477,7 @@ export function LoreEntriesPanel({ projectId, selectedId, onSelect }: Props) {
               <button
                 type="button"
                 onClick={() => void openCreateDrawer()}
-                className="mt-4 inline-flex items-center gap-1.5 rounded-xl bg-ink px-4 py-2 text-xs font-medium text-white transition hover:bg-[#292524]"
+                className="mt-4 inline-flex items-center gap-1.5 rounded-xl bg-btn-primary px-4 py-2 text-xs font-medium text-btn-primary-fg transition hover:bg-btn-primary-hover"
               >
                 <Plus size={13} />
                 新建第一条词条
@@ -563,7 +563,7 @@ export function LoreEntriesPanel({ projectId, selectedId, onSelect }: Props) {
       {/* 词条编辑抽屉（z-[200]，接入全局 Esc 栈 DRAWER 优先级） */}
       {drawerOpen && (
         <div
-          className="fixed inset-0 z-[200] flex justify-end bg-ink/25 backdrop-blur-[1px]"
+          className="fixed inset-0 z-[200] flex justify-end bg-black/35 backdrop-blur-[1px] dark:bg-black/60"
           role="dialog"
           aria-modal="true"
           aria-labelledby="lore-drawer-title"
@@ -606,7 +606,7 @@ export function LoreEntriesPanel({ projectId, selectedId, onSelect }: Props) {
                         ? '请先填写词条名称（1～80 字）'
                         : '保存词条'
                   }
-                  className="inline-flex items-center gap-1 rounded-xl bg-ink px-3 py-1.5 text-xs font-medium text-white transition hover:bg-[#292524] disabled:cursor-not-allowed disabled:opacity-45"
+                  className="inline-flex items-center gap-1 rounded-xl bg-btn-primary px-3 py-1.5 text-xs font-medium text-btn-primary-fg transition hover:bg-btn-primary-hover disabled:cursor-not-allowed disabled:opacity-45"
                 >
                   {saving ? <Loader2 size={12} className="animate-spin" /> : dirty || !draft.id ? <Save size={12} /> : <Check size={12} />}
                   <span>{dirty || !draft.id ? '保存' : '已保存'}</span>

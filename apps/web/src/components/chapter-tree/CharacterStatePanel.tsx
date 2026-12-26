@@ -111,45 +111,45 @@ export function CharacterStatePanel({ projectId, chapterId }: Props) {
   if (!chapterId) return null;
 
   return (
-    <div className="shrink-0 border-t border-[#E8E3D9]">
+    <div className="shrink-0 border-t border-border">
       <button
         type="button"
         onClick={() => setExpanded((v) => !v)}
-        className="flex w-full items-center justify-between px-3.5 py-2 text-[11px] font-medium text-[#57534E] transition hover:bg-[#EAE5DC]/60"
+        className="flex w-full items-center justify-between px-3.5 py-2 text-[11px] font-medium text-ink-secondary transition hover:bg-track/60"
       >
         <span className="inline-flex items-center gap-1.5">
           {expanded ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
-          <Users size={12} className="text-[#C25934]" />
+          <Users size={12} className="text-accent" />
           本章角色状态
         </span>
-        <span className="text-[10px] text-[#8C857B]">{characters.length} 人</span>
+        <span className="text-[10px] text-ink-muted">{characters.length} 人</span>
       </button>
 
       {expanded && (
         <div className="max-h-[38vh] space-y-2 overflow-auto px-2.5 pb-3">
           {loading && (
-            <div className="flex items-center gap-2 px-1 py-2 text-[11px] text-[#8C857B]">
+            <div className="flex items-center gap-2 px-1 py-2 text-[11px] text-ink-muted">
               <Loader2 size={11} className="animate-spin" />加载中…
             </div>
           )}
           {!loading && !characters.length && (
-            <div className="px-1 py-2 text-[11px] leading-5 text-[#8C857B]">尚无角色。可在「设定」中新建或让搭档创建。</div>
+            <div className="px-1 py-2 text-[11px] leading-5 text-ink-muted">尚无角色。可在「设定」中新建或让搭档创建。</div>
           )}
           {characters.map((char) => {
             const st = stateByChar.get(char.id);
             const draft = editing[char.id];
             const isEditing = !!draft;
             return (
-              <div key={char.id} className="rounded-lg border border-[#E8E3D9] bg-white px-2.5 py-2">
+              <div key={char.id} className="rounded-lg border border-border bg-card px-2.5 py-2">
                 <div className="flex items-center gap-1.5">
-                  <span className="size-1.5 shrink-0 rounded-full bg-[#C25934]/70" />
-                  <span className="truncate text-[12px] font-medium text-[#1C1917]">{char.name || '未命名'}</span>
-                  {char.storyRole && <span className="text-[10px] text-[#8C857B]">{roleLabel(char.storyRole)}</span>}
+                  <span className="size-1.5 shrink-0 rounded-full bg-accent/70" />
+                  <span className="truncate text-[12px] font-medium text-ink">{char.name || '未命名'}</span>
+                  {char.storyRole && <span className="text-[10px] text-ink-muted">{roleLabel(char.storyRole)}</span>}
                   {!isEditing && (
                     <button
                       type="button"
                       onClick={() => beginEdit(char.id)}
-                      className="ml-auto rounded px-1.5 py-0.5 text-[10px] font-medium text-[#C25934] hover:bg-[#FAF0EA]"
+                      className="ml-auto rounded px-1.5 py-0.5 text-[10px] font-medium text-accent hover:bg-accent-soft"
                     >
                       {st ? '编辑' : '设定'}
                     </button>
@@ -157,7 +157,7 @@ export function CharacterStatePanel({ projectId, chapterId }: Props) {
                 </div>
 
                 {!isEditing && (
-                  <div className="mt-1 line-clamp-2 text-[11px] leading-4 text-[#57534E]">
+                  <div className="mt-1 line-clamp-2 text-[11px] leading-4 text-ink-secondary">
                     {st?.currentGoal ? '目标：' + st.currentGoal : '尚未记录本章状态'}
                   </div>
                 )}
@@ -166,12 +166,12 @@ export function CharacterStatePanel({ projectId, chapterId }: Props) {
                   <div className="mt-2 space-y-1.5">
                     {FIELDS.map((f) => (
                       <label key={f.key} className="block">
-                        <span className="text-[10px] text-[#8C857B]">{f.label}</span>
+                        <span className="text-[10px] text-ink-muted">{f.label}</span>
                         <input
                           value={draft[f.key]}
                           onChange={(e) => patchDraft(char.id, f.key, e.target.value)}
                           placeholder={f.placeholder}
-                          className="mt-0.5 w-full rounded-md border border-[#DDD6C9] bg-[#FBF9F5] px-2 py-1 text-[11px] text-[#1C1917] outline-none focus:border-[#C25934]/60"
+                          className="mt-0.5 w-full rounded-md border border-border-strong bg-paper px-2 py-1 text-[11px] text-ink outline-none focus:border-accent/60"
                         />
                       </label>
                     ))}
@@ -179,7 +179,7 @@ export function CharacterStatePanel({ projectId, chapterId }: Props) {
                       <button
                         type="button"
                         onClick={() => cancelEdit(char.id)}
-                        className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-[10px] text-[#57534E] hover:bg-[#F4F1EA]"
+                        className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-[10px] text-ink-secondary hover:bg-parchment"
                       >
                         <X size={10} />取消
                       </button>
@@ -187,7 +187,7 @@ export function CharacterStatePanel({ projectId, chapterId }: Props) {
                         type="button"
                         onClick={() => save(char)}
                         disabled={savingId === char.id}
-                        className="inline-flex items-center gap-1 rounded-md bg-[#1C1917] px-2 py-1 text-[10px] font-medium text-white disabled:opacity-40"
+                        className="inline-flex items-center gap-1 rounded-md bg-btn-primary px-2 py-1 text-[10px] font-medium text-btn-primary-fg hover:bg-btn-primary-hover disabled:opacity-40"
                       >
                         {savingId === char.id ? <Loader2 size={10} className="animate-spin" /> : <Save size={10} />}保存
                       </button>

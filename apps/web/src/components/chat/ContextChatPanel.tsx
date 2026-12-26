@@ -88,6 +88,37 @@ export function validateConversationTitle(raw: string): { valid: boolean; title:
   return { valid: true, title: trimmed.slice(0, 60) };
 }
 
+/**
+ * v1.3 P2-03：首帧同步解析会话标题（优先从已加载 conversations 与 workspace.conversations 匹配，
+ * 避免异步列表返回前短暂闪现「新对话」）。
+ */
+export function resolveActiveConversationTitle(opts: {
+  activeConversationId?: string;
+  conversations: ReadonlyArray<Pick<ConversationSummary, 'id' | 'title'>>;
+  workspaceConversations?: ReadonlyArray<Pick<ConversationSummary, 'id' | 'title'>>;
+  messages?: ReadonlyArray<Pick<ChatMessage, 'role' | 'content'>>;
+}): string {
+  const targetId = opts.activeConversationId;
+  if (targetId) {
+    const matched =
+      opts.conversations.find((c) => c.id === targetId) ??
+      opts.workspaceConversations?.find((c) => c.id === targetId);
+    if (matched?.title?.trim()) {
+      return matched.title.trim();
+    }
+  }
+  const firstFromLists = opts.conversations[0]?.title?.trim() || opts.workspaceConversations?.[0]?.title?.trim();
+  if (!targetId && firstFromLists) {
+    return firstFromLists;
+  }
+  const firstUserMsg = opts.messages?.find((m) => m.role === 'user' && m.content.trim());
+  if (firstUserMsg) {
+    const clean = firstUserMsg.content.trim().replace(/\s+/g, ' ');
+    return clean.length > 20 ? `${clean.slice(0, 20)}…` : clean;
+  }
+  return '新对话';
+}
+
 export function formatConversationRelativeTime(iso?: string): string {
   if (!iso) return '刚刚';
   const ts = Date.parse(iso);
@@ -596,7 +627,7 @@ function ToolStepsBlock({
                     <button
                       type="button"
                       onClick={() => onNavigate(target)}
-                      className="inline-flex shrink-0 items-center gap-0.5 rounded-md border border-accent-border bg-accent-soft px-1.5 py-0.5 text-[11px] font-medium text-accent transition hover:bg-[#F4E1D6]"
+                      className="inline-flex shrink-0 items-center gap-0.5 rounded-md border border-accent-border bg-accent-soft px-1.5 py-0.5 text-[11px] font-medium text-accent transition hover:bg-accent-soft/80"
                     >
                       查看
                       <ArrowUpRight size={10} />
@@ -1363,6 +1394,18 @@ export function ContextChatPanel({ projectId }: { projectId: string }) {
     [conversations, activeConversationId]
   );
 
+  const activeConversationTitle = useMemo(() => {
+    const wsConvs = (
+      projectWorkspace as unknown as { conversations?: ConversationSummary[] } | undefined
+    )?.conversations;
+    return resolveActiveConversationTitle({
+      activeConversationId,
+      conversations,
+      workspaceConversations: wsConvs,
+      messages: allMessages
+    });
+  }, [activeConversationId, conversations, projectWorkspace, allMessages]);
+
   const hasImportedBookWithoutCore = useMemo(() => {
     const hasChapters = (projectWorkspace?.chapters.length ?? 0) > 0;
     const hasCore = (projectWorkspace?.storyAssets ?? []).some((a) => a.type === 'story_core');
@@ -1398,7 +1441,16 @@ export function ContextChatPanel({ projectId }: { projectId: string }) {
         <div className="flex shrink-0 items-center gap-1">
           <button
             type="button"
-            onClick={() => setAutoFollowCanvas(!autoFollowCanvas)}
+            onClick={() => {
+              const next = !autoFollowCanvas;
+              setAutoFollowCanvas(next);
+              void useWorkspaceStore
+                .getState()
+                .saveFeatureFlags({ autoFollowCanvas: next })
+                .catch(() => {
+                  // 离线或后端暂不可用时保持本地即时切换态
+                });
+            }}
             title="AI 写入资产或正文时，画布自动切换并定位"
             className={[
               'inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-lg px-2 py-1 text-[11px] font-medium transition',
@@ -1432,12 +1484,12 @@ export function ContextChatPanel({ projectId }: { projectId: string }) {
         <button
           type="button"
           onClick={() => setConvMenuOpen((v) => !v)}
-          title={activeConversation?.title || '新对话'}
+          title={activeConversationTitle}
           className="flex w-full items-center gap-2 rounded-xl border border-border bg-card px-3 py-1.5 text-left text-xs text-ink shadow-[0_1px_2px_rgba(28,25,23,0.03)] transition hover:border-border-strong hover:bg-sunken"
         >
           <MessageSquare size={12} className="shrink-0 text-accent" />
           <span className="min-w-0 flex-1 truncate font-medium">
-            {activeConversation?.title || '新对话'}
+            {activeConversationTitle}
           </span>
           <span className="shrink-0 text-[11px] text-ink-muted">
             ({activeConversation?.messageCount ?? allMessages.length}条)
@@ -1569,34 +1621,33 @@ export function ContextChatPanel({ projectId }: { projectId: string }) {
         )}
       </div>
 
-      {/* 环境未就绪时的友好提示条 */}
+      {/* 环境未就绪时的友好提示条（OPS C-77：默认视图零工程黑话） */}
       {status !== null && (!status.configured || !status.dshReady) && (
         <div className="shrink-0 rounded-xl border border-warn-border bg-warn-soft px-3 py-2 text-[11.5px] leading-5 text-warn-ink">
           <div className="flex items-start justify-between gap-2">
             <div className="space-y-0.5">
-              <div className="font-semibold">AI 运行环境尚未就绪</div>
+              <div className="font-semibold">配置模型 API Key 后即可开启 AI 共创</div>
               {!status.dshReady && (
                 <div>
-                  请在 <code className="rounded bg-card/80 px-1 font-mono text-[11px]">apps/dsh</code> 执行{' '}
-                  <code className="rounded bg-card/80 px-1 font-mono text-[11px]">npm install</code>（需 Node.js &gt;= 24）。
+                  本地 AI 对话引擎尚未完成初始化，可前往书架展开「环境排查详情（开发者）」查看安装指引。
                 </div>
               )}
               {!status.configured && (
-                <div>未检测到 API Key，可点击「去配置 API」填写并拉取可用模型。</div>
+                <div>未检测到 API Key，可点击「立即配置 API」填写并拉取可用模型。</div>
               )}
             </div>
             <div className="flex shrink-0 items-center gap-1.5">
               <button
                 type="button"
                 onClick={() => requestOpenLlmSettings()}
-                className="rounded-lg bg-ink px-2 py-0.5 text-[11px] font-medium text-white transition hover:bg-[#292524]"
+                className="whitespace-nowrap rounded-lg bg-btn-primary px-2 py-0.5 text-[11px] font-medium text-btn-primary-fg transition hover:bg-btn-primary-hover"
               >
-                去配置 API
+                立即配置 API
               </button>
               <button
                 type="button"
                 onClick={() => void fetchChatStatus().then(setStatus).catch(() => setStatus(null))}
-                className="rounded-lg border border-warn-border bg-card px-2 py-0.5 text-[11px] font-medium text-warn-ink transition hover:bg-[#FAF0D7]"
+                className="whitespace-nowrap rounded-lg border border-warn-border bg-card px-2 py-0.5 text-[11px] font-medium text-warn-ink transition hover:bg-sunken"
               >
                 重新检测
               </button>
@@ -1668,7 +1719,7 @@ export function ContextChatPanel({ projectId }: { projectId: string }) {
                   className={[
                     'text-[13.5px] leading-[1.7] transition',
                     isUser
-                      ? 'ml-10 rounded-2xl rounded-br-md bg-[#E9E4DA] px-4 py-2.5 text-ink'
+                      ? 'ml-10 rounded-2xl rounded-br-md bg-bubble-user px-4 py-2.5 text-ink'
                       : 'mr-3 rounded-2xl rounded-bl-md border border-border bg-card px-4 py-3 text-ink shadow-[0_1px_2px_rgba(28,25,23,0.03)]'
                   ].join(' ')}
                 >
@@ -1717,7 +1768,7 @@ export function ContextChatPanel({ projectId }: { projectId: string }) {
         })}
 
         {showOptimistic && optimisticUser && (
-          <article className="ml-10 rounded-2xl rounded-br-md bg-[#E9E4DA] px-4 py-2.5 text-[13.5px] leading-[1.7] text-ink">
+          <article className="ml-10 rounded-2xl rounded-br-md bg-bubble-user px-4 py-2.5 text-[13.5px] leading-[1.7] text-ink">
             <div className="mb-1 text-[11px] font-medium text-ink-muted">我</div>
             <p className="whitespace-pre-wrap break-words">{optimisticUser.content}</p>
           </article>
@@ -1780,7 +1831,7 @@ export function ContextChatPanel({ projectId }: { projectId: string }) {
                   onClick={() =>
                     void sendText('帮我从前 3 章自动提炼故事核与主角档案，先展示结果等我确认再落盘。')
                   }
-                  className="flex w-full items-center justify-between gap-2 rounded-xl border border-accent-border bg-accent-soft px-3.5 py-2.5 text-left text-xs font-medium text-accent transition hover:bg-[#F3DFD3]"
+                  className="flex w-full items-center justify-between gap-2 rounded-xl border border-accent-border bg-accent-soft px-3.5 py-2.5 text-left text-xs font-medium text-accent transition hover:bg-accent-soft/80"
                 >
                   <span className="inline-flex items-center gap-2">
                     <Sparkles size={13} className="shrink-0" />
@@ -1797,7 +1848,7 @@ export function ContextChatPanel({ projectId }: { projectId: string }) {
                       key={card.title}
                       type="button"
                       onClick={() => void sendText(card.prompt)}
-                      className="group flex flex-col items-start rounded-xl border border-border bg-card p-3.5 text-left shadow-[0_1px_2px_rgba(28,25,23,0.03)] transition hover:border-accent-border hover:bg-[#FFFCFA]"
+                      className="group flex flex-col items-start rounded-xl border border-border bg-card p-3.5 text-left shadow-[0_1px_2px_rgba(28,25,23,0.03)] transition hover:border-accent-border hover:bg-sunken"
                     >
                       <div className="flex w-full items-center justify-between">
                         <span className="grid size-7 place-items-center rounded-lg bg-accent-soft text-accent">
@@ -1861,14 +1912,14 @@ export function ContextChatPanel({ projectId }: { projectId: string }) {
         chapterBannerDismissed !== activeChapter?.id &&
         allMessages.length >= 6 &&
         !isStreaming && (
-          <div className="flex items-center justify-between gap-2 rounded-xl border border-accent-border bg-accent-soft px-3 py-1.5 text-[11px] text-[#9A3412]">
+          <div className="flex items-center justify-between gap-2 rounded-xl border border-accent-border bg-accent-soft px-3 py-1.5 text-[11px] text-accent">
             <button
               type="button"
               onClick={() => {
                 setChapterBannerDismissed(activeChapter.id);
                 void handleNewConversation();
               }}
-              className="flex min-w-0 flex-1 items-center gap-1.5 text-left font-medium transition hover:text-[#7C2D12]"
+              className="flex min-w-0 flex-1 items-center gap-1.5 text-left font-medium transition hover:text-accent-hover"
             >
               <RefreshCw size={11} className="shrink-0 text-accent" />
               <span className="truncate">
@@ -1880,7 +1931,7 @@ export function ContextChatPanel({ projectId }: { projectId: string }) {
               onClick={() => setChapterBannerDismissed(activeChapter.id)}
               title="忽略"
               aria-label="忽略切换上下文提醒"
-              className="rounded p-0.5 text-[#9A3412]/70 hover:bg-card/60 hover:text-[#7C2D12]"
+              className="rounded p-0.5 text-accent/70 hover:bg-card/60 hover:text-accent-hover"
             >
               <X size={11} />
             </button>
@@ -1948,7 +1999,7 @@ export function ContextChatPanel({ projectId }: { projectId: string }) {
               type="submit"
               disabled={!input.trim()}
               title={!input.trim() ? '请先输入想对 AI 搭档说的话' : '发送消息'}
-              className="inline-flex items-center gap-1.5 rounded-xl bg-ink px-3.5 py-1.5 text-xs font-medium text-white transition hover:bg-[#292524] disabled:cursor-not-allowed disabled:opacity-45"
+              className="inline-flex items-center gap-1.5 rounded-xl bg-btn-primary px-3.5 py-1.5 text-xs font-medium text-btn-primary-fg transition hover:bg-btn-primary-hover disabled:cursor-not-allowed disabled:opacity-45"
             >
               <Send size={12} />
               发送

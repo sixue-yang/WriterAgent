@@ -27,6 +27,7 @@ import {
   listRelationships
 } from '@/lib/api/writer-agent-api';
 import { useWorkspaceStore } from '@/stores/workspace-store';
+import { subscribeThemeChange } from '@/lib/theme';
 import { useToast } from '@/components/ui/toast';
 import { useConfirmDanger } from '@/components/ui/confirm-dialog';
 import { RelationshipModal } from './RelationshipModal';
@@ -43,12 +44,12 @@ export const MIN_GRAPH_ZOOM = 0.4;
 export const MAX_GRAPH_ZOOM = 2.2;
 export const RELATIONS_MIN_CHAR_TOOLTIP = '至少需要 2 位角色才能建立关系';
 
-const ROLE_COLOR: Record<string, string> = {
-  protagonist: '#C25934',
-  deuteragonist: '#D97706',
-  antagonist: '#C0394D',
-  supporting: '#4F46E5',
-  minor: '#78716C'
+const ROLE_TOKEN_VAR: Record<string, string> = {
+  protagonist: '--accent',
+  deuteragonist: '--warn',
+  antagonist: '--danger',
+  supporting: '--locked',
+  minor: '--ink-muted'
 };
 const ROLE_LABEL: Record<string, string> = {
   protagonist: '主角',
@@ -57,6 +58,59 @@ const ROLE_LABEL: Record<string, string> = {
   supporting: '配角',
   minor: '龙套'
 };
+
+export type CanvasThemeTokens = {
+  ink: string;
+  inkSecondary: string;
+  inkMuted: string;
+  card: string;
+  accent: string;
+  warn: string;
+  danger: string;
+  locked: string;
+  canvasEdge: string;
+  canvasLabelBg: string;
+  highlightPulse: string;
+};
+
+/** 从 document.documentElement 实时读取 DESIGN.md v1.3.0 双主题 CSS 变量（供 Canvas 渲染动态响应暗色切换）。 */
+export function readCanvasThemeTokens(): CanvasThemeTokens {
+  const readVar = (name: string, fallback: string): string => {
+    if (typeof window === 'undefined' || typeof document === 'undefined' || !document.documentElement) {
+      return fallback;
+    }
+    const val = window.getComputedStyle(document.documentElement).getPropertyValue(name).trim();
+    return val || fallback;
+  };
+  return {
+    ink: readVar('--ink', 'rgb(28, 25, 23)'),
+    inkSecondary: readVar('--ink-secondary', 'rgb(87, 83, 78)'),
+    inkMuted: readVar('--ink-muted', 'rgb(110, 104, 96)'),
+    card: readVar('--card', 'rgb(255, 255, 255)'),
+    accent: readVar('--accent', 'rgb(194, 89, 52)'),
+    warn: readVar('--warn', 'rgb(180, 83, 9)'),
+    danger: readVar('--danger', 'rgb(192, 57, 77)'),
+    locked: readVar('--locked', 'rgb(109, 40, 217)'),
+    canvasEdge: readVar('--canvas-edge', 'rgba(120, 113, 108, 0.35)'),
+    canvasLabelBg: readVar('--canvas-label-bg', 'rgba(251, 249, 245, 0.92)'),
+    highlightPulse: readVar('--highlight-pulse', 'rgba(194, 89, 52, 0.18)')
+  };
+}
+
+function resolveRoleCanvasColor(role: string, tokens: CanvasThemeTokens): string {
+  switch (role) {
+    case 'protagonist':
+      return tokens.accent;
+    case 'deuteragonist':
+      return tokens.warn;
+    case 'antagonist':
+      return tokens.danger;
+    case 'supporting':
+      return tokens.locked;
+    default:
+      return tokens.inkMuted;
+  }
+}
 
 export type SimNode = {
   id: string;
@@ -162,6 +216,12 @@ export function stepForceSimulation(
   const cx = w / 2;
   const cy = h / 2;
 
+  const connectedIds = new Set<string>();
+  for (const r of rels) {
+    connectedIds.add(r.characterIdA);
+    connectedIds.add(r.characterIdB);
+  }
+
   for (let i = 0; i < nodes.length; i++) {
     for (let j = i + 1; j < nodes.length; j++) {
       const a = nodes[i];
@@ -175,7 +235,8 @@ export function stepForceSimulation(
         dy = 0.5;
       }
       const dist = Math.sqrt(dist2);
-      const force = REPULSION / dist2;
+      const hasIsolated = !connectedIds.has(a.id) || !connectedIds.has(b.id);
+      const force = (hasIsolated ? REPULSION * 1.45 : REPULSION) / dist2;
       const fx = (dx / dist) * force;
       const fy = (dy / dist) * force;
       a.vx += fx;
@@ -186,10 +247,12 @@ export function stepForceSimulation(
   }
 
   const idx = new Map(nodes.map((nd) => [nd.id, nd]));
+  const edgeMidpoints: Array<{ mx: number; my: number }> = [];
   for (const r of rels) {
     const a = idx.get(r.characterIdA);
     const b = idx.get(r.characterIdB);
     if (!a || !b) continue;
+    edgeMidpoints.push({ mx: (a.x + b.x) / 2, my: (a.y + b.y) / 2 });
     const dx = b.x - a.x;
     const dy = b.y - a.y;
     const dist = Math.sqrt(dx * dx + dy * dy) || 0.01;
@@ -203,6 +266,29 @@ export function stepForceSimulation(
     b.vy -= fy;
   }
 
+  // v1.3 P2-03：孤立无连线节点避开关系连线中点标签区域，防止节点名与边标签重叠
+  if (edgeMidpoints.length > 0) {
+    const labelAvoidRadius = 76;
+    for (const nd of nodes) {
+      if (nd.pinned || connectedIds.has(nd.id)) continue;
+      for (const mid of edgeMidpoints) {
+        let dx = nd.x - mid.mx;
+        let dy = nd.y - mid.my;
+        const dist = Math.hypot(dx, dy);
+        if (dist < labelAvoidRadius) {
+          if (dist < 0.5) {
+            dx = 1;
+            dy = -1;
+          }
+          const norm = Math.hypot(dx, dy) || 1;
+          const push = ((labelAvoidRadius - dist) / labelAvoidRadius) * 2.4;
+          nd.vx += (dx / norm) * push;
+          nd.vy += (dy / norm) * push;
+        }
+      }
+    }
+  }
+
   const pad = 56;
   for (const nd of nodes) {
     if (nd.pinned) {
@@ -210,8 +296,9 @@ export function stepForceSimulation(
       nd.vy = 0;
       continue;
     }
-    nd.vx += (cx - nd.x) * CENTER_PULL;
-    nd.vy += (cy - nd.y) * CENTER_PULL;
+    const pull = connectedIds.has(nd.id) ? CENTER_PULL : CENTER_PULL * 0.45;
+    nd.vx += (cx - nd.x) * pull;
+    nd.vy += (cy - nd.y) * pull;
     nd.vx *= DAMPING;
     nd.vy *= DAMPING;
     nd.x += nd.vx;
@@ -392,6 +479,7 @@ export function RelationsGraphPanel() {
       const h = container.clientHeight;
       const vp = viewportRef.current;
       const activeNodeId = selectedNodeIdRef.current;
+      const themeTokens = readCanvasThemeTokens();
 
       ctx.clearRect(0, 0, w, h);
       if (nodes.length === 0) return;
@@ -424,7 +512,7 @@ export function RelationsGraphPanel() {
         ctx.moveTo(a.x, a.y);
         ctx.lineTo(b.x, b.y);
         ctx.strokeStyle =
-          activeNodeId && isHighlighted ? 'rgba(194,89,52,0.72)' : 'rgba(120,113,108,0.38)';
+          activeNodeId && isHighlighted ? themeTokens.accent : themeTokens.canvasEdge;
         const tensionVal = Number(r.tension ?? r.strength ?? 3);
         ctx.lineWidth = Math.max(1.2, Math.min(3.5, tensionVal * 0.6));
         ctx.stroke();
@@ -446,7 +534,7 @@ export function RelationsGraphPanel() {
             tipY - headLen * Math.sin(angle + Math.PI / 6)
           );
           ctx.closePath();
-          ctx.fillStyle = activeNodeId && isHighlighted ? '#C25934' : '#78716C';
+          ctx.fillStyle = activeNodeId && isHighlighted ? themeTokens.accent : themeTokens.inkMuted;
           ctx.fill();
         }
 
@@ -456,9 +544,10 @@ export function RelationsGraphPanel() {
           const my = (a.y + b.y) / 2;
           ctx.font = '11px "PingFang SC", "Microsoft YaHei", sans-serif';
           const tw = ctx.measureText(label).width;
-          ctx.fillStyle = 'rgba(251,249,245,0.94)';
+          ctx.fillStyle = themeTokens.canvasLabelBg;
           ctx.fillRect(mx - tw / 2 - 5, my - 9, tw + 10, 17);
-          ctx.fillStyle = activeNodeId && isHighlighted ? '#C25934' : '#57534E';
+          ctx.fillStyle =
+            activeNodeId && isHighlighted ? themeTokens.accent : themeTokens.inkSecondary;
           ctx.textAlign = 'center';
           ctx.textBaseline = 'middle';
           ctx.fillText(label, mx, my);
@@ -470,14 +559,14 @@ export function RelationsGraphPanel() {
       for (const nd of nodes) {
         const isDimmed = Boolean(activeNodeId && !oneHopSet.has(nd.id));
         const isSelected = activeNodeId === nd.id;
-        const color = ROLE_COLOR[nd.role] ?? '#78716C';
+        const color = resolveRoleCanvasColor(nd.role, themeTokens);
 
         ctx.save();
         ctx.globalAlpha = isDimmed ? 0.35 : 1;
         if (isSelected) {
           ctx.beginPath();
           ctx.arc(nd.x, nd.y, 24, 0, Math.PI * 2);
-          ctx.fillStyle = 'rgba(194,89,52,0.18)';
+          ctx.fillStyle = themeTokens.highlightPulse;
           ctx.fill();
         }
         ctx.beginPath();
@@ -485,9 +574,9 @@ export function RelationsGraphPanel() {
         ctx.fillStyle = color;
         ctx.fill();
         ctx.lineWidth = isSelected ? 3.5 : 3;
-        ctx.strokeStyle = isSelected ? '#C25934' : '#FFFFFF';
+        ctx.strokeStyle = isSelected ? themeTokens.accent : themeTokens.card;
         ctx.stroke();
-        ctx.fillStyle = '#1C1917';
+        ctx.fillStyle = themeTokens.ink;
         ctx.font = '600 12.5px "PingFang SC", "Microsoft YaHei", sans-serif';
         ctx.textAlign = 'center';
         ctx.textBaseline = 'top';
@@ -576,9 +665,13 @@ export function RelationsGraphPanel() {
       wake();
     });
     ro.observe(container);
+    const unsubTheme = subscribeThemeChange(() => {
+      renderFrame();
+    });
     wake();
 
     return () => {
+      unsubTheme();
       ro.disconnect();
       stopLoop();
     };
@@ -813,7 +906,10 @@ export function RelationsGraphPanel() {
           <div className="hidden items-center gap-2.5 xl:flex">
             {(['protagonist', 'antagonist', 'supporting', 'minor'] as const).map((k) => (
               <span key={k} className="inline-flex items-center gap-1">
-                <span className="size-2 rounded-full" style={{ backgroundColor: ROLE_COLOR[k] }} />
+                <span
+                className="size-2 rounded-full"
+                style={{ backgroundColor: `var(${ROLE_TOKEN_VAR[k] ?? '--ink-muted'})` }}
+              />
                 {ROLE_LABEL[k]}
               </span>
             ))}
@@ -863,7 +959,7 @@ export function RelationsGraphPanel() {
             }}
             disabled={!canCreateRelationship}
             title={!canCreateRelationship ? RELATIONS_MIN_CHAR_TOOLTIP : '手动建立两位角色之间的关系'}
-            className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-lg bg-ink px-2.5 py-1 text-[11px] font-medium text-white transition hover:bg-[#292524] disabled:cursor-not-allowed disabled:opacity-45"
+            className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-lg bg-btn-primary px-2.5 py-1 text-[11px] font-medium text-btn-primary-fg transition hover:bg-btn-primary-hover disabled:cursor-not-allowed disabled:opacity-45"
           >
             <Plus size={11} />
             新增关系
@@ -908,7 +1004,9 @@ export function RelationsGraphPanel() {
                 <div className="flex items-center gap-1.5">
                   <span
                     className="size-2 shrink-0 rounded-full"
-                    style={{ backgroundColor: ROLE_COLOR[selectedCharacter.storyRole] ?? '#78716C' }}
+                    style={{
+                    backgroundColor: `var(${ROLE_TOKEN_VAR[selectedCharacter.storyRole] ?? '--ink-muted'})`
+                  }}
                   />
                   <span className="truncate text-[13.5px] font-semibold text-ink">
                     {selectedCharacter.name}
@@ -942,7 +1040,7 @@ export function RelationsGraphPanel() {
                     selection: { kind: 'character', id: selectedCharacter.id }
                   })
                 }
-                className="inline-flex items-center gap-1 rounded-lg bg-ink px-2.5 py-1 text-[11px] font-medium text-white transition hover:bg-[#292524]"
+                className="inline-flex items-center gap-1 rounded-lg bg-btn-primary px-2.5 py-1 text-[11px] font-medium text-btn-primary-fg transition hover:bg-btn-primary-hover"
               >
                 <UserCog size={11} />
                 编辑角色卡
@@ -956,7 +1054,7 @@ export function RelationsGraphPanel() {
                   setModalSourceId(selectedCharacter.id);
                   setModalOpen(true);
                 }}
-                className="inline-flex items-center gap-1 rounded-lg border border-accent-border bg-accent-soft px-2.5 py-1 text-[11px] font-medium text-accent transition hover:bg-[#F3DFD3] disabled:cursor-not-allowed disabled:opacity-45"
+                className="inline-flex items-center gap-1 rounded-lg border border-accent-border bg-accent-soft px-2.5 py-1 text-[11px] font-medium text-accent transition hover:bg-accent-soft/80 disabled:cursor-not-allowed disabled:opacity-45"
               >
                 <Plus size={11} />
                 以此角色新增关系
@@ -992,7 +1090,7 @@ export function RelationsGraphPanel() {
             <button
               type="button"
               onClick={() => void loadData()}
-              className="ml-1 shrink-0 rounded-md border border-danger-border bg-card px-2 py-0.5 text-[11px] font-medium text-danger-ink hover:bg-white"
+              className="ml-1 shrink-0 rounded-md border border-danger-border bg-card px-2 py-0.5 text-[11px] font-medium text-danger-ink hover:bg-sunken"
             >
               重试
             </button>

@@ -399,7 +399,7 @@ export function WorkbenchMain({
                   onClick={() => void handleCreateNewVolume()}
                   disabled={creatingVolume || !projectId}
                   title={!projectId ? '请先打开一部作品' : '创建本书第一卷'}
-                  className="mt-4 inline-flex items-center gap-1.5 rounded-xl bg-ink px-4 py-2 text-xs font-medium text-white transition hover:bg-[#292524] disabled:cursor-not-allowed disabled:opacity-45"
+                  className="mt-4 inline-flex items-center gap-1.5 rounded-xl bg-btn-primary px-4 py-2 text-xs font-medium text-btn-primary-fg transition hover:bg-btn-primary-hover disabled:cursor-not-allowed disabled:opacity-45"
                 >
                   {creatingVolume ? (
                     <Loader2 size={13} className="animate-spin" />
