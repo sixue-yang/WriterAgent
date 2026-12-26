@@ -2,11 +2,11 @@
 
 | 文档属性 | 内容 |
 | --- | --- |
-| **文档版本** | `v1.1.0` |
-| **创建日期** | 2026-12-25 |
+| **文档版本** | `v1.2.0` |
+| **创建日期** | 2026-12-25（2026-12-26 增量补充 v1.2 Diff / 栈式 Esc / Toast 堆叠规范） |
 | **责任人** | UI 设计师（`bot:UI设计师UI-AGY-DEV`） |
-| **适用范围** | `apps/web` 全站前端 UI（基准：v1.1 暖白纸感主题，预留 v1.3 夜间护眼暗色主题） |
-| **关联文档** | `docs/prd/writer-agent-v1.1-prd.md`、`docs/design/writer-agent-v1.1-ui-spec.md` |
+| **适用范围** | `apps/web` 全站前端 UI（基准：v1.1/v1.2 暖白纸感主题，预留 v1.3 夜间护眼暗色主题） |
+| **关联文档** | `docs/prd/writer-agent-v1.1-prd.md`、`docs/prd/writer-agent-v1.2-prd.md`、`docs/design/writer-agent-v1.1-ui-spec.md`、`docs/design/writer-agent-v1.2-ui-spec.md` |
 
 ---
 
@@ -59,6 +59,13 @@ WriterAgent 是**面向独立中文网文作者的个人 AI 小说生成助手**
 | **定稿锁定色** | `--locked` | `#6D28D9` | `#A78BFA` | `locked` 章节锁图标、状态点与文字 |
 | **定稿锁定浅底** | `--locked-soft` | `#F5F3FF` | `#261E3B` | `locked` 顶部只读提示横幅底色 |
 | **定稿锁定浅边** | `--locked-border` | `#DDD6FE` | `#473670` | `locked` 横幅与状态胶囊描边 |
+| **Diff 新增行底（v1.2）** | `--diff-add-bg` | `#EAF6EF` | `#143022` | 红绿 Diff 新增段落/行底色（WCAG AA ≥ 6.2:1） |
+| **Diff 新增词强调（v1.2）** | `--diff-add-strong` | `#C2E8D2` | `#1F4D35` | 红绿 Diff 词级新增高亮底色 |
+| **Diff 新增文字（v1.2）** | `--diff-add-ink` | `#165B38` | `#86EFAC` | 红绿 Diff 新增标记与文字色 |
+| **Diff 删除行底（v1.2）** | `--diff-del-bg` | `#FDECEE` | `#3B171E` | 红绿 Diff 删除段落/行底色（WCAG AA ≥ 6.0:1） |
+| **Diff 删除词强调（v1.2）** | `--diff-del-strong` | `#F8C9D0` | `#61222E` | 红绿 Diff 词级删除高亮底色 |
+| **Diff 删除文字（v1.2）** | `--diff-del-ink` | `#9F1239` | `#FDA4AF` | 红绿 Diff 删除标记与删除线文字色 |
+| **段落脉冲高亮（v1.2）** | `--highlight-pulse` | `rgba(194, 89, 52, 0.18)` | `rgba(224, 122, 84, 0.24)` | 0-Token 体检点击第 N 段定位正文 2.5s 柔和脉冲 |
 
 ### 2.2 WCAG AA 对比度底线（硬约束）
 
@@ -168,10 +175,12 @@ colors: {
 | --- | --- | --- |
 | Sticky 顶栏 | `z-40` / `z-50` | `BookshelfHome` header / `AppShell` header |
 | 顶栏下拉菜单 & 遮罩 | `z-50`（遮罩）/ `z-60`（菜单） | 切书菜单、更多菜单、单章导出菜单 |
-| 编辑器滑出抽屉 | `z-[200]` | `DrawerShell`（摘要 / 历史 / 一致性 / 伏笔 / 体检） |
-| 全局业务弹窗（Modal） | `z-[300]` | 新建小说弹窗、模型与 API 弹窗、导出整书弹窗（支持从抽屉内直接唤起并浮于抽屉之上，捕获阶段处理 `Esc` 防穿透至底层抽屉且对 `ConfirmDialog` 让行） |
-| 全局通知条（Toast） | `z-[9999]` | `ToastProvider`（支持带动作按钮，不被抽屉与弹窗遮挡） |
-| 确认/危险拦截弹窗 | `z-[10000]` | `ConfirmProvider`（最高层，覆盖所有抽屉与业务弹窗） |
+| 编辑器/设定滑出抽屉 | `z-[200]` | `DrawerShell`（摘要 / 历史 / 一致性 / 伏笔 / 体检 / 红绿 Diff 审阅抽屉 / 伏笔详情抽屉） |
+| 全局业务弹窗（Modal） | `z-[300]` | 新建小说弹窗、模型与 API 弹窗、导出整书/设定集弹窗、老书 `.txt` 导入向导弹窗、新增/编辑人物关系弹窗（支持从抽屉内唤起并浮于抽屉之上） |
+| 全局通知条（Toast） | `z-[9999]` | `ToastProvider`（支持带动作按钮，最多 3 条垂直有序堆叠，不被抽屉与弹窗遮挡） |
+| 确认/危险拦截弹窗 | `z-[10000]` | `ConfirmProvider`（最高层，覆盖所有抽屉与业务弹窗；`Esc` 捕获阶段优先拦截） |
+
+> **v1.2 全局栈式 `Esc` 契约（`handleGlobalModalEscape`）**：所有抽屉、全局弹窗与 `ConfirmDialog` 统一注册至全局 LIFO 栈管理器；单次按 `Esc` 仅关闭当前栈顶一层（例如「抽屉 → 设置弹窗 → 危险确认弹窗」三层叠加时，第 1 次 `Esc` 仅关闭 `ConfirmDialog`，绝不穿透误关底层弹窗或抽屉）。
 
 ---
 
@@ -204,7 +213,8 @@ v1.1 编码阶段须收敛重复样式，禁止跨业务模块反向导入样式
 - **危险确认弹窗铁律**：当 `danger === true` 或涉及「放弃未保存修改」时，**默认键盘焦点必须落在【取消 / 继续编辑】安全按钮上**，并呈现清晰可见的 Focus Ring（`focus-visible:outline-2 focus-visible:outline-accent/60 focus-visible:outline-offset-2`），确保误敲回车绝不触发破坏操作。
 
 ### 5.4 全局通知（Toast）
-- 支持可选动作按钮 `action?: { label: string; onClick: () => void }`，用于「未配 API Key」等可一步修复的异常场景（带 Action 的 Toast 默认停留 `6500ms`，防止来不及点击）。
+- 支持可选动作按钮 `action?: { label: string; onClick: () => void }`，用于「未配 API Key」「Diff 应用后撤销回滚」等可一步响应的场景（带 Action 的 Toast 默认停留 `6500ms`）。
+- **多 Toast 有序堆叠规范（v1.2）**：容器位于右上角 `fixed right-4 top-16 z-[9999] flex flex-col gap-2`（间距 `8px`），**同时最多展示 3 条**；新 Toast 平滑入场，超过 3 条时自动挤出最早一条（优先保留带 `action` 的未过期待撤销通知），严禁重叠遮挡或瞬间冲掉前一条。
 - 视觉规范：白底 + 左侧 `4px` 语义色条 + 图标 + 文案 + 右侧紧凑圆角 Action 按钮（`border-border-strong bg-paper text-ink font-medium hover:bg-accent-soft hover:text-accent`）+ 关闭 `X`。
 
 ### 5.5 无障碍（A11y）与动效约束
